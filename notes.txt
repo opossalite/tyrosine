@@ -1,7 +1,2 @@
-In the future, consider bringing back the pyo3 bindings and the separation
-between tyrosine and tyrosine-common. For now, simply have tyrosine as the
-project and only target Rust until it reaches a stable state.
-
-
-
-
+Other languages will use Tyrosine through tyrosine-server (an IPC process), not through
+language bindings such as pyo3. See docs/IMPLEMENTATION_PLAN.md and docs/INTERFACES.md.

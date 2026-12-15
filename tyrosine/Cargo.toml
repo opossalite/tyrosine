@@ -1,19 +1,23 @@
 [package]
 name = "tyrosine"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 authors = ["Terrior"]
 description = "Rust implementation of the NEAT neuroevolution algorithm."
-homepage = "https://github.com/opossalite/tyrosine"
 repository = "https://github.com/opossalite/tyrosine"
 categories = ["algorithms", "science"]
 keywords = ["NEAT", "machine", "learning", "neural", "evolution"]
-license = "GPL-2.0 OR GPL-3.0"
-readme = "README.md"
+license = "MPL-2.0"
+readme = "../README.md"
 
 [dependencies]
-rand = "0.9.1"
-rand_distr = "0.5.1"
-rusqlite = "0.39.0"
-serde = { version = "1.0.219", features = ["derive"] }
-tempfile = "3.27.0"
+# The `rand*` versions are pinned exactly: a change in their random streams changes every
+# evolution result (a determinism break, see docs/IMPLEMENTATION_PLAN.md §2.5).
+rand_chacha = "=0.9.0"
+libm = "=0.2.15"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+rmp-serde = "1"
+
+[dev-dependencies]
+sha2 = "0.10"

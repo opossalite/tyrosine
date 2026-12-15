@@ -448,6 +448,8 @@ The existing population activation API uses individual indices. The new primary 
 
 14. Important implementation-planning decisions still open
 
+All of these have since been answered: see IMPLEMENTATION_PLAN.md §2 (design decisions) and §5 (maintainer decisions). In particular, selection is rank-based (§4 above), and finalized runs can always be resumed.
+
 The implementation planner should investigate and recommend:
 
 1. The exact fitness-selection algorithm supporting signed values.

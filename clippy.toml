@@ -1,0 +1,14 @@
+# Iterating a std HashMap/HashSet visits entries in a random order, which would make
+# evolution non-deterministic (docs/IMPLEMENTATION_PLAN.md §2.5). Use BTreeMap/BTreeSet
+# or a Vec. If a hash map is truly needed for lookups only, allow it locally and explain why.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order is random; use BTreeMap (determinism)" },
+    { path = "std::collections::HashSet", reason = "iteration order is random; use BTreeSet (determinism)" },
+]
+disallowed-methods = [
+    { path = "f64::mul_add", reason = "fused multiply-add rounds differently on some platforms (determinism)" },
+    { path = "f64::exp", reason = "the platform maths library differs between systems; use libm::exp (determinism)" },
+    { path = "f64::ln", reason = "use libm::log (determinism)" },
+    { path = "f64::tanh", reason = "use libm::tanh (determinism)" },
+    { path = "f64::powf", reason = "use libm::pow (determinism)" },
+]

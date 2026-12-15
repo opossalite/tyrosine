@@ -1,329 +1,915 @@
-use std::collections::{BTreeSet, HashMap};
-use rand::{seq::{IndexedMutRandom, IndexedRandom}, Rng};
-use serde::{Serialize, Deserialize};
-use rand_distr::{Distribution, Normal};
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+//! Genotype: node and connection genes, crossover, mutation and compatibility distance.
+//!
+//! # Invariants
+//!
+//! 1. Node ids are laid out as: `0` = bias, `1..=num_inputs` = inputs,
+//!    `num_inputs+1 ..= num_inputs+num_outputs` = outputs, larger ids = hidden nodes.
+//!    Every genome contains the bias, input and output nodes.
+//! 2. `nodes` is sorted by id and `connections` by innovation number, with no duplicates.
+//!    No two connections share the same `(source, target)` pair.
+//! 3. The graph formed by **all** connection genes, enabled or not, is acyclic. Because
+//!    disabled genes count too, enabling a gene (by toggling or in crossover) can never
+//!    create a cycle, so every genome always yields a valid feed-forward network.
+//! 4. No connection targets the bias or an input node.
 
+use std::collections::BTreeSet;
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct GlobalInnovator {
-    pub innov: usize,
+use serde::{Deserialize, Serialize};
+
+use crate::config::{InitialConnectivity, NeatConfig};
+use crate::innovation::InnovationTracker;
+use crate::rng::{self, Rng};
+
+/// A connection gene in stored form: `(innovation, source, target, weight, enabled)`.
+pub(crate) type ConnectionRecord = (Innovation, NodeId, NodeId, f64, bool);
+
+/// Identifies a node. Fixed width, so it is the same on every platform.
+pub type NodeId = u32;
+/// A connection gene's historical marking.
+pub type Innovation = u64;
+
+/// The role of a node in the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum NodeKind {
+    Bias,
+    Input,
+    Output,
+    Hidden,
 }
-impl GlobalInnovator {
-    pub fn new() -> Self {
-        GlobalInnovator { innov: 0 }
-    }
 
-    /// Get the next innov number and increment internally
-    pub fn next(&mut self) -> usize {
-        let innov = self.innov;
-        self.innov += 1;
-        innov
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NodeGene {
+    pub id: NodeId,
+    pub kind: NodeKind,
 }
 
-
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NodeGene {
-    pub id: usize,
-}
-
-
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
-pub struct ConnectionGene {
-    pub in_node: usize,
-    pub out_node: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ConnectionGene {
+    pub innovation: Innovation,
+    pub source: NodeId,
+    pub target: NodeId,
     pub weight: f64,
     pub enabled: bool,
-    pub innov: usize,
-}
-impl ConnectionGene {
-    /// Returns the IDs of the surrounding nodes, might be unnecessary
-    pub fn get_id(&self) -> (usize, usize) {
-        (self.in_node, self.out_node)
-    }
 }
 
-
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct Genome {
-    pub num_inputs: usize, //includes bias
-    pub num_outputs: usize,
-    pub node_genes: Vec<NodeGene>,
-    pub connection_genes: Vec<ConnectionGene>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Genome {
+    /// Number of inputs, not counting the bias.
+    num_inputs: u32,
+    num_outputs: u32,
+    nodes: Vec<NodeGene>,
+    connections: Vec<ConnectionGene>,
 }
-const CONNECTION_MUTATION_RATE: f64 = 0.15; //chance of new connection
-const NODE_MUTATION_RATE: f64 = 0.03; //chance of new node
-const WEIGHT_MUTATION_RATE: f64 = 0.9; //chance of weight mutation
-const PERTUBATION_CHANCE: f64 = 0.96; //(1-pertubation_chance) is the chance of total replacement vs just a nudge
-const PERTUBATION_STD: f64 = 0.1;
-const REPLACEMENT_RANGE: f64 = 5.0; //radius of range for new replacement weights
-const TOGGLE_MUTATION_RATE: f64 = 0.01; //chance of connection getting toggled
+
 impl Genome {
-    /// Create a new genome with the specified number of inputs and outputs
-    pub fn new(num_inputs: usize, num_outputs: usize) -> Self {
-        let node_genes = (0..(num_inputs + 1 + num_outputs)).into_iter()
-            .map(|i| NodeGene { id: i})
-            .collect();
+    /// The first node id available for hidden nodes.
+    pub(crate) fn first_hidden_id(num_inputs: u32, num_outputs: u32) -> NodeId {
+        num_inputs + num_outputs + 1
+    }
 
+    /// A genome with only the bias, input and output nodes and no connections.
+    pub(crate) fn empty(num_inputs: u32, num_outputs: u32) -> Self {
+        let mut nodes = Vec::with_capacity((num_inputs + num_outputs + 1) as usize);
+        nodes.push(NodeGene {
+            id: 0,
+            kind: NodeKind::Bias,
+        });
+        nodes.extend((1..=num_inputs).map(|id| NodeGene {
+            id,
+            kind: NodeKind::Input,
+        }));
+        nodes.extend(
+            (num_inputs + 1..=num_inputs + num_outputs).map(|id| NodeGene {
+                id,
+                kind: NodeKind::Output,
+            }),
+        );
         Genome {
-            num_inputs: num_inputs + 1, //add bias
+            num_inputs,
             num_outputs,
-            node_genes,
-            connection_genes: Vec::new(),
+            nodes,
+            connections: Vec::new(),
         }
     }
 
-
-    /// Generate a child from two parent genomes, no mutations applied
-    /// The first parent will be favored over the second
-    pub fn crossover(fit_parent: &Genome, unfit_parent: &Genome) -> Genome {
-        let mut child_connections: Vec<ConnectionGene> = Vec::new();
-
-        // map the more fit parent's connections to their innovation numbers
-        let mut fit_innov_map = HashMap::new();
-        for conn in &fit_parent.connection_genes {
-            fit_innov_map.insert(conn.innov, conn);
-        }
-
-        // do the same for the less fit parent
-        let mut unfit_innov_map = HashMap::new();
-        for conn in &unfit_parent.connection_genes {
-            unfit_innov_map.insert(conn.innov, conn);
-        }
-
-        // iterate over both parents, grabbing all innov numbers and saving them to compare
-        // TODO: why a btree set instead of a hashmap? look into this
-        let all_innovs: BTreeSet<usize> = fit_innov_map.keys().chain(unfit_innov_map.keys()).cloned().collect();
-        for innov in all_innovs { //iterate through all combined innov numbers
-            match (fit_innov_map.get(&innov), unfit_innov_map.get(&innov)) {
-                (Some(&a), Some(&b)) => {
-                    // matching gene: pick randomly
-                    child_connections.push(if rand::random() { a.clone() } else { b.clone() });
+    /// A genome for generation 0, connected according to `config.initial_connectivity`.
+    pub(crate) fn initial(
+        num_inputs: u32,
+        num_outputs: u32,
+        config: &NeatConfig,
+        tracker: &mut InnovationTracker,
+        rng: &mut Rng,
+    ) -> Self {
+        let mut genome = Genome::empty(num_inputs, num_outputs);
+        let probability = match config.initial_connectivity {
+            InitialConnectivity::Full => 1.0,
+            InitialConnectivity::Partial(p) => p,
+            InitialConnectivity::None => 0.0,
+        };
+        if probability > 0.0 {
+            for source in 0..=num_inputs {
+                for target in num_inputs + 1..=num_inputs + num_outputs {
+                    if probability >= 1.0 || rng::chance(rng, probability) {
+                        let innovation = tracker.connection(source, target);
+                        let weight = rng::symmetric(rng, config.weight_init_range);
+                        genome.insert_connection(ConnectionGene {
+                            innovation,
+                            source,
+                            target,
+                            weight,
+                            enabled: true,
+                        });
+                    }
                 }
-                (Some(&a), None) => {
-                    // gene present only in more fit parent
-                    child_connections.push(a.clone());
-                }
-                (None, Some(_b)) => {
-                    // gene only in less fit parent, ignore
-                    // TODO: is this what we want?
-                }
-                (None, None) => unreachable!(),
             }
         }
+        genome
+    }
 
-        Genome {
-            num_inputs: fit_parent.num_inputs,
-            num_outputs: fit_parent.num_outputs,
-            node_genes: fit_parent.node_genes.clone(), //fitter parent has same structure, guaranteed to have the same nodes
-            connection_genes: child_connections,
+    pub(crate) fn num_inputs(&self) -> u32 {
+        self.num_inputs
+    }
+
+    pub(crate) fn nodes(&self) -> &[NodeGene] {
+        &self.nodes
+    }
+
+    pub(crate) fn connections(&self) -> &[ConnectionGene] {
+        &self.connections
+    }
+
+    fn has_node(&self, id: NodeId) -> bool {
+        self.nodes.binary_search_by_key(&id, |n| n.id).is_ok()
+    }
+
+    fn insert_node(&mut self, node: NodeGene) {
+        if let Err(pos) = self.nodes.binary_search_by_key(&node.id, |n| n.id) {
+            self.nodes.insert(pos, node);
         }
     }
 
-
-    /// Master mutate function, calls the other mutate functions
-    // NOTE: no guarantee that the genome produced is valid
-    pub fn mutate(&mut self, innovator: &mut GlobalInnovator, innovations: &mut HashMap<(usize, usize), usize>) {
-        let mut rng = rand::rng();
-
-        self.mutate_weights_and_toggle();
-
-        if rng.random::<f64>() < NODE_MUTATION_RATE {
-            self.add_node(innovator, innovations);
-        }
-
-        if rng.random::<f64>() < CONNECTION_MUTATION_RATE {
-            self.add_connection(innovator, innovations);
+    /// Insert a connection, keeping the list sorted by innovation number.
+    fn insert_connection(&mut self, gene: ConnectionGene) {
+        match self
+            .connections
+            .binary_search_by_key(&gene.innovation, |c| c.innovation)
+        {
+            Ok(pos) => self.connections[pos] = gene,
+            Err(pos) => self.connections.insert(pos, gene),
         }
     }
 
+    #[cfg(test)]
+    fn node_kind(&self, id: NodeId) -> NodeKind {
+        if id == 0 {
+            NodeKind::Bias
+        } else if id <= self.num_inputs {
+            NodeKind::Input
+        } else if id <= self.num_inputs + self.num_outputs {
+            NodeKind::Output
+        } else {
+            NodeKind::Hidden
+        }
+    }
 
-    /// Apply mutations to internal weights
-    fn mutate_weights_and_toggle(&mut self) {
-        let mut rng = rand::rng();
-        let normal = Normal::new(0.0, PERTUBATION_STD).unwrap(); //probably safe unwrap
-
-        for connection in &mut self.connection_genes {
-            if rng.random::<f64>() < TOGGLE_MUTATION_RATE {
-                connection.enabled = !connection.enabled;
+    /// Every node that can reach `node` through connection genes (enabled or not),
+    /// including `node` itself.
+    pub(crate) fn ancestors(&self, node: NodeId) -> BTreeSet<NodeId> {
+        let mut found = BTreeSet::from([node]);
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            for conn in self.connections.iter().filter(|c| c.target == current) {
+                if found.insert(conn.source) {
+                    stack.push(conn.source);
+                }
             }
+        }
+        found
+    }
 
-            if rng.random::<f64>() > WEIGHT_MUTATION_RATE { //small chance we don't mutate
-                continue;
+    /// Whether adding `source → target` would create a cycle in the graph of all genes.
+    pub(crate) fn creates_cycle(&self, source: NodeId, target: NodeId) -> bool {
+        self.ancestors(source).contains(&target)
+    }
+
+    // ------------------------------------------------------------------------------
+    // Crossover
+    // ------------------------------------------------------------------------------
+
+    /// A child of two parents (\[P2\] §3.2). `fit` is the fitter parent.
+    ///
+    /// - Matching genes are inherited from either parent at random. If the gene is
+    ///   disabled in either parent, the child's copy is disabled with probability
+    ///   `disable_inherit_rate` and enabled otherwise.
+    /// - If the parents are not equally fit, disjoint and excess genes come from `fit`
+    ///   only, so the child has exactly `fit`'s structure.
+    /// - If they are equally fit, each disjoint and excess gene of either parent is
+    ///   inherited with probability 0.5. A gene from `other` is skipped if it would close a
+    ///   cycle (invariant 3).
+    pub(crate) fn crossover(
+        fit: &Genome,
+        other: &Genome,
+        equal_fitness: bool,
+        config: &NeatConfig,
+        rng: &mut Rng,
+    ) -> Genome {
+        let mut child = Genome::empty(fit.num_inputs, fit.num_outputs);
+        // Genes only in `other`, added after `fit`'s genes so the cycle check sees them all.
+        let mut from_other = Vec::new();
+
+        let (x, y) = (&fit.connections, &other.connections);
+        let (mut i, mut j) = (0, 0);
+        while i < x.len() || j < y.len() {
+            match (x.get(i), y.get(j)) {
+                (Some(a), Some(b)) if a.innovation == b.innovation => {
+                    let mut gene = if rng::chance(rng, 0.5) { *b } else { *a };
+                    if !(a.enabled && b.enabled) {
+                        gene.enabled = !rng::chance(rng, config.disable_inherit_rate);
+                    }
+                    child.connections.push(gene);
+                    i += 1;
+                    j += 1;
+                }
+                (Some(a), b) if b.is_none_or(|b| a.innovation < b.innovation) => {
+                    if !equal_fitness || rng::chance(rng, 0.5) {
+                        child.connections.push(*a);
+                    }
+                    i += 1;
+                }
+                (_, Some(b)) => {
+                    if equal_fitness && rng::chance(rng, 0.5) {
+                        from_other.push(*b);
+                    }
+                    j += 1;
+                }
+                (_, None) => unreachable!("the loop condition guarantees one side has a gene"),
             }
+        }
+        for gene in from_other {
+            if !child.creates_cycle(gene.source, gene.target) {
+                child.insert_connection(gene);
+            }
+        }
 
-            if rng.random::<f64>() < PERTUBATION_CHANCE {
-                // pertubate the weight
-                let pertub_amount = normal.sample(&mut rng);
-                connection.weight += pertub_amount;
+        let hidden_start = Genome::first_hidden_id(child.num_inputs, child.num_outputs);
+        let endpoints: BTreeSet<NodeId> = child
+            .connections
+            .iter()
+            .flat_map(|c| [c.source, c.target])
+            .filter(|&id| id >= hidden_start)
+            .collect();
+        for id in endpoints {
+            child.insert_node(NodeGene {
+                id,
+                kind: NodeKind::Hidden,
+            });
+        }
+        child
+    }
+
+    // ------------------------------------------------------------------------------
+    // Mutation
+    // ------------------------------------------------------------------------------
+
+    /// Apply every kind of mutation, each with its configured probability.
+    pub(crate) fn mutate(
+        &mut self,
+        config: &NeatConfig,
+        tracker: &mut InnovationTracker,
+        rng: &mut Rng,
+    ) {
+        if rng::chance(rng, config.weight_mutation_rate) {
+            self.mutate_weights(config, rng);
+        }
+        if config.toggle_enable_rate > 0.0 {
+            for conn in &mut self.connections {
+                if rng::chance(rng, config.toggle_enable_rate) {
+                    conn.enabled = !conn.enabled; // safe: invariant 3
+                }
+            }
+        }
+        if rng::chance(rng, config.add_node_rate) {
+            self.add_node(tracker, rng);
+        }
+        if rng::chance(rng, config.add_connection_rate) {
+            self.add_connection(config, tracker, rng);
+        }
+    }
+
+    fn mutate_weights(&mut self, config: &NeatConfig, rng: &mut Rng) {
+        for conn in &mut self.connections {
+            if rng::chance(rng, config.weight_perturb_rate) {
+                conn.weight += rng::symmetric(rng, config.weight_perturb_power);
             } else {
-                // replace the weight
-                let new_weight = rng.random_range(-REPLACEMENT_RANGE..REPLACEMENT_RANGE);
-                connection.weight = new_weight;
+                conn.weight = rng::symmetric(rng, config.weight_init_range);
             }
+            conn.weight = conn.weight.clamp(-config.weight_limit, config.weight_limit);
         }
     }
 
-
-    /// A type of mutation, chooses one connection to split up
-    fn add_node(&mut self, innovator: &mut GlobalInnovator, innovations: &mut HashMap<(usize, usize), usize>) {
-        if self.connection_genes.len() < 1 {
+    /// Split a random enabled connection `a → b` into `a → new → b`. The old gene is
+    /// disabled (its weight is kept). `a → new` gets weight 1 and `new → b` the old
+    /// weight (\[P2\]), so the network's behaviour changes as little as possible.
+    pub(crate) fn add_node(&mut self, tracker: &mut InnovationTracker, rng: &mut Rng) {
+        let candidates: Vec<usize> = (0..self.connections.len())
+            .filter(|&i| self.connections[i].enabled)
+            .collect();
+        if candidates.is_empty() {
             return;
         }
+        let old = self.connections[candidates[rng::index(rng, candidates.len())]];
 
-        // choose existing connection
-        let mut rng = rand::rng();
-        let mut collected = self.connection_genes.iter_mut()
-            .filter(|x| x.enabled)
-            .collect::<Vec<&mut ConnectionGene>>();
+        let node = tracker.split_node(old.innovation, |id| self.has_node(id));
+        let in_innovation = tracker.connection(old.source, node);
+        let out_innovation = tracker.connection(node, old.target);
 
-        // disable the existing node
-        // TODO: um, that's not what's happening here
-        let chosen = collected.choose_mut(&mut rng).unwrap(); //safe unwrap
-
-        // create a new node
-        // TODO: is this really the best way to choose a new node id?
-        let new_id = self.node_genes.last().unwrap().id + 1;
-        self.node_genes.push(NodeGene { id: new_id});
-
-        // ensure we reuse innov numbers and remember any new innovations
-        let innov0;
-        let innov1;
-        match innovations.get(&(chosen.in_node, new_id)) {
-            Some(x) => { //innovation already exists
-                innov0 = *x;
-            },
-            None => { //new innovation
-                innov0 = innovator.next();
-                innovations.insert((chosen.in_node, new_id), innov0);
-            },
+        if let Ok(pos) = self
+            .connections
+            .binary_search_by_key(&old.innovation, |c| c.innovation)
+        {
+            self.connections[pos].enabled = false;
         }
-        match innovations.get(&(new_id, chosen.out_node)) {
-            Some(x) => { //innovation already exists
-                innov1 = *x;
-            },
-            None => { //new innovation
-                innov1 = innovator.next();
-                innovations.insert((new_id, chosen.out_node), innov1);
-            },
-        }
-
-        // create two new connections
-        let connection_0 = ConnectionGene {
-            in_node: chosen.in_node,
-            out_node: new_id,
-            weight: chosen.weight, //preserve the functionality of the old connection
-            enabled: true,
-            innov: innov0,
-        };
-        let connection_1 = ConnectionGene {
-            in_node: new_id,
-            out_node: chosen.out_node,
-            weight: 1.0, //preserve the overall functionality of the old connection
-            enabled: true,
-            innov: innov1,
-        };
-
-        // disable and modify old connection
-        chosen.enabled = false;
-        chosen.weight = 1.0; //TODO: why? I guess to reset its behavior, as the new connections took on its old behavior
-
-        // push to genome
-        self.connection_genes.push(connection_0);
-        self.connection_genes.push(connection_1);
-
-        // sort the connection genes by innov number and the nodes by id
-        self.connection_genes.sort_by_key(|c| c.innov);
-        self.node_genes.sort_by_key(|n| n.id); // TODO: again, not necessary here
-    }
-
-
-    /// A type of mutation, finds two unconnected nodes and adds a connection
-    fn add_connection(&mut self, innovator: &mut GlobalInnovator, innovations: &mut HashMap<(usize, usize), usize>) {
-        if self.node_genes.len() < 2 {
-            return;
-        }
-
-        // find existing connections (nondirectional)
-        let connected: Vec<(usize, usize)> = self.connection_genes.iter()
-            .map(|c|
-                if c.in_node < c.out_node {
-                    (c.in_node, c.out_node)
-                } else {
-                    (c.out_node, c.in_node)
-                }
-            ).collect();
-
-        // find possible new connections
-        // TODO: nah this is ugly as shit, this is going to get exponentially worse
-        let mut candidates = Vec::new();
-        for (i, a) in self.node_genes.iter().enumerate() {
-            for b in &self.node_genes[i + 1..] {
-                let pair = if a.id < b.id { (a.id, b.id) } else { (b.id, a.id) };
-
-                // ensure the connect doesn't exist
-                if connected.contains(&pair) {
-                    continue;
-                }
-
-                // ensure no connections between inputs made...
-                if pair.0 < self.num_inputs && pair.1 < self.num_inputs {
-                    continue;
-                }
-
-                // or between outputs
-                if (pair.0 >= self.num_inputs && pair.0 < self.num_outputs) &&
-                        (pair.1 >= self.num_inputs && pair.1 < self.num_outputs) {
-                    continue;
-                }
-
-                // push if all conditions met
-                candidates.push(pair);
-            }
-        }
-
-        // look, i know this is a problem if no more connections can be made,
-        // but i'm banking on the number of possible connections growing exponentially
-        // where the number of actual connections grows linearly
-        //
-        // worst case scenario add a check at the top of the function, i just
-        // don't wanna do the math
-        if candidates.len() == 0 {
-            return;
-        }
-
-        // randomly pick a connection from the possibilities
-        let mut rng = rand::rng();
-        let chosen = candidates.choose(&mut rng).copied().unwrap(); //safe unwrap, checked above
-
-        // ensure we reuse innov numbers and remember any new innovations
-        let innov;
-        match innovations.get(&(chosen.0, chosen.1)) {
-            Some(x) => { //innovation already exists
-                innov = *x;
-            },
-            None => { //new innovation
-                innov = innovator.next();
-                innovations.insert((chosen.0, chosen.1), innov);
-            },
-        }
-
-        self.connection_genes.push(ConnectionGene {
-            in_node: chosen.0,
-            out_node: chosen.1,
+        self.insert_node(NodeGene {
+            id: node,
+            kind: NodeKind::Hidden,
+        });
+        self.insert_connection(ConnectionGene {
+            innovation: in_innovation,
+            source: old.source,
+            target: node,
             weight: 1.0,
             enabled: true,
-            innov,
         });
+        self.insert_connection(ConnectionGene {
+            innovation: out_innovation,
+            source: node,
+            target: old.target,
+            weight: old.weight,
+            enabled: true,
+        });
+    }
 
-        // sort the connection genes by innov number
-        // TODO: no need to do this, the new innov is going to be the highest number ever seen anyway
-        self.connection_genes.sort_by_key(|c| c.innov);
+    /// Add a connection between two unconnected nodes, chosen uniformly among all
+    /// directed pairs that keep the genome valid: the target is a hidden or output node,
+    /// the pair is not already connected (in either state), and no cycle is created.
+    pub(crate) fn add_connection(
+        &mut self,
+        config: &NeatConfig,
+        tracker: &mut InnovationTracker,
+        rng: &mut Rng,
+    ) {
+        let existing: BTreeSet<(NodeId, NodeId)> = self
+            .connections
+            .iter()
+            .map(|c| (c.source, c.target))
+            .collect();
+        let mut candidates = Vec::new();
+        for source in &self.nodes {
+            // A target that is an ancestor of the source would close a cycle.
+            let ancestors = self.ancestors(source.id);
+            for target in &self.nodes {
+                if matches!(target.kind, NodeKind::Bias | NodeKind::Input)
+                    || ancestors.contains(&target.id)
+                    || existing.contains(&(source.id, target.id))
+                {
+                    continue;
+                }
+                candidates.push((source.id, target.id));
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let (source, target) = candidates[rng::index(rng, candidates.len())];
+        let innovation = tracker.connection(source, target);
+        let weight = rng::symmetric(rng, config.weight_init_range);
+        self.insert_connection(ConnectionGene {
+            innovation,
+            source,
+            target,
+            weight,
+            enabled: true,
+        });
+    }
+
+    // ------------------------------------------------------------------------------
+    // Compatibility distance
+    // ------------------------------------------------------------------------------
+
+    /// δ = c1·E/N + c2·D/N + c3·W̄ (\[P1\] eq. 1).
+    ///
+    /// E = excess genes, D = disjoint genes, W̄ = mean absolute weight difference of
+    /// matching genes (0 if there are none), N = number of genes in the larger genome,
+    /// or 1 if that is below `small_genome_threshold`.
+    pub(crate) fn distance(a: &Genome, b: &Genome, config: &NeatConfig) -> f64 {
+        let (x, y) = (&a.connections, &b.connections);
+        let max_x = x.last().map(|c| c.innovation);
+        let max_y = y.last().map(|c| c.innovation);
+
+        let (mut i, mut j) = (0, 0);
+        let (mut matching, mut disjoint, mut excess) = (0usize, 0usize, 0usize);
+        let mut weight_diff = 0.0;
+        while i < x.len() || j < y.len() {
+            match (x.get(i), y.get(j)) {
+                (Some(g), Some(h)) if g.innovation == h.innovation => {
+                    matching += 1;
+                    weight_diff += (g.weight - h.weight).abs();
+                    i += 1;
+                    j += 1;
+                }
+                (Some(g), h) if h.is_none_or(|h| g.innovation < h.innovation) => {
+                    if max_y.is_some_and(|m| g.innovation < m) {
+                        disjoint += 1
+                    } else {
+                        excess += 1
+                    }
+                    i += 1;
+                }
+                (_, Some(h)) => {
+                    if max_x.is_some_and(|m| h.innovation < m) {
+                        disjoint += 1
+                    } else {
+                        excess += 1
+                    }
+                    j += 1;
+                }
+                (_, None) => unreachable!("the loop condition guarantees one side has a gene"),
+            }
+        }
+
+        let larger = x.len().max(y.len());
+        let n = if larger < config.small_genome_threshold {
+            1.0
+        } else {
+            larger.max(1) as f64
+        };
+        let w = if matching > 0 {
+            weight_diff / matching as f64
+        } else {
+            0.0
+        };
+        config.excess_coefficient * excess as f64 / n
+            + config.disjoint_coefficient * disjoint as f64 / n
+            + config.weight_coefficient * w
+    }
+
+    /// Rebuild a genome from stored parts, checking every invariant. Used when loading
+    /// files, so corrupted data becomes an error instead of a panic later on.
+    pub(crate) fn from_record(
+        num_inputs: u32,
+        num_outputs: u32,
+        hidden: &[NodeId],
+        connections: &[ConnectionRecord],
+    ) -> Result<Self, String> {
+        let first_hidden = Genome::first_hidden_id(num_inputs, num_outputs);
+        if hidden.iter().any(|&id| id < first_hidden) {
+            return Err("a hidden node uses a bias, input or output id".into());
+        }
+        if !hidden.windows(2).all(|w| w[0] < w[1]) {
+            return Err("hidden nodes are not sorted and unique".into());
+        }
+        if !connections.windows(2).all(|w| w[0].0 < w[1].0) {
+            return Err("connections are not sorted by innovation and unique".into());
+        }
+        let mut genome = Genome::empty(num_inputs, num_outputs);
+        genome.nodes.extend(hidden.iter().map(|&id| NodeGene {
+            id,
+            kind: NodeKind::Hidden,
+        }));
+        genome.connections = connections
+            .iter()
+            .map(
+                |&(innovation, source, target, weight, enabled)| ConnectionGene {
+                    innovation,
+                    source,
+                    target,
+                    weight,
+                    enabled,
+                },
+            )
+            .collect();
+        genome.validate()?;
+        Ok(genome)
+    }
+
+    /// Check the invariants that loading must guarantee: endpoints exist, nothing
+    /// targets the bias or an input, pairs are unique, weights are finite, and the graph
+    /// of all genes is acyclic.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let mut pairs = BTreeSet::new();
+        let mut in_degree = vec![0usize; self.nodes.len()];
+        let position = |id: NodeId| self.nodes.binary_search_by_key(&id, |n| n.id).ok();
+        for c in &self.connections {
+            let (Some(_), Some(t)) = (position(c.source), position(c.target)) else {
+                return Err(format!(
+                    "connection {} has a missing endpoint",
+                    c.innovation
+                ));
+            };
+            if matches!(self.nodes[t].kind, NodeKind::Bias | NodeKind::Input) {
+                return Err(format!(
+                    "connection {} targets the bias or an input",
+                    c.innovation
+                ));
+            }
+            if !pairs.insert((c.source, c.target)) {
+                return Err(format!(
+                    "connection {} duplicates a node pair",
+                    c.innovation
+                ));
+            }
+            if !c.weight.is_finite() {
+                return Err(format!(
+                    "connection {} has a non-finite weight",
+                    c.innovation
+                ));
+            }
+            in_degree[t] += 1;
+        }
+        // Kahn's algorithm over all genes: every node must be removable.
+        let mut ready: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| in_degree[i] == 0)
+            .collect();
+        let mut removed = 0;
+        while let Some(i) = ready.pop() {
+            removed += 1;
+            for c in self
+                .connections
+                .iter()
+                .filter(|c| c.source == self.nodes[i].id)
+            {
+                let t = position(c.target).expect("checked above");
+                in_degree[t] -= 1;
+                if in_degree[t] == 0 {
+                    ready.push(t);
+                }
+            }
+        }
+        if removed != self.nodes.len() {
+            return Err("connection genes form a cycle".into());
+        }
+        Ok(())
+    }
+
+    /// Stored form: `(hidden node ids, connections as (innovation, source, target, weight, enabled))`.
+    pub(crate) fn to_record(&self) -> (Vec<NodeId>, Vec<ConnectionRecord>) {
+        let hidden = self
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Hidden)
+            .map(|n| n.id)
+            .collect();
+        let connections = self
+            .connections
+            .iter()
+            .map(|c| (c.innovation, c.source, c.target, c.weight, c.enabled))
+            .collect();
+        (hidden, connections)
+    }
+
+    /// Check every invariant listed in the module documentation. Used by tests.
+    #[cfg(test)]
+    pub(crate) fn check_invariants(&self) {
+        self.validate().unwrap();
+        let ids: Vec<NodeId> = self.nodes.iter().map(|n| n.id).collect();
+        assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "nodes sorted and unique"
+        );
+        for id in 0..Genome::first_hidden_id(self.num_inputs, self.num_outputs) {
+            assert!(self.has_node(id), "fixed node {id} present");
+        }
+        for n in &self.nodes {
+            assert_eq!(n.kind, self.node_kind(n.id), "node kind matches id layout");
+        }
+        let innovs: Vec<Innovation> = self.connections.iter().map(|c| c.innovation).collect();
+        assert!(
+            innovs.windows(2).all(|w| w[0] < w[1]),
+            "connections sorted and unique"
+        );
+        let pairs: BTreeSet<_> = self
+            .connections
+            .iter()
+            .map(|c| (c.source, c.target))
+            .collect();
+        assert_eq!(pairs.len(), self.connections.len(), "no duplicate pairs");
+        for c in &self.connections {
+            assert!(
+                self.has_node(c.source) && self.has_node(c.target),
+                "endpoints exist"
+            );
+            assert!(
+                !matches!(self.node_kind(c.target), NodeKind::Bias | NodeKind::Input),
+                "no link into an input"
+            );
+            assert!(c.source != c.target, "no self loop");
+        }
+        for c in &self.connections {
+            let mut without = self.clone();
+            without.connections.retain(|d| d.innovation != c.innovation);
+            assert!(
+                !without.creates_cycle(c.source, c.target),
+                "acyclic over all genes"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        num_inputs: u32,
+        num_outputs: u32,
+        hidden: &[NodeId],
+        connections: &[(Innovation, NodeId, NodeId, f64, bool)],
+    ) -> Self {
+        let mut g = Genome::empty(num_inputs, num_outputs);
+        for &id in hidden {
+            g.insert_node(NodeGene {
+                id,
+                kind: NodeKind::Hidden,
+            });
+        }
+        for &(innovation, source, target, weight, enabled) in connections {
+            g.insert_connection(ConnectionGene {
+                innovation,
+                source,
+                target,
+                weight,
+                enabled,
+            });
+        }
+        g
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    fn setup(inputs: u32, outputs: u32) -> (NeatConfig, InnovationTracker, Rng) {
+        (
+            NeatConfig::default(),
+            InnovationTracker::new(Genome::first_hidden_id(inputs, outputs)),
+            rng::from_seed(1),
+        )
+    }
+
+    #[test]
+    fn initial_genomes_are_fully_connected_with_shared_innovations() {
+        let (cfg, mut t, mut r) = setup(2, 1);
+        let a = Genome::initial(2, 1, &cfg, &mut t, &mut r);
+        let b = Genome::initial(2, 1, &cfg, &mut t, &mut r);
+        assert_eq!(a.connections.len(), 3); // bias + 2 inputs → 1 output
+        let ia: Vec<_> = a.connections.iter().map(|c| c.innovation).collect();
+        let ib: Vec<_> = b.connections.iter().map(|c| c.innovation).collect();
+        assert_eq!(ia, vec![0, 1, 2]);
+        assert_eq!(ia, ib);
+        assert_ne!(a, b, "weights are random");
+        a.check_invariants();
+    }
+
+    #[test]
+    fn distance_to_self_is_zero() {
+        let (cfg, mut t, mut r) = setup(3, 2);
+        let g = Genome::initial(3, 2, &cfg, &mut t, &mut r);
+        assert_eq!(Genome::distance(&g, &g, &cfg), 0.0);
+        let e = Genome::empty(3, 2);
+        assert_eq!(Genome::distance(&e, &e, &cfg), 0.0);
+    }
+
+    #[test]
+    fn distance_matches_paper_figure() {
+        // [P1] figure 3: parent 1 has innovations 1-5 and 8, parent 2 has 1-7, 9 and 10.
+        // Disjoint: 6, 7 (in parent 2) and 8 (in parent 1) = 3. Excess: 9, 10 = 2.
+        let p1 = Genome::from_parts(
+            3,
+            1,
+            &[5, 6],
+            &[
+                (1, 1, 4, 0.5, true),
+                (2, 2, 4, 0.5, false),
+                (3, 3, 4, 0.5, true),
+                (4, 2, 5, 0.5, true),
+                (5, 5, 4, 0.5, true),
+                (8, 1, 5, 0.5, true),
+            ],
+        );
+        let p2 = Genome::from_parts(
+            3,
+            1,
+            &[5, 6],
+            &[
+                (1, 1, 4, 1.5, true),
+                (2, 2, 4, 0.5, false),
+                (3, 3, 4, 0.5, true),
+                (4, 2, 5, 0.5, true),
+                (5, 5, 4, 0.5, false),
+                (6, 5, 6, 0.5, true),
+                (7, 6, 4, 0.5, true),
+                (9, 3, 5, 0.5, true),
+                (10, 1, 6, 0.5, true),
+            ],
+        );
+        let cfg = NeatConfig {
+            small_genome_threshold: 0,
+            ..NeatConfig::default()
+        };
+        // N = 9; W̄ = 1.0 / 5 matching genes.
+        let expected = 2.0 / 9.0 + 3.0 / 9.0 + 0.4 * (1.0 / 5.0);
+        assert!((Genome::distance(&p1, &p2, &cfg) - expected).abs() < 1e-12);
+        assert!((Genome::distance(&p2, &p1, &cfg) - expected).abs() < 1e-12);
+        // Below the small-genome threshold, N = 1.
+        let cfg = NeatConfig::default();
+        let expected = 2.0 + 3.0 + 0.4 * (1.0 / 5.0);
+        assert!((Genome::distance(&p1, &p2, &cfg) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn add_node_splits_with_paper_weights() {
+        let (cfg, mut t, mut r) = setup(1, 1);
+        let mut g = Genome::initial(1, 1, &cfg, &mut t, &mut r);
+        let before = g.clone();
+        g.add_node(&mut t, &mut r);
+        g.check_invariants();
+        assert_eq!(g.nodes.len(), before.nodes.len() + 1);
+        let disabled: Vec<_> = g.connections.iter().filter(|c| !c.enabled).collect();
+        assert_eq!(disabled.len(), 1);
+        let old = disabled[0];
+        let original = before
+            .connections
+            .iter()
+            .find(|c| c.innovation == old.innovation)
+            .unwrap();
+        assert_eq!(
+            old.weight, original.weight,
+            "disabled gene keeps its weight"
+        );
+        let new_node = g.nodes.last().unwrap().id;
+        let into = g.connections.iter().find(|c| c.target == new_node).unwrap();
+        let out = g.connections.iter().find(|c| c.source == new_node).unwrap();
+        assert_eq!(into.weight, 1.0);
+        assert_eq!(out.weight, original.weight);
+    }
+
+    #[test]
+    fn add_node_with_everything_disabled_does_nothing() {
+        let (cfg, mut t, mut r) = setup(2, 1);
+        let mut g = Genome::initial(2, 1, &cfg, &mut t, &mut r);
+        for c in &mut g.connections {
+            c.enabled = false;
+        }
+        let before = g.clone();
+        g.add_node(&mut t, &mut r);
+        assert_eq!(g, before);
+    }
+
+    #[test]
+    fn same_split_gives_same_node_across_genomes() {
+        let (cfg, mut t, mut r) = setup(1, 1);
+        let a0 = Genome::initial(1, 1, &cfg, &mut t, &mut r);
+        // Two genomes with one connection each: both splits must hit innovation 1 (bias is 0).
+        let mut a = a0.clone();
+        a.connections.retain(|c| c.source == 1);
+        let mut b = a.clone();
+        a.add_node(&mut t, &mut r);
+        b.add_node(&mut t, &mut r);
+        assert_eq!(a.nodes, b.nodes);
+        let ia: Vec<_> = a.connections.iter().map(|c| c.innovation).collect();
+        let ib: Vec<_> = b.connections.iter().map(|c| c.innovation).collect();
+        assert_eq!(ia, ib);
+    }
+
+    #[test]
+    fn mutation_keeps_invariants() {
+        let cfg = NeatConfig {
+            add_node_rate: 0.5,
+            add_connection_rate: 0.5,
+            toggle_enable_rate: 0.05,
+            ..NeatConfig::default()
+        };
+        let mut t = InnovationTracker::new(Genome::first_hidden_id(3, 2));
+        let mut r = rng::from_seed(9);
+        let mut g = Genome::initial(3, 2, &cfg, &mut t, &mut r);
+        let mut other = g.clone();
+        for step in 0..300 {
+            g.mutate(&cfg, &mut t, &mut r);
+            other.mutate(&cfg, &mut t, &mut r);
+            if step % 10 == 0 {
+                g = Genome::crossover(&g, &other, step % 20 == 0, &cfg, &mut r);
+            }
+            g.check_invariants();
+        }
+        assert!(g.nodes.len() > 6, "structure grew");
+    }
+
+    #[test]
+    fn crossover_takes_structure_from_fit_parent() {
+        let p1 = Genome::from_parts(
+            3,
+            1,
+            &[5],
+            &[
+                (1, 1, 4, 0.1, true),
+                (2, 2, 4, 0.1, true),
+                (8, 1, 5, 0.1, true),
+                (9, 5, 4, 0.1, true),
+            ],
+        );
+        let p2 = Genome::from_parts(
+            3,
+            1,
+            &[6],
+            &[
+                (1, 1, 4, 0.9, true),
+                (2, 2, 4, 0.9, true),
+                (6, 3, 6, 0.9, true),
+                (7, 6, 4, 0.9, true),
+            ],
+        );
+        let cfg = NeatConfig::default();
+        let mut r = rng::from_seed(3);
+        for _ in 0..20 {
+            let child = Genome::crossover(&p1, &p2, false, &cfg, &mut r);
+            child.check_invariants();
+            let innovs: Vec<_> = child.connections.iter().map(|c| c.innovation).collect();
+            assert_eq!(innovs, vec![1, 2, 8, 9]);
+            assert_eq!(child.nodes, p1.nodes);
+        }
+    }
+
+    #[test]
+    fn equal_fitness_crossover_mixes_structure_without_cycles() {
+        // p1 has 3 → 4 (innovation 5), p2 has 4 → 3 (innovation 7): both would make a cycle.
+        let p1 = Genome::from_parts(
+            1,
+            1,
+            &[3, 4],
+            &[
+                (0, 1, 2, 0.1, true),
+                (1, 1, 3, 0.1, true),
+                (2, 3, 2, 0.1, true),
+                (5, 3, 4, 0.1, true),
+                (6, 4, 2, 0.1, true),
+            ],
+        );
+        let p2 = Genome::from_parts(
+            1,
+            1,
+            &[3, 4],
+            &[
+                (0, 1, 2, 0.9, true),
+                (2, 3, 2, 0.9, true),
+                (3, 1, 4, 0.9, true),
+                (6, 4, 2, 0.9, true),
+                (7, 4, 3, 0.9, true),
+            ],
+        );
+        let cfg = NeatConfig::default();
+        let mut r = rng::from_seed(4);
+        let mut saw_both_sides = false;
+        for _ in 0..200 {
+            let child = Genome::crossover(&p1, &p2, true, &cfg, &mut r);
+            child.check_invariants();
+            let innovs: BTreeSet<_> = child.connections.iter().map(|c| c.innovation).collect();
+            assert!(
+                !(innovs.contains(&5) && innovs.contains(&7)),
+                "cycle 3 → 4 → 3"
+            );
+            saw_both_sides |= innovs.contains(&1) && innovs.contains(&3);
+        }
+        assert!(saw_both_sides, "disjoint genes come from both parents");
+    }
+
+    #[test]
+    fn disabled_genes_are_usually_inherited_disabled() {
+        let p1 = Genome::from_parts(1, 1, &[], &[(0, 1, 2, 0.5, false)]);
+        let p2 = Genome::from_parts(1, 1, &[], &[(0, 1, 2, 0.5, true)]);
+        let cfg = NeatConfig::default();
+        let mut r = rng::from_seed(8);
+        let disabled = (0..10_000)
+            .filter(|_| !Genome::crossover(&p1, &p2, false, &cfg, &mut r).connections[0].enabled)
+            .count();
+        assert!(
+            (7300..7700).contains(&disabled),
+            "about 75% disabled, got {disabled}"
+        );
+    }
+
+    #[test]
+    fn add_connection_never_targets_inputs_or_creates_cycles() {
+        let cfg = NeatConfig::default();
+        let mut t = InnovationTracker::new(Genome::first_hidden_id(2, 2));
+        let mut r = rng::from_seed(5);
+        let mut g = Genome::initial(2, 2, &cfg, &mut t, &mut r);
+        for _ in 0..5 {
+            g.add_node(&mut t, &mut r);
+        }
+        for _ in 0..200 {
+            g.add_connection(&cfg, &mut t, &mut r);
+            g.check_invariants();
+        }
+    }
+}

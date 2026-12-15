@@ -1,67 +1,44 @@
-pub mod genome;
-pub mod phenotype;
-pub mod species;
-pub mod population;
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+//! Tyrosine: a deterministic Rust implementation of NEAT (NeuroEvolution of Augmenting
+//! Topologies).
+//!
+//! The application evaluates the networks itself: it activates them, computes one
+//! fitness value per individual, and passes the fitness array to
+//! [`Population::evolve`].
+//!
+//! ```
+//! use tyrosine::{NeatConfig, Population};
+//!
+//! let mut pop = Population::new(2, 1, 50, 42, NeatConfig::default()).unwrap();
+//! for _ in 0..3 {
+//!     let fitness: Vec<f64> = (0..pop.size())
+//!         .map(|i| pop.activate(i, &[1.0, 0.0]).unwrap()[0])
+//!         .collect();
+//!     pop.evolve(&fitness).unwrap();
+//! }
+//! assert_eq!(pop.generation(), 3);
+//! ```
 
+mod config;
+mod error;
+mod genome;
+mod innovation;
+mod network;
+mod persist;
+mod population;
+mod rng;
+mod run;
+mod selection;
+mod species;
+mod storage;
 
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::population::Population;
-
-    use super::*;
-
-    #[test]
-    fn generate_population() {
-        let pop = Population::new(100, 7, 1000);
-    }
-
-    #[test]
-    fn population_size() {
-        let pop = Population::new(100, 7, 2000);
-        assert_eq!(pop.population_size, 2000, "Population size.");
-    }
-
-    #[test]
-    fn population_evolve() {
-        let mut pop = Population::new(100, 7, 10);
-        let species_pre = pop.species.clone();
-        pop.evolve(&vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
-        let species_post = pop.species.clone();
-        if species_pre.len() != species_post.len() {
-            return; // something has changed, so evolution has taken place
-        }
-        for (pre, post) in species_pre.iter().zip(species_post.iter()) {
-            if pre.members.len() != post.members.len() {
-                return; // something has changed, so evolution has taken place
-            }
-            for (phen_pre, phen_post) in pre.members.iter().zip(post.members.iter()) {
-                if phen_pre.genome != phen_post.genome {
-                    return; // something has changed, so evolution has taken place
-                }
-            }
-        }
-        assert!(false, "This test can be ignored; Population should be different after evolving.");
-    }
-
-    #[test]
-    fn activate() {
-        let pop = Population::new(5, 2, 5);
-        let res = pop.activate_index(0, &mut vec![2.0, 1.0, 1.5, 0.0, 4.0]);
-        println!("{:?}", res);
-        //println!("{:?}", pop.species[0].members[0].);
-        //panic!();
-    }
-
-    #[test]
-    fn save_and_load_db() {
-        let mut pop = Population::new(10, 2, 10);
-        todo!()
-    }
-}
-
-
+pub use config::{Activation, InitialConnectivity, NeatConfig};
+pub use error::TyrosineError;
+pub use genome::{Innovation, NodeId, NodeKind};
+pub use network::Network;
+pub use population::{IndividualId, Parents, Population};
+pub use run::{ForkOrigin, Persistence, Run, RunConfig, RunId};
+pub use species::SpeciesId;

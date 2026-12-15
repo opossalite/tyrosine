@@ -10,12 +10,15 @@
 >   atomic persistence, and an IPC server.
 >
 > Where the two disagree, **[REQ] wins**, because it is the maintainer's direction. Section 1
-> lists every conflict and how it is resolved. [`SPECIFICATION.md`](SPECIFICATION.md) still
-> describes the code as it is today (data model, id conventions, paper references [P1]/[P2]).
-> It is out of date about persistence and gets refreshed as phases land (see §6).
+> lists every conflict and how it is resolved.
 >
-> Line numbers refer to `tyrosine/src/` at commit `7caa210`. The source has not changed
-> since then (as of `58b9f79`).
+> The exact interfaces for the remaining work are in [`INTERFACES.md`](INTERFACES.md).
+> [`SPECIFICATION.md`](SPECIFICATION.md) describes the code **as it was at commit
+> `7caa210`**, before the rewrite. Keep it only for the paper references [P1]/[P2] and the
+> history; the source code and its rustdoc now describe the current design.
+>
+> The file and line references in §3 point at the old code (commit `7caa210`), which has
+> been rewritten. Use them to understand what the problem was, not to find code.
 
 Item IDs: **B** bug · **D** deviation from the paper · **F** feature · **S** code quality ·
 **R** requirement from [REQ]. Every ID from [AUDIT] is kept so that older references
@@ -25,23 +28,38 @@ still work. Severity: 🔴 critical · 🟠 major · 🟡 minor.
 
 ## 0. Where things stand
 
-1. The crate builds (edition 2024; B0 is fixed).
-2. **Every test fails, and `Population::new` always panics**, because the SQLite schema is a
-   placeholder (B1).
-3. **Evolution does not learn.** An XOR probe (P = 150, 100 generations) stayed at
-   fitness 4.0, which is the score of a network that always outputs 0. Every individual
-   became its own species by generation 10. The causes are empty initial genomes (D1) and the
-   `W̄ = 100` distance fallback (B2).
-4. **Ordinary input can trigger panics**: negative, zero or NaN fitness (B4, B5); add-node
-   when all connections are disabled (B3); `from_mutation` can loop forever (B7).
-5. **Nothing is deterministic.** Every random call uses `rand::rng()` or `rand::random()`.
-   Speciation shuffles. Some code iterates over `HashMap`s.
-6. **Not yet built**: everything [REQ] asks for beyond the NEAT core: runs, lineage IDs,
-   batch activation, finalize, MessagePack history, atomic persistence, the server.
+**Done** (branch `core-phases-0-3`): Phases 0–3, most of Phase 4, and the core of
+Phase 6. In detail:
 
-The order of work follows [REQ] §15: correctness → determinism → persistence → workflow →
-API/IPC → inspection → performance. Determinism infrastructure comes *before* the NEAT
-correctness work, because it is what makes the correctness tests reproducible.
+- Builds as a Cargo workspace. SQLite is gone. CI checks formatting, clippy (warnings are
+  errors), rustdoc and the tests, and runs the tests on Linux, macOS and Windows.
+- **It learns.** XOR (P = 150) is solved in 19 of 20 seeded runs within 100 generations,
+  at 33.8 generations on average; the paper reports about 32. On 200 other seeds, 97%
+  solve within 100 generations and 100% within 300.
+- **It is deterministic.** One ChaCha8 stream per run. All sampling is our own code on
+  raw 64-bit values, and maths functions come from `libm`. Clippy forbids `HashMap`,
+  `HashSet` and the platform's float functions. A golden hash test catches any change in
+  results.
+- **No panics from ordinary input.** Wrong lengths and non-finite fitness return
+  `TyrosineError`. Fitness may be any finite value, and selection is rank-based (§2.1).
+- **Genomes can never contain cycles** (all genes, enabled or not, form an acyclic
+  graph), so the old retry loop (B7) is gone.
+- **Lineage:** individual IDs and parent IDs (R9).
+- **Persistence core:** `Run::create`, `Run::open`, `evolve` and `finalize_generation`
+  write MessagePack files atomically, finalized runs resume, and a crash at any write is
+  recovered exactly (§2.6). Tests simulate a crash at every write.
+- **Forking (R22):** `Run::fork` starts a new run from any recorded generation of an
+  existing run. Submitting the same fitness reproduces the source exactly; different
+  fitness gives a new deterministic branch (§2.6).
+
+Items finished by the rewrite: B1–B15, D1–D10, D12–D14, D16–D18, R5, R6, R7, R8, R9,
+R11, R12, R13 (run directories), R14, R15, R16, R19 (for the current API), F1, F3, F10,
+F11, F13, S1, S3–S8, S11, S12.
+
+**Left for Phases 4–8:** see §6. The interfaces are fixed in [`INTERFACES.md`](INTERFACES.md).
+
+The order of work followed [REQ] §15: correctness → determinism → persistence → workflow →
+API/IPC → inspection → performance.
 
 ---
 
@@ -148,18 +166,30 @@ species gets all P slots.
 
 ### 2.5 RNG and deterministic execution ([REQ] §14.5, R11, R12)
 
-- Use one `rand_chacha::ChaCha8Rng` per run, seeded from the run seed. It is owned by the
-  `Population` and passed as `&mut` to every operation that uses randomness. Its state is
-  serialized into `working.msgpack` (crate feature `serde`). Pin the exact versions of
-  `rand`, `rand_chacha` and `rand_distr`. A version bump that changes the random stream is a
-  **determinism break**: the golden test (§4) must catch it, and it must be noted in the
-  CHANGELOG.
+- Use one `rand_chacha::ChaCha8Rng` per run, seeded from the run seed by our own
+  SplitMix64 expansion. It is owned by the `Population` and passed as `&mut` to every
+  operation that uses randomness. Its exact position (key, stream, word position) is saved
+  in the working and generation files.
+- All sampling (`src/rng.rs`) is our own code on top of raw `next_u64` values: uniform
+  floats, chances, and indices by 64-bit rejection sampling. Do **not** use `rand`'s or
+  `rand_distr`'s distributions: `rand_distr::Normal` calls the platform's `exp`/`ln`, and
+  `rand` may change its algorithms between releases. Only `rand_chacha` is a dependency,
+  pinned exactly. A change to it is a **determinism break**: the golden test (§4) catches
+  it, and it must be noted in the CHANGELOG.
+- `libm` is pinned exactly too: a bug fix there could change the last bit of `exp` or
+  `tanh`.
+- How likely are results to change? The ChaCha8 algorithm is a fixed published cipher, so
+  practically never from there; our sampling code only when we change it; `libm` rarely,
+  and only on a deliberate version bump. The realistic source is a deliberate change to
+  our own evolution logic (for example S2 in Phase 8). Every such change shows up in the
+  golden test, so it can never happen silently.
+- Use fixed-width integers (`u32`, `u64`) for anything stored or hashed, never `usize`.
+- The golden test hashes the state with SHA-256, never with Rust's `DefaultHasher`, which
+  may change between compiler versions.
 - No iteration over `std::collections::HashMap` or `HashSet` may affect a result. Use
   `BTreeMap`/`BTreeSet`, or a `Vec`, wherever iteration order matters. Enforce this with
   `clippy::disallowed_types` and an explicit `#[allow]` at the few places that only do
   lookups.
-  Places to fix today: `Phenotype::from_genome` builds the Kahn frontier from a HashMap
-  (`phenotype.rs:48`); `population.rs:122`; the split-innovation map.
 - Speciation iterates species in a stable order, oldest first (D3), and no longer shuffles
   `phenotypes` (`species.rs:56`). The order of the new population is defined by
   `(species id, offspring slot)`.
@@ -176,56 +206,65 @@ species gets all P slots.
 - What determinism covers: identical genomes, species, IDs, lineage and fitness records.
   Only the run ID is excluded (Q5, decided). No timestamps are stored anywhere.
 
-### 2.6 Transactions and crash recovery ([REQ] §14.6, R16)
+### 2.6 Transactions and crash recovery ([REQ] §14.6, R16) — implemented
 
-**The commit point is the generation file.** `evolve(fitnesses)` works as follows:
+Implemented in `src/run.rs`; its module documentation is the reference.
 
-1. Validate the fitness array (no state changes yet).
-2. Build `next = self.evolved(&fitnesses)` from a **clone** of the population and its RNG.
-   This step is pure: `self` is not changed.
-3. Write `generation-k.msgpack` atomically, with `disposition: Evolved`. ← **commit**
-4. Write `working.msgpack` (generation k+1) atomically.
-5. Update `manifest.msgpack` atomically. The manifest is only a cache and can be rebuilt by
-   scanning `runs/`.
-6. `*self = next`.
+Each generation file holds the population **exactly as it was evaluated**, including the
+random generator's position and every counter, together with the submitted fitness. Since
+evolution is deterministic, the next generation can always be recomputed from the newest
+generation file. That gives one rule:
 
-If step 1, 2 or 3 fails, return `Err` and leave `self` at generation k: nothing was
-committed. If step 4 or 5 fails, the evolution *has* committed: set `*self = next`,
-remember that the working file is stale and rewrite it on the next operation, and return
-`Err(Persistence { committed: true, .. })` so the caller knows. Memory and disk stay
-consistent, because `working(k+1)` can always be rebuilt from `working(k)` plus the
-committed `generation-k`.
+**The newest generation file is the commit point.** If generation `L` is the newest, the
+current generation is `L + 1`. It is read from `working.msgpack` if that file holds
+`L + 1`, and recomputed from generation file `L` otherwise.
 
-`finalize_generation(fitnesses)` writes `generation-k` with `disposition: Finalized`, then
-deletes `working.msgpack` and marks the run finalized in the manifest.
+- `evolve(fitness)`: validate, compute the next generation without changing anything,
+  write generation file `k` (**commit**), switch to the new generation, then write
+  `working.msgpack` for `k + 1`.
+  - If anything fails before the commit, the error says `committed: false` and nothing
+    changed.
+  - If only the working file fails, the error says `committed: true`. The run has moved
+    on, and the working file is rebuilt on the next `evolve` or `open`.
+- `finalize_generation(fitness)`: write generation file `k` (commit), then delete
+  `working.msgpack`, and end the session. **Finalized runs can always be resumed**:
+  `Run::open` recomputes `k + 1` from generation file `k`.
+- `Run::open` also handles every crash state with the same rule. With no generation file,
+  the current generation is `working.msgpack`, or, if that is missing too, generation 0
+  recreated from the seed.
+- A crash between claiming a run directory and writing `run.msgpack` leaves an empty
+  directory. It is not a run: listings must skip directories without `run.msgpack`.
 
-**Recovery when a run is opened**, with `k` = the generation recorded in `working.msgpack`:
+Atomic writes: write `.<name>.tmp-<pid>-<n>` in the same directory, `sync_all`, `rename`
+over the target, then `fsync` the directory (Unix). `Run::open` removes leftover temporary
+files.
 
-| `generation-k` on disk? | Disposition | Action |
-|---|---|---|
-| no | — | Resume at generation k. It still needs to be evaluated. |
-| yes | `Evolved` | The crash happened between steps 3 and 4. Recompute k+1 **deterministically** from `working(k)` and the fitnesses recorded in `generation-k`, then write the working file. |
-| yes | `Finalized` | The crash happened before the working file was deleted. Delete it now. |
+Runs with `Persistence::InMemory` write nothing and have no history.
 
-Atomic write helper: write `.<name>.tmp-<pid>-<n>` in the same directory, call
-`sync_all`, `rename` it over the target, then `fsync` the directory (Unix only). Old temp
-files are removed when the run is opened.
+**Forking** (`Run::fork(root, source, generation)`, R22). Because every generation file is
+a complete snapshot, any recorded generation can be the start of a new run:
 
-Runs without persistence (`Storage::InMemory`) skip steps 3–5. They have no history.
+- The fork gets a new run ID. Its current generation is the source's generation `k`
+  exactly as it was before evaluation. Submitting the same fitness as the source
+  reproduces the source's generation `k + 1`; different fitness gives a new branch, just
+  as deterministic.
+- Generation files `0..k` are copied (byte for byte), so the fork's history and lineage
+  are complete on their own, even if the source is deleted later.
+- `run.msgpack` records `forked_from: { run, generation }`. Older run files without the
+  field read as "not a fork".
+- `run.msgpack` is written **last**: a crash part-way through a fork leaves a directory
+  without `run.msgpack`, which is not a run. The source run is never modified.
 
-### 2.7 Contents of generation files ([REQ] §14.7)
+### 2.7 Contents of generation files ([REQ] §14.7) — implemented
 
-Each generation file is a **complete, self-contained snapshot**, so it can be read without
-any other generation file. It contains:
+Each generation file is a **complete, self-contained snapshot** (`persist::v1::GenerationFile`):
 
-- the generation number, the disposition, and summary statistics;
-- one record per individual, in population order: `id`, `parents`, `species_id`,
-  `fitness`, `genome`;
-- one record per species: `id`, representative genome, member IDs, `created_gen`,
-  `best_fitness_ever`, `last_improved_gen`, and slots allotted (for an `Evolved` file).
-
-Species records are small next to the genomes, so storing references instead would save
-little and make the files harder to read.
+- the submitted fitness array and summary statistics (best, mean, number of species);
+- the full population state as evaluated: generation number, random generator position,
+  innovation records, counters, stagnation records;
+- one record per individual, in population order: `id`, `parents`, `species_id`, genome;
+- one record per species: `id`, representative genome, member positions,
+  `created_generation`, `best_fitness`, `last_improved_generation`.
 
 ### 2.8 Public inspection types ([REQ] §14.8, R18, R20)
 
@@ -327,6 +366,7 @@ See §4.
 | R19 | 12 | Structured `TyrosineError`, with no panics or assertions in public paths (absorbs F7) | 1 (begun), 5 (done) |
 | R20 | 11 | Inspection: run metadata, generation history, individuals, genomes, species, and lineage in both directions (absorbs F4) | 5 (live run), 6 (history) |
 | R21 | 2 | A GUI for browsing runs, as a *future* application. Its only requirement for now is that the history data be enough to support it | — |
+| R22 | — | Fork a run from any recorded generation (maintainer request, after [REQ] was written) | done; server `ForkRun` in 7 |
 
 ### 3.4 Features and code quality (kept from [AUDIT])
 
@@ -394,89 +434,74 @@ reproduced.
   (§2.5).
 - **Q5 Scope of determinism. Decided:** no timestamps are stored. The creation timestamp
   was removed from [REQ] §7. The run ID is the only value outside the guarantee.
-- **Q6 In-memory runs. Decided:** `Storage::InMemory` is supported. It has no history, and
-  `History` and the inspection calls for past generations return
-  `Err(NoPersistence)` for it.
+- **Q6 In-memory runs. Decided:** `Persistence::InMemory` is supported. It writes
+  nothing and has no history.
 - **Q7 Edition 2026. Resolved:** the maintainer set it back to 2024.
+- **Q8 Finalizing. Decided:** finalizing ends a session, not a run. Finalized runs can
+  always be resumed (§2.6).
+- **Q9 License. Decided: MPL-2.0** (switched from "GPL-2.0 OR GPL-3.0"). Changes to
+  Tyrosine's own files must stay open; programs that use Tyrosine can have any license.
+  No other contributor's code remains in the tree (Lexuan's and Nauxe's commits only
+  touched files that were deleted before the switch). The mascot is Nauxe's artwork and
+  is not covered by the MPL. Every Rust source file carries the MPL notice (Exhibit A);
+  add it to new files too.
 
 ---
 
 ## 6. Phased roadmap
 
-Each phase lands as small commits, and its acceptance criteria must hold before the next
-phase starts. At the end of each phase, update `SPECIFICATION.md` to match the code and
-mark the finished items here.
+Phases land as small commits. Each phase's acceptance criteria must hold before the next
+one starts. Every commit must keep CI green: formatting, clippy with warnings as errors,
+rustdoc, and all tests in release mode.
 
-### Phase 0: Build and clean up
-B1 (remove SQLite, `rusqlite`, `tempfile`, `set_database`, `save_generation`),
-B11, B12, S12. Add a root `Cargo.toml` workspace with `tyrosine` as its only member (R1
-prep). Add F13 CI, running on Linux, macOS and Windows (Q4). Put a note at the top of
-`SPECIFICATION.md` saying that its description of SQLite persistence is out of date, with
-a link to this plan.
-**Acceptance:** `cargo build`, `cargo clippy` and `cargo test` run. Tests that fail because
-of behaviour are allowed and marked `#[ignore]` with a reason.
+### Phases 0–3 — done
+Build and clean-up, no panics, determinism, and XOR learning. See §0.
 
-### Phase 1: No panics from ordinary input
-B3, B5, B6. R8 together with B4 and B13 (the selection algorithm in §2.1). Introduce
-`TyrosineError` (R19) for wrong input or fitness length and for non-finite fitness. Change
-`evolve` and `activate_index` to return `Result`.
-**Acceptance:** a property test that runs random fitness arrays (negative, zero, equal,
-mixed) for 50 generations never panics and always keeps P.
+### Phase 4: Paper fidelity — mostly done
+Done: D4, D5, D8 + F3, D9, D10, D12–D14, D16, D17 (all configurable in `NeatConfig`).
+The weight parameters `weight_init_range` (2.0), `weight_perturb_power` (3.0) and
+`weight_limit` (5.0) are not given by the papers. They were tuned on XOR and are documented
+that way.
 
-### Phase 2: Determinism foundation
-F1 `NeatConfig`. R11: a ChaCha8 RNG owned by `Population` and passed explicitly through
-initialisation, mutation, crossover, speciation, specimen choice and reproduction; remove
-every `rand::rng()` and `rand::random()`; replace hash iteration; add the clippy
-`disallowed_types` lint; pin the RNG crates. D3 (stable speciation order), S8, S11.
-Representative choice uses the passed RNG.
-**Acceptance:** golden test (a) passes. A `grep` for `rand::rng\|rand::random` finds
-nothing.
+Left:
+- D11: add `NeatConfig::mutate_crossover_offspring: bool` (default `true`). When false,
+  crossover children are not mutated.
+- Unit tests for rules that so far are only covered by the XOR test:
+  - species stagnation: a species stuck for `species_stagnation_limit` generations gets no
+    offspring, unless it is the only one left;
+  - population stagnation: only the top two species reproduce, and the counter restarts;
+  - `mutate_only_rate` and `interspecies_mating_rate` (statistical checks with fixed
+    seeds; for interspecies mating, check that the two parents' species differ).
 
-### Phase 3: It learns XOR
-D1, B2, D2, B8 + B7, B9 (split map and global node counter), D6, D7, B10, S1, D18. Write
-`examples/xor.rs`.
-**Acceptance:** the XOR integration test passes; the species count stays around 5–30 at
-P = 150; golden fixture (b) is committed.
+**Acceptance:** the XOR test still passes. If the golden hash changes (D11 adds a config
+field but should not change results with the default), find out why before updating it.
 
-### Phase 4: Paper fidelity
-D4 + B15, D5, D8 + F3, D9 + B14, D10, D11, D12, D13, D14 (with `libm`),
-D16, D17. Defaults follow the paper; the values come from P2 and are labelled that way in
-`NeatConfig`'s rustdoc.
-**Acceptance:** each rule has a unit test; XOR performs at least as well as in Phase 3;
-the golden fixture is regenerated on purpose and the reason is recorded in the commit
-message.
+### Phase 5: Run API and read-only views
+Implement [`INTERFACES.md`](INTERFACES.md) §1: batch and subset activation, the view types,
+the inspection methods, and the final public/private boundary (`Population` becomes
+private). Rustdoc on every public item. Rewrite `examples/xor.rs`, `tests/xor.rs` and the
+crate doc example to use `Run`.
+**Acceptance:** `cargo doc` gives no warnings; batch output equals a loop of single
+activations; the XOR test passes through `Run`.
 
-### Phase 5: Run API, lineage and inspection
-R2–R5, R6/R7 in memory (the next population is built separately from `self`, as in steps
-1–2 and 6 of §2.6), R9 (individual IDs and parents, Q1), R18 (`Run` facade, private
-internals, views), R19 finished (no `assert!` left in public paths), R20 for the live run,
-F11 (`Network` and batch activation over it), S2–S7. Rustdoc on every public item and doc
-examples. Rewrite `examples/xor.rs` to use only the public API.
-**Acceptance:** `cargo doc` gives no warnings; the public API exposes no type from the
-private list in §2.8; batch output equals a loop of single activations; benchmark the
-batch activation of P = 150 on XOR inputs and record the result.
-
-### Phase 6: Persistence and history
-`Storage` trait with directory and in-memory implementations (Q6), the atomic write helper,
-`persist::v1` DTOs (R14, R15), the layout (R13), working and generation files, the seed and
-RNG state (R12), the species counter (R10), the commit protocol and recovery (R16, §2.6),
-the run lock file, the rebuildable manifest, `Run::open`, and `History` for reading back
-(R20: generations, individuals, lineage in both directions).
-**Acceptance:** all persistence and recovery tests in §4 pass, including fault injection
-at every step and the check that a resumed run matches an uninterrupted one.
+### Phase 6: History and the rest of persistence
+Implement [`INTERFACES.md`](INTERFACES.md) §2: `History` (runs, generations, one
+generation, lineage), the manifest cache, the run lock file (`RunBusy`), and TOML
+configuration. Forking already exists; `History` and `RunInfo` must report
+`forked_from`. The commit protocol, file formats and crash recovery already exist; do not
+change them without the maintainer.
+**Acceptance:** history tests on a real directory and on `MemStorage`; a run that another
+`Run` holds open returns `RunBusy`; a deleted manifest is rebuilt.
 
 ### Phase 7: `tyrosine-server`
-R1 + R17: the new workspace crate, the `interprocess` transport, framing, handshake,
-`Op` covering the whole public API, the session registry, `RunBusy`, and disconnect
-semantics (§2.3, §2.4). A small `examples/` client written in another language, such as
-Python with `msgpack`, shows that clients in other languages work.
-**Acceptance:** the server tests in §4 pass, and XOR runs end to end through the
-Python client.
+Implement [`INTERFACES.md`](INTERFACES.md) §3.
+**Acceptance:** as listed there, including the Python XOR client.
 
 ### Phase 8: Extras and performance
 Parallel batch activation behind a feature flag (determinism test (c)), F5 (dynamic
-threshold), F12 (DOT export), criterion benchmarks, and a pole-balancing example (with
-velocities, because the networks are feed-forward).
+threshold), F12 (DOT export), S2 (faster add-connection sampling; changes results, so it
+needs a deliberate golden-hash update), criterion benchmarks, and a pole-balancing example
+(with velocities, because the networks are feed-forward).
 
 ### Future goals (after Phase 8)
 - **G1 Recurrent networks** (Q3, absorbs F6 and D15). An opt-in
@@ -497,13 +522,19 @@ velocities, because the networks are feed-forward).
 
 ## 7. Handoff notes
 
-- Start with Phase 0. Every test panics until the SQLite code is removed (B1).
-- After Phase 3, treat the XOR test and the golden determinism fixture as the two main
-  regression tests. Any change to the fixture must be intentional and explained.
-- Don't "fix" fitness sharing: `species_mean / Σ species_mean` is P1 eq. 2. The problem was
-  the raw signed input, and §2.1 handles it.
-- Determinism is broken easily. Any new `HashMap` iteration, any RNG that is not passed in
-  explicitly, any parallel reduction, or a bump of the `rand*` crates can break it.
+- Read the module documentation in `tyrosine/src/` first; the invariants are written there
+  (especially `genome.rs` and `run.rs`).
+- The two main regression tests are `tests/xor.rs` and `golden_fixture` in
+  `src/population.rs`. Any change to the golden hash must be intentional and explained in
+  the commit message.
+- Determinism is broken easily: iterating a hash map, an RNG not passed in explicitly, a
+  platform float function, a parallel reduction, or a bump of `rand_chacha`. The clippy
+  configuration (`clippy.toml`) blocks the common cases.
+- Genome invariant 3 (no cycles over *all* genes, enabled or not) is what makes
+  feed-forward networks safe. Anything that adds a gene must keep it; see
+  `Genome::crossover` for the pattern.
+- Don't "fix" fitness sharing: the species share is the mean rank score, which is P1 eq. 2
+  applied to rank scores (§2.1).
 - Where P1 is silent, the values come from P2 and are labelled as such. Check them against
   the original paper before treating them as authoritative.
 - Don't commit build artifacts or scratch files. `.gitignore` covers `**/target`.

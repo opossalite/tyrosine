@@ -3,6 +3,11 @@
 > Audience: engineers and AI agents taking over this codebase.
 > Companion document: [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) (bugs, paper deviations, roadmap).
 > Snapshot date: 2026-12-12, commit `7caa210`, crate version `0.9.0`.
+>
+> **Historical document.** This describes the code before the rewrite on branch
+> `core-phases-0-3` (SQLite persistence, no determinism, untyped nodes, and so on). It is
+> kept for its paper references (§1, §4). For the current design, read the module
+> documentation in `tyrosine/src/` and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
 
 ---
 
@@ -25,7 +30,7 @@ Topologies), the genetic algorithm that evolves both the *weights* and the
 Scope (per `notes.txt`): **Rust-only** for now. Python bindings (pyo3) and a
 `tyrosine-common` split existed historically and may return after the crate stabilizes.
 
-License: dual GPL-2.0 OR GPL-3.0.
+License: dual GPL-2.0 OR GPL-3.0 at the time of this snapshot (now MPL-2.0, see `LICENSE`).
 
 ---
 
