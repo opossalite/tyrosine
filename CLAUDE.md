@@ -22,8 +22,10 @@ IPC server planned so other languages can use it.
   ```sh
   cargo fmt --all --check
   cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy --workspace --all-targets --all-features -- -D warnings
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   cargo test --workspace --release
+  cargo test --workspace --release --all-features
   ```
 - Work directly on `master`. Commit only when the maintainer asks.
 - Every new Rust file starts with the MPL-2.0 notice (copy it from any existing file).

@@ -16,7 +16,7 @@
 //!    create a cycle, so every genome always yields a valid feed-forward network.
 //! 4. No connection targets the bias or an input node.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,9 +35,13 @@ pub type Innovation = u64;
 /// The role of a node in the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum NodeKind {
+    /// The bias node: always 1. Node ID 0.
     Bias,
+    /// An input node. Node IDs `1..=num_inputs`.
     Input,
+    /// An output node, directly after the inputs.
     Output,
+    /// A hidden node, added by evolution. Has an ID above all outputs.
     Hidden,
 }
 
@@ -178,13 +182,57 @@ impl Genome {
 
     /// Every node that can reach `node` through connection genes (enabled or not),
     /// including `node` itself.
+    ///
+    /// Works from the connections alone, because crossover calls it while the child is
+    /// still being built and not every endpoint is in `self.nodes` yet.
     pub(crate) fn ancestors(&self, node: NodeId) -> BTreeSet<NodeId> {
+        let mut incoming: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for c in &self.connections {
+            incoming.entry(c.target).or_default().push(c.source);
+        }
         let mut found = BTreeSet::from([node]);
         let mut stack = vec![node];
         while let Some(current) = stack.pop() {
-            for conn in self.connections.iter().filter(|c| c.target == current) {
-                if found.insert(conn.source) {
-                    stack.push(conn.source);
+            for &source in incoming.get(&current).into_iter().flatten() {
+                if found.insert(source) {
+                    stack.push(source);
+                }
+            }
+        }
+        found
+    }
+
+    /// The position of a node in `self.nodes`, which is sorted by ID.
+    fn node_position(&self, id: NodeId) -> Option<usize> {
+        self.nodes.binary_search_by_key(&id, |n| n.id).ok()
+    }
+
+    /// For every node (by position), the positions of the nodes with a connection into
+    /// it. One pass over the connections, so graph searches need not rescan them. Only
+    /// for complete genomes, where every connection's endpoints are in `self.nodes`.
+    fn incoming(&self) -> Vec<Vec<usize>> {
+        let mut incoming = vec![Vec::new(); self.nodes.len()];
+        for c in &self.connections {
+            if let (Some(source), Some(target)) =
+                (self.node_position(c.source), self.node_position(c.target))
+            {
+                incoming[target].push(source);
+            }
+        }
+        incoming
+    }
+
+    /// Which nodes (by position) can reach the node at `start` through `incoming`,
+    /// including `start` itself. Linear in the size of the genome.
+    fn reaching(&self, incoming: &[Vec<usize>], start: usize) -> Vec<bool> {
+        let mut found = vec![false; self.nodes.len()];
+        found[start] = true;
+        let mut stack = vec![start];
+        while let Some(current) = stack.pop() {
+            for &source in &incoming[current] {
+                if !found[source] {
+                    found[source] = true;
+                    stack.push(source);
                 }
             }
         }
@@ -356,35 +404,24 @@ impl Genome {
     /// Add a connection between two unconnected nodes, chosen uniformly among all
     /// directed pairs that keep the genome valid: the target is a hidden or output node,
     /// the pair is not already connected (in either state), and no cycle is created.
+    ///
+    /// Listing every valid pair costs time proportional to the square of the number of
+    /// nodes, so a few random pairs are tried first. Each try is uniform over all pairs,
+    /// so the first valid one is uniform over the valid pairs, exactly like a draw from
+    /// the full list. Only if every try fails (the genome is nearly fully connected) is
+    /// the full list built.
     pub(crate) fn add_connection(
         &mut self,
         config: &NeatConfig,
         tracker: &mut InnovationTracker,
         rng: &mut Rng,
     ) {
-        let existing: BTreeSet<(NodeId, NodeId)> = self
-            .connections
-            .iter()
-            .map(|c| (c.source, c.target))
-            .collect();
-        let mut candidates = Vec::new();
-        for source in &self.nodes {
-            // A target that is an ancestor of the source would close a cycle.
-            let ancestors = self.ancestors(source.id);
-            for target in &self.nodes {
-                if matches!(target.kind, NodeKind::Bias | NodeKind::Input)
-                    || ancestors.contains(&target.id)
-                    || existing.contains(&(source.id, target.id))
-                {
-                    continue;
-                }
-                candidates.push((source.id, target.id));
-            }
-        }
-        if candidates.is_empty() {
+        let Some((source, target)) = self
+            .draw_connection(rng)
+            .or_else(|| self.pick_from_all_connections(rng))
+        else {
             return;
-        }
-        let (source, target) = candidates[rng::index(rng, candidates.len())];
+        };
         let innovation = tracker.connection(source, target);
         let weight = rng::symmetric(rng, config.weight_init_range);
         self.insert_connection(ConnectionGene {
@@ -394,6 +431,62 @@ impl Genome {
             weight,
             enabled: true,
         });
+    }
+
+    /// How many random pairs `add_connection` tries before listing all valid pairs.
+    const CONNECTION_DRAWS: usize = 12;
+
+    /// The first valid pair among a few random draws, if any.
+    fn draw_connection(&self, rng: &mut Rng) -> Option<(NodeId, NodeId)> {
+        let count = self.nodes.len();
+        let mut incoming = None; // built only if a draw gets that far
+        for _ in 0..Self::CONNECTION_DRAWS {
+            let source = rng::index(rng, count);
+            let target = rng::index(rng, count);
+            let (source_id, target_node) = (self.nodes[source].id, &self.nodes[target]);
+            if matches!(target_node.kind, NodeKind::Bias | NodeKind::Input)
+                || self
+                    .connections
+                    .iter()
+                    .any(|c| c.source == source_id && c.target == target_node.id)
+            {
+                continue;
+            }
+            let incoming = incoming.get_or_insert_with(|| self.incoming());
+            if self.reaching(incoming, source)[target] {
+                continue; // the target is an ancestor of the source: a cycle
+            }
+            return Some((source_id, target_node.id));
+        }
+        None
+    }
+
+    /// A uniformly chosen valid pair, from the list of all of them.
+    fn pick_from_all_connections(&self, rng: &mut Rng) -> Option<(NodeId, NodeId)> {
+        let existing: BTreeSet<(NodeId, NodeId)> = self
+            .connections
+            .iter()
+            .map(|c| (c.source, c.target))
+            .collect();
+        let incoming = self.incoming();
+        let mut candidates = Vec::new();
+        for (position, source) in self.nodes.iter().enumerate() {
+            // A target that is an ancestor of the source would close a cycle.
+            let ancestors = self.reaching(&incoming, position);
+            for (target, &is_ancestor) in self.nodes.iter().zip(&ancestors) {
+                if matches!(target.kind, NodeKind::Bias | NodeKind::Input)
+                    || is_ancestor
+                    || existing.contains(&(source.id, target.id))
+                {
+                    continue;
+                }
+                candidates.push((source.id, target.id));
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(candidates[rng::index(rng, candidates.len())])
     }
 
     // ------------------------------------------------------------------------------
@@ -896,6 +989,122 @@ mod tests {
             (7300..7700).contains(&disabled),
             "about 75% disabled, got {disabled}"
         );
+    }
+
+    /// Every pair `add_connection` may add, found the slow, obvious way.
+    fn valid_pairs(g: &Genome) -> Vec<(NodeId, NodeId)> {
+        let mut pairs = Vec::new();
+        for source in &g.nodes {
+            for target in &g.nodes {
+                let taken = g
+                    .connections
+                    .iter()
+                    .any(|c| c.source == source.id && c.target == target.id);
+                if !matches!(target.kind, NodeKind::Bias | NodeKind::Input)
+                    && !taken
+                    && !g.creates_cycle(source.id, target.id)
+                {
+                    pairs.push((source.id, target.id));
+                }
+            }
+        }
+        pairs
+    }
+
+    /// Call `add_connection` many times on copies of `g` and count which pair was added.
+    fn tally_added_connections(g: &Genome, trials: usize) -> BTreeMap<(NodeId, NodeId), usize> {
+        let cfg = NeatConfig::default();
+        let mut tracker =
+            InnovationTracker::new(Genome::first_hidden_id(g.num_inputs, g.num_outputs));
+        let mut rng = rng::from_seed(99);
+        let mut counts = BTreeMap::new();
+        for _ in 0..trials {
+            let mut copy = g.clone();
+            copy.add_connection(&cfg, &mut tracker, &mut rng);
+            copy.check_invariants();
+            let added: Vec<_> = copy
+                .connections
+                .iter()
+                .filter(|c| !g.connections.iter().any(|o| o.innovation == c.innovation))
+                .collect();
+            assert_eq!(added.len(), usize::from(!valid_pairs(g).is_empty()));
+            for c in added {
+                *counts.entry((c.source, c.target)).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// Each valid pair must be chosen with probability 1/K, within five standard deviations.
+    fn assert_uniform(g: &Genome, trials: usize) {
+        let valid = valid_pairs(g);
+        let counts = tally_added_connections(g, trials);
+        assert!(
+            counts.keys().all(|p| valid.contains(p)),
+            "an invalid pair was added"
+        );
+        let k = valid.len() as f64;
+        let expected = trials as f64 / k;
+        let sigma = (trials as f64 * (1.0 / k) * (1.0 - 1.0 / k)).sqrt();
+        for pair in &valid {
+            let n = counts.get(pair).copied().unwrap_or(0) as f64;
+            assert!(
+                (n - expected).abs() <= 5.0 * sigma,
+                "pair {pair:?} was chosen {n} times, expected about {expected:.0} (±{sigma:.0})"
+            );
+        }
+    }
+
+    #[test]
+    fn add_connection_is_uniform_over_the_valid_pairs() {
+        // Bias 0, inputs 1-2, output 3, hidden 4-6: a chain 1→4→5→3 and a side branch 2→6.
+        let g = Genome::from_parts(
+            2,
+            1,
+            &[4, 5, 6],
+            &[
+                // High innovation numbers, so the test's fresh tracker cannot collide.
+                (1000, 1, 4, 1.0, true),
+                (1001, 4, 5, 1.0, true),
+                (1002, 5, 3, 1.0, true),
+                (1003, 2, 6, 1.0, false),
+            ],
+        );
+        assert!(valid_pairs(&g).len() > 10, "a rich enough set to test");
+        assert_uniform(&g, 30_000);
+    }
+
+    #[test]
+    fn add_connection_in_a_nearly_complete_genome_uses_the_full_list() {
+        // Bias 0, input 1, output 2, hidden 3-4, every forward connection except 4→2. Only
+        // two pairs are valid (4→2 and 2→4), so random draws mostly fail and the list of
+        // all pairs has to take over.
+        let all = [
+            (0, 3),
+            (0, 4),
+            (0, 2),
+            (1, 3),
+            (1, 4),
+            (1, 2),
+            (3, 4),
+            (3, 2),
+        ];
+        let connections: Vec<_> = all
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, t))| (1000 + i as Innovation, s, t, 1.0, true))
+            .collect();
+        let g = Genome::from_parts(1, 1, &[3, 4], &connections);
+        assert_eq!(valid_pairs(&g), vec![(2, 4), (4, 2)]);
+        assert_uniform(&g, 4_000);
+
+        // With 4→2 as well, nothing can be added, and nothing is.
+        let mut full = connections.clone();
+        full.push((1008, 4, 2, 1.0, true));
+        let g = Genome::from_parts(1, 1, &[3, 4], &full);
+        assert!(valid_pairs(&g).is_empty());
+        let counts = tally_added_connections(&g, 50);
+        assert!(counts.is_empty());
     }
 
     #[test]

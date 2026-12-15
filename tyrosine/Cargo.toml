@@ -2,6 +2,7 @@
 name = "tyrosine"
 version = "0.10.0"
 edition = "2024"
+rust-version = "1.89"
 authors = ["Terrior"]
 description = "Rust implementation of the NEAT neuroevolution algorithm."
 repository = "https://github.com/opossalite/tyrosine"
@@ -18,6 +19,23 @@ libm = "=0.2.15"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 rmp-serde = "1"
+toml = "1.2.3"
+rayon = { version = "1", optional = true }
+
+[features]
+# Activate the individuals of a batch on several threads. Results are identical to the
+# single-threaded ones (plan §2.5): only activation, which is pure, runs in parallel.
+parallel = ["dep:rayon"]
 
 [dev-dependencies]
+criterion = "0.8.2"
 sha2 = "0.10"
+
+[[bench]]
+name = "neat"
+harness = false
+
+[[example]]
+name = "pole"
+# Run the physics checks in the example's `tests` module with `cargo test`.
+test = true

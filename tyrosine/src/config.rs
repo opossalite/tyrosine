@@ -70,8 +70,19 @@ pub struct NeatConfig {
     pub disjoint_coefficient: f64,
     /// c3: weight of the mean weight difference of matching genes. \[P1\]: 0.4.
     pub weight_coefficient: f64,
-    /// δt: genomes closer than this belong to the same species. \[P1\]: 3.0.
+    /// δt: genomes closer than this belong to the same species. \[P1\]: 3.0. With
+    /// `target_species` set, this is only the starting value.
     pub compatibility_threshold: f64,
+    /// Aim for this many species by adjusting the compatibility threshold after every
+    /// generation: up by `compatibility_threshold_step` when there are more species, down
+    /// when there are fewer (not below `min_compatibility_threshold`). The current
+    /// threshold is saved with each generation. `None` (the default) keeps the threshold
+    /// fixed, as in \[P1\]. Not in the papers; NEAT implementations commonly offer it.
+    pub target_species: Option<u32>,
+    /// How far the threshold moves per generation when `target_species` is set.
+    pub compatibility_threshold_step: f64,
+    /// The lowest threshold `target_species` may lead to.
+    pub min_compatibility_threshold: f64,
     /// If the larger genome has fewer connection genes than this, the normaliser N is 1
     /// (\[P2\]: 20). Set to 0 to always normalise by the larger genome's size.
     pub small_genome_threshold: usize,
@@ -107,6 +118,9 @@ pub struct NeatConfig {
     /// When a matching gene is disabled in either parent, the chance that the child's
     /// copy is disabled too. \[P2\]: 0.75.
     pub disable_inherit_rate: f64,
+    /// Whether crossover children are also mutated. Mutated copies of a single parent
+    /// (`mutate_only_rate`) are always mutated. \[P2\] mutates every offspring.
+    pub mutate_crossover_offspring: bool,
     /// Chance that an offspring is a mutated copy of one parent instead of a crossover
     /// child (when its species has two or more survivors). \[P2\]: 0.25.
     pub mutate_only_rate: f64,
@@ -137,6 +151,9 @@ impl Default for NeatConfig {
             disjoint_coefficient: 1.0,
             weight_coefficient: 0.4,
             compatibility_threshold: 3.0,
+            target_species: None,
+            compatibility_threshold_step: 0.3,
+            min_compatibility_threshold: 0.3,
             small_genome_threshold: 20,
             initial_connectivity: InitialConnectivity::Full,
             weight_init_range: 2.0,
@@ -148,6 +165,7 @@ impl Default for NeatConfig {
             add_connection_rate: 0.05,
             toggle_enable_rate: 0.0,
             disable_inherit_rate: 0.75,
+            mutate_crossover_offspring: true,
             mutate_only_rate: 0.25,
             interspecies_mating_rate: 0.001,
             species_stagnation_limit: 15,
@@ -160,6 +178,57 @@ impl Default for NeatConfig {
 }
 
 impl NeatConfig {
+    /// Read a configuration from TOML text.
+    ///
+    /// Settings that are missing keep their default values, so an empty string gives
+    /// [`NeatConfig::default`]. Unknown settings are an error (a misspelled name must not
+    /// be silently ignored), and so is any value that [`NeatConfig::validate`] rejects.
+    /// Names are the field names of this struct:
+    ///
+    /// ```
+    /// use tyrosine::{Activation, InitialConnectivity, NeatConfig};
+    ///
+    /// let config = NeatConfig::from_toml_str(
+    ///     r#"
+    ///     compatibility_threshold = 4.0
+    ///     activation = "Tanh"
+    ///     initial_connectivity = { Partial = 0.5 }
+    ///     "#,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(config.compatibility_threshold, 4.0);
+    /// assert_eq!(config.activation, Activation::Tanh);
+    /// assert_eq!(config.initial_connectivity, InitialConnectivity::Partial(0.5));
+    /// assert_eq!(config.add_node_rate, NeatConfig::default().add_node_rate);
+    /// ```
+    pub fn from_toml_str(text: &str) -> Result<NeatConfig, TyrosineError> {
+        let table: toml::Table = text
+            .parse()
+            .map_err(|e| TyrosineError::InvalidConfig(format!("not valid TOML: {e}")))?;
+        NeatConfig::from_toml_table(table)
+    }
+
+    pub(crate) fn from_toml_table(table: toml::Table) -> Result<NeatConfig, TyrosineError> {
+        // The names of all settings, taken from the struct itself so they cannot drift.
+        // Every optional setting is filled in, because TOML has no way to write `None`.
+        let all_set = NeatConfig {
+            target_species: Some(1),
+            ..NeatConfig::default()
+        };
+        let known =
+            toml::Table::try_from(all_set).expect("the configuration is representable as TOML");
+        if let Some(name) = table.keys().find(|k| !known.contains_key(*k)) {
+            return Err(TyrosineError::InvalidConfig(format!(
+                "unknown setting `{name}`"
+            )));
+        }
+        let config: NeatConfig = table
+            .try_into()
+            .map_err(|e| TyrosineError::InvalidConfig(e.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Check that every value is in range.
     pub fn validate(&self) -> Result<(), TyrosineError> {
         fn non_negative(name: &str, v: f64) -> Result<(), TyrosineError> {
@@ -194,6 +263,19 @@ impl NeatConfig {
         non_negative("disjoint_coefficient", self.disjoint_coefficient)?;
         non_negative("weight_coefficient", self.weight_coefficient)?;
         positive("compatibility_threshold", self.compatibility_threshold)?;
+        if self.target_species == Some(0) {
+            return Err(TyrosineError::InvalidConfig(
+                "target_species must be at least 1".into(),
+            ));
+        }
+        positive(
+            "compatibility_threshold_step",
+            self.compatibility_threshold_step,
+        )?;
+        positive(
+            "min_compatibility_threshold",
+            self.min_compatibility_threshold,
+        )?;
         if let InitialConnectivity::Partial(p) = self.initial_connectivity {
             probability("initial_connectivity", p)?;
         }

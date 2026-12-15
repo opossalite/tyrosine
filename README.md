@@ -12,6 +12,33 @@ weights in addition to an optimal neural network structure.
 
 Link to original paper <a href="https://nn.cs.utexas.edu/downloads/papers/stanley.cec02.pdf" target="_blank">here</a>.
 
+## Usage
+**From Rust**, add the `tyrosine` crate. You activate the networks and compute their
+fitness yourself; Tyrosine evolves the next generation:
+
+```rust
+use tyrosine::{NeatConfig, Persistence, Run, RunConfig};
+
+let config = RunConfig {
+    num_inputs: 2,
+    num_outputs: 1,
+    population_size: 150,
+    seed: 42,
+    neat: NeatConfig::default(),
+};
+// `Persistence::Directory(path)` also keeps every generation on disk, so a run can be
+// resumed, forked from any generation, and inspected later with `History`.
+let mut run = Run::create(config, Persistence::InMemory).unwrap();
+let inputs = vec![vec![1.0, 0.0]; 150]; // one row per individual
+let outputs = run.activate(&inputs).unwrap();
+let fitness: Vec<f64> = outputs.iter().map(|row| row[0]).collect();
+run.evolve(&fitness).unwrap();
+```
+
+**From any other language**, run `tyrosine-server --root <directory>` and talk to it over
+a local socket with length-prefixed MessagePack. `tyrosine-server/examples/python_client.py`
+evolves XOR from Python and documents the protocol.
+
 ## Implementation Specifics
 There are several instances where specific features are up to the implementer's choice.
 Here are some choices we made:

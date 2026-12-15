@@ -28,8 +28,7 @@ still work. Severity: 🔴 critical · 🟠 major · 🟡 minor.
 
 ## 0. Where things stand
 
-**Done** (commit `d66b02a`): Phases 0–3, most of Phase 4, and the core of
-Phase 6. In detail:
+**Done**: Phases 0–7. In detail:
 
 - Builds as a Cargo workspace. SQLite is gone. CI checks formatting, clippy (warnings are
   errors), rustdoc and the tests, and runs the tests on Linux, macOS and Windows.
@@ -52,11 +51,11 @@ Phase 6. In detail:
   existing run. Submitting the same fitness reproduces the source exactly; different
   fitness gives a new deterministic branch (§2.6).
 
-Items finished by the rewrite: B1–B15, D1–D10, D12–D14, D16–D18, R5, R6, R7, R8, R9,
-R11, R12, R13 (run directories), R14, R15, R16, R19 (for the current API), F1, F3, F10,
+Items finished by the rewrite: B1–B15, D1–D14, D16–D18, R5, R6, R7, R8, R9,
+R11, R12, R13 (run directories), R14, R15, R16, R3, R4, R18, R19, R20 (live run), F1, F3, F10,
 F11, F13, S1, S3–S8, S11, S12.
 
-**Left for Phases 4–8:** see §6. The interfaces are fixed in [`INTERFACES.md`](INTERFACES.md).
+**Phase 8:** done (see §6). The interfaces are fixed in [`INTERFACES.md`](INTERFACES.md).
 
 The order of work followed [REQ] §15: correctness → determinism → persistence → workflow →
 API/IPC → inspection → performance.
@@ -158,7 +157,7 @@ species gets all P slots.
 - The server keeps a registry `RunId → Arc<Mutex<Run>>`. A session opens a run and holds it
   exclusively. A second session that tries to open the same run gets `RunBusy`.
   Read-only history queries do not need exclusive access.
-- A lock file in each run directory (advisory lock, `fs4` crate) also prevents two
+- A lock file in each run directory (advisory lock, `std::fs::File::try_lock`) also prevents two
   *processes* from writing the same run.
 - If a session disconnects without finalizing, the run is only closed. Its
   `working.msgpack` is already up to date on disk, so the run can be reopened and continued.
@@ -374,10 +373,10 @@ See §4.
 |---|---|---|
 | F1 | `NeatConfig` holding every hyper-parameter: serde + TOML, validated, defaults from the paper. Replaces the `const`s | 2 |
 | F3 | Stagnation tracking (D8) | 4 |
-| F5 | Dynamic compatibility threshold aiming for a target species count (optional) | 8 |
+| F5 | Dynamic compatibility threshold aiming for a target species count (optional) | 8 (done, opt-in) |
 | F10 | `examples/xor.rs` (and later pole balancing), using only the public `Run` API | 3, 5 |
 | F11 | Compiled phenotype / `Network` (§2.9) | 5 |
-| F12 | Graphviz DOT export of a `GenomeView` | 8 |
+| F12 | Graphviz DOT export of a `GenomeView` | 8 (done) |
 | F13 | CI: `fmt --check`, `clippy -D warnings`, tests, docs | 0 |
 | S1 | `NodeGene { id, kind: NodeKind }` and the helpers `inputs()`/`outputs()`/`hidden()` | 3 |
 | S2 | Store existing links in a `BTreeSet` and sample random directed pairs instead of listing every candidate | 5 |
@@ -457,51 +456,164 @@ rustdoc, and all tests in release mode.
 ### Phases 0–3 — done
 Build and clean-up, no panics, determinism, and XOR learning. See §0.
 
-### Phase 4: Paper fidelity — mostly done
-Done: D4, D5, D8 + F3, D9, D10, D12–D14, D16, D17 (all configurable in `NeatConfig`).
+### Phase 4: Paper fidelity — done
+D4, D5, D8 + F3, D9, D10, D11, D12–D14, D16, D17 are implemented and configurable in
+`NeatConfig`. Unit tests cover species stagnation (including the exact limit and the
+"last species always reproduces" rule), population stagnation (top two species, counter
+restart), `mutate_only_rate`, `interspecies_mating_rate` and `mutate_crossover_offspring`.
 The weight parameters `weight_init_range` (2.0), `weight_perturb_power` (3.0) and
 `weight_limit` (5.0) are not given by the papers. They were tuned on XOR and are documented
 that way.
 
-Left:
-- D11: add `NeatConfig::mutate_crossover_offspring: bool` (default `true`). When false,
-  crossover children are not mutated.
-- Unit tests for rules that so far are only covered by the XOR test:
-  - species stagnation: a species stuck for `species_stagnation_limit` generations gets no
-    offspring, unless it is the only one left;
-  - population stagnation: only the top two species reproduce, and the counter restarts;
-  - `mutate_only_rate` and `interspecies_mating_rate` (statistical checks with fixed
-    seeds; for interspecies mating, check that the two parents' species differ).
+### Phase 5: Run API and read-only views — done
+`INTERFACES.md` §1 is implemented: batch (`activate`), flat (`activate_flat`) and subset
+(`activate_subset`) activation, the view types (`views.rs`), the inspection methods, and
+the final public/private boundary. `Population` is private (a `compile_fail` doctest
+checks this), `missing_docs` is enforced, and `examples/xor.rs`, `examples/xor_sweep.rs`,
+`tests/xor.rs` and the crate doc example use `Run` only. `tests/api.rs` tests the public API
+with public items only. Results are unchanged: the golden hash and the XOR sweep (194/200)
+are the same as before.
 
-**Acceptance:** the XOR test still passes. If the golden hash changes (D11 adds a config
-field but should not change results with the default), find out why before updating it.
+`GenerationSummary` is defined and exported but not used yet; Phase 6 (`History`) uses it.
 
-### Phase 5: Run API and read-only views
-Implement [`INTERFACES.md`](INTERFACES.md) §1: batch and subset activation, the view types,
-the inspection methods, and the final public/private boundary (`Population` becomes
-private). Rustdoc on every public item. Rewrite `examples/xor.rs`, `tests/xor.rs` and the
-crate doc example to use `Run`.
-**Acceptance:** `cargo doc` gives no warnings; batch output equals a loop of single
-activations; the XOR test passes through `Run`.
+### Phase 6: History and the rest of persistence — done
+Implemented as in [`INTERFACES.md`](INTERFACES.md) §2: `History` (`history.rs`), the
+manifest cache (`manifest.rs`), the run lock (`RunBusy`) and TOML configuration
+(`NeatConfig::from_toml_str`, `RunConfig::from_toml_str` and `from_toml_file`). Tests:
+`tests/history.rs` (real directory), unit tests in `history.rs` (`MemStorage`, including a
+check that `History` never writes), `tests/toml_config.rs`, and lock and manifest tests in
+`run.rs` and `storage.rs`.
 
-### Phase 6: History and the rest of persistence
-Implement [`INTERFACES.md`](INTERFACES.md) §2: `History` (runs, generations, one
-generation, lineage), the manifest cache, the run lock file (`RunBusy`), and TOML
-configuration. Forking already exists; `History` and `RunInfo` must report
-`forked_from`. The commit protocol, file formats and crash recovery already exist; do not
-change them without the maintainer.
-**Acceptance:** history tests on a real directory and on `MemStorage`; a run that another
-`Run` holds open returns `RunBusy`; a deleted manifest is rebuilt.
+Choices made while implementing, none of which change a public interface:
 
-### Phase 7: `tyrosine-server`
-Implement [`INTERFACES.md`](INTERFACES.md) §3.
-**Acceptance:** as listed there, including the Python XOR client.
+- **The lock uses `std::fs::File::try_lock`** (stable since Rust 1.89, so the crate now
+  declares `rust-version = "1.89"`) instead of the `fs4` crate first planned. The behaviour
+  is the same (non-blocking, released when the `Run` is dropped or the process dies), with
+  one dependency less. The maintainer approved this and `INTERFACES.md` §2.2 now says so.
+- **`History` always reads the directories** and never uses the manifest, so a stale
+  manifest can never be shown. The manifest is for external tools. It is updated after
+  every commit (best effort), and rebuilt when missing or unreadable.
+- `Run::create`, `open` and `fork` lock the run; opening a run that is already open
+  returns `RunBusy`, so a test or program must drop the first `Run` before reopening.
+  Forking a busy run is allowed, because the source is only read.
+- `History::runs` skips directories without `run.msgpack` but returns an error for a run
+  whose `run.msgpack` is damaged, so damage is not hidden.
+- `History::lineage` only sees recorded generations: an individual of the current
+  generation is `IndividualNotFound` until it has been evaluated.
+- Species in a `GenerationRecord` include that generation's fitness in `best_fitness`,
+  as the next generation's species do.
+- TOML: unknown settings are rejected by comparing against the field names of
+  `NeatConfig`, not with `deny_unknown_fields`, so reading saved runs is unchanged. TOML
+  integers are signed 64-bit, so the largest seed a TOML file can hold is 2^63 − 1.
 
-### Phase 8: Extras and performance
-Parallel batch activation behind a feature flag (determinism test (c)), F5 (dynamic
-threshold), F12 (DOT export), S2 (faster add-connection sampling; changes results, so it
-needs a deliberate golden-hash update), criterion benchmarks, and a pole-balancing example
-(with velocities, because the networks are feed-forward).
+### Phase 7: `tyrosine-server` — done
+Implemented as in [`INTERFACES.md`](INTERFACES.md) §3, as the workspace member
+`tyrosine-server` (library with `protocol`, `server` and `socket` modules, plus the binary).
+Tests: `tyrosine-server/tests/server.rs` (real sockets; one test per `Op`, each compared
+with the same calls made directly on the library), the protocol unit tests, and
+`examples/python_client.py`, which CI runs on Linux and macOS (XOR through the server is
+solved in the same generation as through the library: results are identical).
+
+Choices made while implementing, none of which change a public interface:
+
+- **`TyrosineError::code()`** lives in the library, because `TyrosineError` is
+  `#[non_exhaustive]` and only the defining crate may match it without a wildcard arm. The
+  server maps errors through it. A unit test checks that every variant has its own code.
+- **Run IDs are validated in the library** (`RunNotFound` unless the ID is 1–64 ASCII
+  letters, digits, `-` or `_`), and `DirStorage` refuses any path component that could
+  leave the root. Without this, a client could send `OpenRun { id: "../x" }` and make the
+  server open, lock and repair a directory outside its root; `tests/run_ids.rs` covers it.
+- The Unix socket file is created with mode `0600`, so other users cannot connect. A
+  stale socket file from a crashed server is replaced, but a socket that answers is never
+  taken over (the second server refuses to start).
+- `CloseRun` with no run open succeeds (it is idempotent); other operations that need a
+  run return `no_open_run`.
+- A client that reconnects straight after a dropped connection can see `run_busy` for a
+  moment, until the server notices the drop. Retry briefly (the tests do).
+- A message that cannot be decoded gets a `bad_message` error with `id` 0 and the session
+  continues; an oversized frame (`frame_too_large`) or a missing/incompatible `Hello`
+  closes the connection.
+- **Windows is not verified yet.** Named pipes go through `interprocess`, and the server
+  integration tests are written to run over them in CI's Windows job, but this has only
+  been run on Linux so far. The pipe path in `python_client.py` is untested and is not
+  part of CI.
+
+**`ErrorPayload.committed`** (added after Phase 7, approved by the maintainer): an
+optional flag carrying `TyrosineError::Persistence`'s `committed`, so a client knows
+whether a failed `Evolve` or `FinalizeGeneration` took effect and must not be resubmitted.
+It is omitted for other errors, and payloads without it still decode, so the protocol
+version stays 1.
+
+### Phase 8: Extras and performance — done
+- **F12** Graphviz DOT export: `GenomeView::to_dot()` (done in Phase 5).
+- **Parallel batch activation** behind the `parallel` feature (rayon). Only the pure
+  activation is parallel; every length and position check runs sequentially first, so
+  errors and outputs are identical for any thread count (`tests/parallel.rs`, determinism
+  test (c): 1, 2, 3, 8 and 32 threads, bit-identical). Opt-in because rayon's overhead is
+  larger than the work on tiny populations (the XOR test takes about twice as long with
+  it). It pays off for big populations or networks (see the numbers below).
+- **criterion benchmarks** (`cargo bench`, `benches/neat.rs`): evolving one generation,
+  activating the whole population, creating a run.
+- **S2** faster add-connection sampling, in two parts:
+  1. The ancestor search for the cycle check is now linear in the genome (one pass to
+     build an incoming-edge table, then a depth-first search over node positions). It
+     returns exactly what the old search did, so results are unchanged (golden hash
+     identical).
+  2. `add_connection` first tries up to 12 random (source, target) pairs, and builds the
+     full candidate list only if all fail. The first valid draw is uniform over the valid
+     pairs, so the distribution is the same (tests: `add_connection_is_uniform_over_the_valid_pairs`,
+     `add_connection_in_a_nearly_complete_genome_uses_the_full_list`; I checked that the
+     uniformity test fails for a deliberately biased sampler). The random numbers consumed
+     differ, so the **golden hash changed** (`acda935a…` → `e369a41d…`, history noted next
+     to the constant). XOR rate on 1000 seeds (2000..3000, 100 generations): 93.6% before,
+     94.7% after, median generation 42 both times; on seeds 200..400 it is 96.5% (reference
+     97%), and `tests/xor.rs` still solves 19/20.
+- **Pole-balancing example** (`examples/pole.rs`): double pole *with* velocities, six
+  inputs and one output (force), feed-forward, only the `Run` API, all carts in lockstep
+  through `activate_flat`. Uses `libm` for the physics. It solved 10 of 10 seeds within 100
+  generations (generation 14 to 86) with 0 to 4 hidden nodes. Its `tests` module checks the
+  physics (the long pole falls at the rate `cosh(ωt)` predicts). The paper's harder variant
+  without velocities needs recurrence (G1).
+- **F5 dynamic compatibility threshold** (opt-in, approved by the maintainer). New
+  `NeatConfig` settings: `target_species: Option<u32>` (default `None`, which keeps the
+  fixed threshold of [P1]), `compatibility_threshold_step` (0.3) and
+  `min_compatibility_threshold` (0.3). After every speciation, including generation 0,
+  the threshold moves up one step if there are more species than the target and down
+  one step (not below the minimum) if there are fewer. It is used for the next
+  speciation.
+  - The current threshold is saved as a new **last** field of `PopulationState`, and only
+    when a target is set. Generation files encode that struct positionally, so older
+    files (one element shorter) still load, with no `format_version` bump, and
+    fixed-threshold files are byte-identical to before. A build without F5 cannot read a
+    generation file from a run *with* a target.
+  - Golden hash and XOR results unchanged (the default is off).
+  - Tests: the count settles near the target from a far too low and a far too high
+    start, every step follows the rule, the floor holds, the threshold survives
+    save/load (also through real files with `Run::open`), and both tests fail if the
+    saved value is ignored.
+  - `RunInfo` does not show the current threshold; adding it would change
+    `INTERFACES.md`.
+
+**Benchmarks** (16-thread Linux machine, release, one generation; `default` is the stock
+configuration, `large genomes` has add-node 0.3 and add-connection 0.5):
+
+| | before S2 | after S2 |
+|---|---|---|
+| evolve, default, 150 | 0.33 ms | 0.31 ms |
+| evolve, default, 1000 | 2.25 ms | 2.29 ms |
+| evolve, large genomes, 150 (about 75–100 connections) | 6.9 ms | 1.4 ms |
+| evolve, large genomes, 1000 (about 70–80 connections) | 32 ms | 9.9 ms |
+
+| activate the whole population | sequential | `parallel` |
+|---|---|---|
+| default, 150 | 17 µs | 21 µs |
+| large genomes, 150 | 60 µs | 31 µs |
+| default, 1000 | 103 µs | 30 µs |
+| large genomes, 1000 | 440 µs | 71 µs |
+
+With stock settings, genomes stay small and S2 changes little; it matters when genomes
+grow. (The large-genomes runs also grow different genomes after S2 because the random
+numbers differ, so the connection counts are not exactly equal.)
 
 ### Future goals (after Phase 8)
 - **G1 Recurrent networks** (Q3, absorbs F6 and D15). An opt-in

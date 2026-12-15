@@ -43,7 +43,6 @@ pub enum Parents {
 pub(crate) struct Individual {
     pub id: IndividualId,
     pub parents: Parents,
-    #[allow(dead_code, reason = "read by the inspection views planned for Phase 5")]
     pub species: SpeciesId,
     pub genome: Genome,
     pub network: Network,
@@ -67,7 +66,7 @@ struct Offspring {
 /// Evolution is deterministic: the same seed, configuration and sequence of fitness
 /// arrays always produce the same populations.
 #[derive(Debug, Clone)]
-pub struct Population {
+pub(crate) struct Population {
     config: NeatConfig,
     num_inputs: u32,
     num_outputs: u32,
@@ -82,12 +81,15 @@ pub struct Population {
     species: Vec<Species>,
     best_fitness: Option<f64>,
     last_improved_generation: u64,
+    /// The threshold for the next speciation. Always `config.compatibility_threshold`
+    /// unless `config.target_species` is set (F5).
+    compatibility_threshold: f64,
 }
 
 impl Population {
     /// Create generation 0: `size` random genomes with `num_inputs` inputs (plus a bias)
     /// and `num_outputs` outputs.
-    pub fn new(
+    pub(crate) fn new(
         num_inputs: usize,
         num_outputs: usize,
         size: usize,
@@ -134,6 +136,7 @@ impl Population {
             .collect();
 
         let mut population = Population {
+            compatibility_threshold: config.compatibility_threshold,
             config,
             num_inputs,
             num_outputs,
@@ -151,31 +154,28 @@ impl Population {
         let (individuals, species) = population.speciate(offspring, Vec::new(), 0);
         population.individuals = individuals;
         population.species = species;
+        population.adjust_threshold();
         Ok(population)
     }
 
     /// The number of individuals.
-    pub fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.size
     }
 
     /// The current generation number, starting at 0.
-    pub fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
     /// The number of species in the current generation.
-    pub fn num_species(&self) -> usize {
+    pub(crate) fn num_species(&self) -> usize {
         self.species.len()
     }
 
-    /// The configuration this population evolves with.
-    pub fn config(&self) -> &NeatConfig {
-        &self.config
-    }
-
     /// The compiled network of the individual at `position`.
-    pub fn network(&self, position: usize) -> Result<&Network, TyrosineError> {
+    #[cfg(test)]
+    pub(crate) fn network(&self, position: usize) -> Result<&Network, TyrosineError> {
         self.individuals.get(position).map(|i| &i.network).ok_or(
             TyrosineError::PositionOutOfRange {
                 position,
@@ -185,7 +185,12 @@ impl Population {
     }
 
     /// Activate the individual at `position` on one input vector.
-    pub fn activate(&self, position: usize, inputs: &[f64]) -> Result<Vec<f64>, TyrosineError> {
+    #[cfg(test)]
+    pub(crate) fn activate(
+        &self,
+        position: usize,
+        inputs: &[f64],
+    ) -> Result<Vec<f64>, TyrosineError> {
         self.network(position)?.activate(inputs)
     }
 
@@ -193,7 +198,8 @@ impl Population {
     /// population order. Higher is better; negative values are allowed.
     ///
     /// On error, the population is unchanged.
-    pub fn evolve(&mut self, fitness: &[f64]) -> Result<(), TyrosineError> {
+    #[cfg(test)]
+    pub(crate) fn evolve(&mut self, fitness: &[f64]) -> Result<(), TyrosineError> {
         *self = self.evolved(fitness)?;
         Ok(())
     }
@@ -295,7 +301,9 @@ impl Population {
 
             for _ in 0..remaining {
                 let (mut genome, parents) = self.make_child(k, &survivors, fitness, &mut rng);
-                genome.mutate(config, &mut innovations, &mut rng);
+                if matches!(parents, Parents::One(_)) || config.mutate_crossover_offspring {
+                    genome.mutate(config, &mut innovations, &mut rng);
+                }
                 offspring.push(Offspring {
                     id: next_individual_id,
                     parents,
@@ -321,11 +329,32 @@ impl Population {
             species: Vec::new(),
             best_fitness,
             last_improved_generation,
+            compatibility_threshold: self.compatibility_threshold,
         };
         let (individuals, species) = next.speciate(offspring, species, generation + 1);
         next.individuals = individuals;
         next.species = species;
+        next.adjust_threshold();
         Ok(next)
+    }
+
+    /// Move the threshold for the next speciation towards `target_species` (F5): more
+    /// species than the target raise it (genomes must differ more to found a species),
+    /// fewer lower it. Does nothing without a target.
+    fn adjust_threshold(&mut self) {
+        let Some(target) = self.config.target_species else {
+            return;
+        };
+        let count = self.species.len() as u64;
+        let step = self.config.compatibility_threshold_step;
+        if count > u64::from(target) {
+            self.compatibility_threshold += step;
+        } else if count < u64::from(target) {
+            self.compatibility_threshold = libm::fmax(
+                self.compatibility_threshold - step,
+                self.config.min_compatibility_threshold,
+            );
+        }
     }
 
     /// Zero the shares of species that may not reproduce because of stagnation (\[P1\],
@@ -386,7 +415,7 @@ impl Population {
     /// survivor (always, if the species has a single survivor, otherwise with
     /// probability `mutate_only_rate`), or a crossover child of two survivors. With
     /// probability `interspecies_mating_rate`, the second parent comes from another
-    /// species. The caller mutates the child.
+    /// species. The caller decides whether to mutate the child.
     fn make_child(
         &self,
         k: usize,
@@ -441,7 +470,7 @@ impl Population {
         for o in offspring {
             let found = species.iter().position(|s| {
                 Genome::distance(&o.genome, &s.representative, &self.config)
-                    < self.config.compatibility_threshold
+                    < self.compatibility_threshold
             });
             let k = match found {
                 Some(k) => k,
@@ -505,6 +534,10 @@ impl Population {
             next_individual_id: self.next_individual_id,
             best_fitness: self.best_fitness,
             last_improved_generation: self.last_improved_generation,
+            compatibility_threshold: self
+                .config
+                .target_species
+                .map(|_| self.compatibility_threshold),
             individuals: self
                 .individuals
                 .iter()
@@ -607,6 +640,14 @@ impl Population {
             return Err("an individual belongs to no species".into());
         }
 
+        // A fixed threshold always comes from the configuration; a moving one from the
+        // state, or from the configuration if the state predates it.
+        let compatibility_threshold = match (config.target_species, state.compatibility_threshold) {
+            (Some(_), Some(t)) if t.is_finite() && t > 0.0 => t,
+            (Some(_), Some(t)) => return Err(format!("invalid compatibility threshold {t}")),
+            _ => config.compatibility_threshold,
+        };
+
         let i = &state.innovations;
         let word_pos = ((state.rng.word_pos_high as u128) << 64) | state.rng.word_pos_low as u128;
         Ok(Population {
@@ -628,15 +669,14 @@ impl Population {
             species,
             best_fitness: state.best_fitness,
             last_improved_generation: state.last_improved_generation,
+            compatibility_threshold,
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn individuals(&self) -> &[Individual] {
         &self.individuals
     }
 
-    #[cfg(test)]
     pub(crate) fn species(&self) -> &[Species] {
         &self.species
     }
@@ -686,6 +726,11 @@ impl Population {
             put(s.best_fitness.map_or(u64::MAX, f64::to_bits));
             put(s.last_improved_generation);
         }
+        // Only when it can move, so the bytes of fixed-threshold runs (and the golden
+        // hash) did not change when F5 was added.
+        if self.config.target_species.is_some() {
+            put(self.compatibility_threshold.to_bits());
+        }
         out
     }
 }
@@ -730,6 +775,114 @@ mod tests {
         assert_eq!(copy.state_bytes(), pop.state_bytes());
     }
 
+    /// Evolve a population of 150 with a species target, returning the species count and
+    /// the threshold after each generation.
+    fn targeted(config: NeatConfig, generations: usize) -> (Population, Vec<(usize, f64)>) {
+        let mut pop = Population::new(2, 1, 150, 7, config).unwrap();
+        let mut trace = vec![(pop.num_species(), pop.compatibility_threshold)];
+        for _ in 0..generations {
+            let f = fitness_of(&pop);
+            pop.evolve(&f).unwrap();
+            trace.push((pop.num_species(), pop.compatibility_threshold));
+        }
+        (pop, trace)
+    }
+
+    #[test]
+    fn without_a_target_the_threshold_never_moves() {
+        let pop = run(4, 30);
+        assert_eq!(pop.compatibility_threshold, 3.0);
+        assert_eq!(
+            pop.to_state().compatibility_threshold,
+            None,
+            "nothing extra saved"
+        );
+        // Positionally, the state is the nine-element array it was before F5 existed.
+        assert_eq!(rmp_serde::to_vec(&pop.to_state()).unwrap()[0], 0x99);
+    }
+
+    #[test]
+    fn the_threshold_steers_the_species_count_to_the_target() {
+        // Starting far too low (a species for nearly everyone) and far too high (one
+        // species), the count must settle near the target.
+        for start in [0.3, 20.0] {
+            let config = NeatConfig {
+                compatibility_threshold: start,
+                target_species: Some(10),
+                ..NeatConfig::default()
+            };
+            let (_, trace) = targeted(config, 80);
+            let late: Vec<usize> = trace[50..].iter().map(|&(n, _)| n).collect();
+            let mean = late.iter().sum::<usize>() as f64 / late.len() as f64;
+            assert!(
+                (6.0..=14.0).contains(&mean),
+                "starting at {start}: {mean} species on average late in the run: {trace:?}"
+            );
+            // Every step follows the rule exactly.
+            for pair in trace.windows(2) {
+                let ((_, before), (count, after)) = (pair[0], pair[1]);
+                let expected = match count.cmp(&10) {
+                    std::cmp::Ordering::Greater => before + 0.3,
+                    std::cmp::Ordering::Less => libm::fmax(before - 0.3, 0.3),
+                    std::cmp::Ordering::Equal => before,
+                };
+                assert_eq!(after, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn the_threshold_never_drops_below_its_minimum() {
+        let config = NeatConfig {
+            target_species: Some(149), // far more species than ever form
+            min_compatibility_threshold: 1.0,
+            ..NeatConfig::default()
+        };
+        let (_, trace) = targeted(config, 15);
+        assert!(trace.iter().all(|&(_, t)| t >= 1.0));
+        assert_eq!(
+            trace.last().unwrap().1,
+            1.0,
+            "it reached the floor and stayed"
+        );
+    }
+
+    #[test]
+    fn a_moving_threshold_survives_saving_and_loading() {
+        let config = NeatConfig {
+            target_species: Some(5),
+            ..NeatConfig::default()
+        };
+        let (mut pop, _) = targeted(config.clone(), 10);
+        assert_ne!(pop.compatibility_threshold, 3.0, "it has moved");
+        let state = pop.to_state();
+        assert_eq!(
+            state.compatibility_threshold,
+            Some(pop.compatibility_threshold)
+        );
+        // Positional, like generation files: now ten elements.
+        let bytes = rmp_serde::to_vec(&state).unwrap();
+        assert_eq!(bytes[0], 0x9a);
+        let decoded: v1::PopulationState = rmp_serde::from_slice(&bytes).unwrap();
+        let mut copy = Population::from_state(config.clone(), 2, 1, 150, &decoded).unwrap();
+        assert_eq!(copy.state_bytes(), pop.state_bytes());
+        for _ in 0..5 {
+            let f = fitness_of(&pop);
+            pop.evolve(&f).unwrap();
+            copy.evolve(&f).unwrap();
+        }
+        assert_eq!(copy.state_bytes(), pop.state_bytes());
+
+        // A state without the value (saved before F5) starts from the configured one, and
+        // an impossible value is rejected.
+        let mut old = pop.to_state();
+        old.compatibility_threshold = None;
+        let loaded = Population::from_state(config.clone(), 2, 1, 150, &old).unwrap();
+        assert_eq!(loaded.compatibility_threshold, 3.0);
+        old.compatibility_threshold = Some(f64::NAN);
+        assert!(Population::from_state(config, 2, 1, 150, &old).is_err());
+    }
+
     #[test]
     fn corrupt_state_is_rejected() {
         let pop = run(4, 3);
@@ -742,6 +895,318 @@ mod tests {
         let mut state = pop.to_state();
         state.species[0].members.push(0); // repeated member
         assert!(Population::from_state(NeatConfig::default(), 2, 1, 60, &state).is_err());
+    }
+
+    /// A population of 60 split into about 11 species of varied sizes.
+    fn multi_species_pop(config: NeatConfig) -> Population {
+        let cfg = NeatConfig {
+            compatibility_threshold: 0.3,
+            ..config
+        };
+        let pop = Population::new(2, 1, 60, 7, cfg).unwrap();
+        assert!(pop.num_species() >= 8, "test setup needs several species");
+        pop
+    }
+
+    /// Members of each species, best first (what `evolved` computes internally).
+    fn ranked_members(pop: &Population, fitness: &[f64]) -> Vec<Vec<usize>> {
+        pop.species()
+            .iter()
+            .map(|s| {
+                let mut m = s.members.clone();
+                m.sort_by(|&a, &b| fitness[b].total_cmp(&fitness[a]).then(a.cmp(&b)));
+                m
+            })
+            .collect()
+    }
+
+    /// Distinct fitness values, so there are no ties.
+    fn distinct_fitness(n: usize) -> Vec<f64> {
+        (0..n).map(|i| ((i * 37) % n) as f64).collect()
+    }
+
+    #[test]
+    fn stagnant_species_get_no_offspring() {
+        let mut pop = multi_species_pop(NeatConfig::default());
+        pop.generation = 30;
+        pop.best_fitness = Some(f64::MAX); // nothing counts as an improvement
+        pop.last_improved_generation = 29; // the whole population is not stagnant
+        let fitness = distinct_fitness(60);
+        let stagnant = 2;
+        for (k, s) in pop.species.iter_mut().enumerate() {
+            s.best_fitness = Some(f64::MAX);
+            s.last_improved_generation = if k == stagnant { 14 } else { 29 };
+        }
+        let stagnant_ids: Vec<IndividualId> = pop.species()[stagnant]
+            .members
+            .iter()
+            .map(|&m| pop.individuals()[m].id)
+            .collect();
+
+        // The share of the stagnant species is zeroed; the others are untouched.
+        let ranked = ranked_members(&pop, &fitness);
+        let shares = vec![1.0; pop.species().len()];
+        let mut counter = pop.last_improved_generation;
+        let out = pop.apply_stagnation(
+            pop.species(),
+            &ranked,
+            &fitness,
+            shares.clone(),
+            &mut counter,
+        );
+        assert_eq!(out[stagnant], 0.0);
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(k, &x)| k == stagnant || x == 1.0)
+        );
+        assert_eq!(counter, 29, "the population counter is untouched");
+
+        // End to end: nobody in the next generation descends from, or is, a member.
+        let next = pop.evolved(&fitness).unwrap();
+        for ind in next.individuals() {
+            assert!(!stagnant_ids.contains(&ind.id));
+            let parents = match ind.parents {
+                Parents::None => vec![],
+                Parents::One(a) => vec![a],
+                Parents::Two(a, b) => vec![a, b],
+            };
+            assert!(parents.iter().all(|p| !stagnant_ids.contains(p)));
+        }
+
+        // The limit is exact: 15 generations without improvement is stagnant, 14 is not.
+        for (last_improved, expected) in [(15, 0.0), (16, 1.0)] {
+            pop.species[stagnant].last_improved_generation = last_improved;
+            let mut counter = pop.last_improved_generation;
+            let out = pop.apply_stagnation(
+                pop.species(),
+                &ranked,
+                &fitness,
+                shares.clone(),
+                &mut counter,
+            );
+            assert_eq!(
+                out[stagnant], expected,
+                "last improved in generation {last_improved}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stagnant_population_keeps_only_its_best_species() {
+        let mut pop = multi_species_pop(NeatConfig::default());
+        pop.generation = 40;
+        pop.best_fitness = Some(f64::MAX);
+        pop.last_improved_generation = 20; // 20 generations without improvement
+        for s in pop.species.iter_mut() {
+            s.best_fitness = Some(f64::MAX);
+            s.last_improved_generation = 39; // no species is stagnant on its own
+        }
+        let fitness = distinct_fitness(60);
+        let ranked = ranked_members(&pop, &fitness);
+        let mut by_best: Vec<usize> = (0..ranked.len()).collect();
+        by_best.sort_by(|&a, &b| fitness[ranked[b][0]].total_cmp(&fitness[ranked[a][0]]));
+
+        let shares = vec![1.0; ranked.len()];
+        let mut counter = pop.last_improved_generation;
+        let out = pop.apply_stagnation(pop.species(), &ranked, &fitness, shares, &mut counter);
+        let alive: Vec<usize> = (0..out.len()).filter(|&k| out[k] > 0.0).collect();
+        let mut top_two = by_best[..2].to_vec();
+        top_two.sort();
+        assert_eq!(alive, top_two);
+        assert_eq!(counter, 40, "the counter restarts");
+
+        // The limit is exact: 20 generations without improvement is stagnant, 19 is not.
+        pop.last_improved_generation = 21;
+        let mut counter = 21;
+        let out = pop.apply_stagnation(
+            pop.species(),
+            &ranked,
+            &fitness,
+            vec![1.0; ranked.len()],
+            &mut counter,
+        );
+        assert!(out.iter().all(|&x| x == 1.0));
+        assert_eq!(counter, 21);
+    }
+
+    #[test]
+    fn the_last_species_always_reproduces() {
+        let mut pop = multi_species_pop(NeatConfig::default());
+        pop.generation = 100;
+        pop.best_fitness = Some(f64::MAX);
+        pop.last_improved_generation = 99;
+        for s in pop.species.iter_mut() {
+            s.best_fitness = Some(f64::MAX);
+            s.last_improved_generation = 0; // every species is stagnant
+        }
+        let fitness = distinct_fitness(60);
+        let ranked = ranked_members(&pop, &fitness);
+        let best = (0..ranked.len())
+            .max_by(|&a, &b| fitness[ranked[a][0]].total_cmp(&fitness[ranked[b][0]]))
+            .unwrap();
+        let mut counter = 99;
+        let out = pop.apply_stagnation(
+            pop.species(),
+            &ranked,
+            &fitness,
+            vec![1.0; ranked.len()],
+            &mut counter,
+        );
+        assert_eq!(out.iter().filter(|&&x| x > 0.0).count(), 1);
+        assert!(out[best] > 0.0);
+        // The population still evolves to full size.
+        assert_eq!(pop.evolved(&fitness).unwrap().individuals().len(), 60);
+    }
+
+    /// Children made by `make_child` for the largest species, with the given rates.
+    fn make_children(mutate_only: f64, interspecies: f64, n: usize) -> (Population, Vec<Parents>) {
+        let cfg = NeatConfig {
+            mutate_only_rate: mutate_only,
+            interspecies_mating_rate: interspecies,
+            survival_threshold: 1.0,
+            ..NeatConfig::default()
+        };
+        let pop = multi_species_pop(cfg);
+        let fitness = distinct_fitness(60);
+        let ranked = ranked_members(&pop, &fitness);
+        let survivors: Vec<&[usize]> = ranked.iter().map(|m| m.as_slice()).collect();
+        let k = (0..ranked.len()).max_by_key(|&k| ranked[k].len()).unwrap();
+        let mut rng = rng::from_seed(77);
+        let children = (0..n)
+            .map(|_| pop.make_child(k, &survivors, &fitness, &mut rng).1)
+            .collect();
+        (pop, children)
+    }
+
+    fn species_of(pop: &Population, id: IndividualId) -> SpeciesId {
+        pop.individuals()
+            .iter()
+            .find(|i| i.id == id)
+            .unwrap()
+            .species
+    }
+
+    #[test]
+    fn mutate_only_rate_controls_single_parent_children() {
+        for (rate, expected) in [(0.0, 0.0), (0.25, 0.25), (1.0, 1.0)] {
+            let (_, children) = make_children(rate, 0.0, 4000);
+            let one = children
+                .iter()
+                .filter(|p| matches!(p, Parents::One(_)))
+                .count();
+            let fraction = one as f64 / children.len() as f64;
+            assert!(
+                (fraction - expected).abs() < 0.03,
+                "rate {rate}: got {fraction}"
+            );
+        }
+    }
+
+    #[test]
+    fn interspecies_mating_rate_controls_cross_species_parents() {
+        for (rate, expected) in [(0.0, 0.0), (0.3, 0.3), (1.0, 1.0)] {
+            let (pop, children) = make_children(0.0, rate, 4000);
+            let mixed = children
+                .iter()
+                .filter(|p| match p {
+                    Parents::Two(a, b) => species_of(&pop, *a) != species_of(&pop, *b),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .count();
+            let fraction = mixed as f64 / children.len() as f64;
+            assert!(
+                (fraction - expected).abs() < 0.03,
+                "rate {rate}: got {fraction}"
+            );
+        }
+    }
+
+    #[test]
+    fn interspecies_mating_needs_a_second_species() {
+        let cfg = NeatConfig {
+            interspecies_mating_rate: 1.0,
+            mutate_only_rate: 0.0,
+            ..NeatConfig::default()
+        };
+        let pop = Population::new(2, 1, 20, 3, cfg).unwrap();
+        assert_eq!(pop.num_species(), 1);
+        let fitness = distinct_fitness(20);
+        let ranked = ranked_members(&pop, &fitness);
+        let survivors: Vec<&[usize]> = ranked.iter().map(|m| m.as_slice()).collect();
+        let mut rng = rng::from_seed(1);
+        for _ in 0..100 {
+            let (_, parents) = pop.make_child(0, &survivors, &fitness, &mut rng);
+            assert!(matches!(parents, Parents::Two(a, b) if a != b));
+        }
+    }
+
+    /// Every connection of a crossover child must be an unchanged copy of a parent's.
+    fn crossover_children_are_unmutated(pop: &Population, next: &Population) -> (usize, usize) {
+        let (mut unmutated, mut mutated) = (0, 0);
+        for ind in next.individuals() {
+            let Parents::Two(a, b) = ind.parents else {
+                continue;
+            };
+            if pop.individuals().iter().any(|p| p.id == ind.id) {
+                continue; // an elite, carried over unchanged
+            }
+            let parents: Vec<&Individual> = pop
+                .individuals()
+                .iter()
+                .filter(|p| p.id == a || p.id == b)
+                .collect();
+            let copied = ind.genome.connections().iter().all(|c| {
+                parents.iter().any(|p| {
+                    p.genome
+                        .connections()
+                        .iter()
+                        .any(|q| q.innovation == c.innovation && q.weight == c.weight)
+                })
+            });
+            if copied { unmutated += 1 } else { mutated += 1 }
+        }
+        (unmutated, mutated)
+    }
+
+    #[test]
+    fn crossover_children_are_mutated_only_if_configured() {
+        let base = NeatConfig {
+            mutate_only_rate: 0.0,
+            interspecies_mating_rate: 0.0,
+            survival_threshold: 1.0,
+            weight_mutation_rate: 1.0,
+            weight_perturb_rate: 1.0,
+            add_node_rate: 0.0,
+            add_connection_rate: 0.0,
+            ..NeatConfig::default()
+        };
+        let fitness = distinct_fitness(60);
+
+        let off = NeatConfig {
+            mutate_crossover_offspring: false,
+            ..base.clone()
+        };
+        let pop = multi_species_pop(off);
+        let next = pop.evolved(&fitness).unwrap();
+        let (unmutated, mutated) = crossover_children_are_unmutated(&pop, &next);
+        assert!(unmutated > 20, "setup produces crossover children");
+        assert_eq!(
+            mutated, 0,
+            "no crossover child is mutated when the flag is off"
+        );
+
+        let on = NeatConfig {
+            mutate_crossover_offspring: true,
+            ..base
+        };
+        let pop = multi_species_pop(on);
+        let next = pop.evolved(&fitness).unwrap();
+        let (unmutated, mutated) = crossover_children_are_unmutated(&pop, &next);
+        assert!(
+            mutated > 20 && unmutated == 0,
+            "got {unmutated} unmutated, {mutated} mutated"
+        );
     }
 
     #[test]
@@ -770,7 +1235,15 @@ mod tests {
         );
     }
 
-    const GOLDEN_HASH: &str = "acda935a08fa0d84fb133ac88de251963b14c117bd4aa2be0767bb6f9c3e0b82";
+    /// History of this value (each change was deliberate):
+    ///
+    /// - `acda935a…`: the first version (Phase 3/4).
+    /// - `e369a41d…`: S2, faster add-connection sampling (Phase 8). `add_connection` now
+    ///   tries a few random pairs before listing all valid ones. The distribution over
+    ///   valid pairs is unchanged (tests: `add_connection_is_uniform_over_the_valid_pairs`),
+    ///   only the random numbers consumed differ. XOR on 1000 seeds (2000..3000), within
+    ///   100 generations: 93.6% before, 94.7% after, median generation 42 both times.
+    const GOLDEN_HASH: &str = "e369a41d30e57c5e92c61745f8adc1e113ae1c9a6bd0f82aa4fcbfcee1b4ac0d";
 
     #[test]
     fn invariants_hold_over_many_generations() {
@@ -866,7 +1339,8 @@ mod tests {
             pop.activate(0, &[0.0]),
             Err(TyrosineError::InputLength {
                 expected: 2,
-                actual: 1
+                actual: 1,
+                row: None
             })
         );
         assert!(Population::new(2, 0, 5, 1, NeatConfig::default()).is_err());

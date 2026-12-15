@@ -1,0 +1,22 @@
+[package]
+name = "tyrosine-server"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Terrior"]
+description = "Local server that lets programs in any language use the Tyrosine NEAT library."
+repository = "https://github.com/opossalite/tyrosine"
+categories = ["algorithms", "science"]
+keywords = ["NEAT", "neuroevolution", "ipc", "server"]
+license = "MPL-2.0"
+readme = "../README.md"
+
+[dependencies]
+tyrosine = { path = "../tyrosine", version = "0.10.0" }
+serde = { version = "1", features = ["derive"] }
+rmp-serde = "1"
+interprocess = "2.4"
+
+[features]
+# Activate the individuals of a batch on several threads (results are identical).
+parallel = ["tyrosine/parallel"]

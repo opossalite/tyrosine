@@ -12,9 +12,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
+
+/// Holds a lock for as long as it lives; dropping it releases the lock.
+pub(crate) type LockGuard = Box<dyn Send + Sync>;
 
 /// The file operations persistence needs.
 pub(crate) trait Storage: Send + Sync {
@@ -28,6 +31,13 @@ pub(crate) trait Storage: Send + Sync {
     fn list(&self, dir: &str) -> io::Result<Vec<String>>;
     /// Create the directory; `false` if it already existed. Used to claim a new run ID.
     fn create_dir(&self, path: &str) -> io::Result<bool>;
+    /// Take an exclusive lock on the named file (created if missing), without waiting.
+    /// `None` means someone else holds it. The lock lasts until the guard is dropped, and
+    /// is also released if the process dies.
+    fn try_lock(&self, path: &str) -> io::Result<Option<LockGuard>>;
+    /// Delete leftover temporary files in `dir` from interrupted writes. Only call this
+    /// while holding the lock of the run that owns `dir`.
+    fn remove_stale_temp_files(&self, dir: &str) -> io::Result<()>;
 }
 
 // ----------------------------------------------------------------------------------
@@ -55,20 +65,21 @@ impl DirStorage {
         }
     }
 
-    fn full(&self, path: &str) -> PathBuf {
+    /// The location on disk of a relative `/` path. Refuses anything that could leave
+    /// the root (`..`, `.`, backslashes, drive letters), so a bad name can never reach
+    /// another directory, whatever called us.
+    fn full(&self, path: &str) -> io::Result<PathBuf> {
         let mut p = self.root.clone();
-        p.extend(path.split('/').filter(|s| !s.is_empty()));
-        p
-    }
-
-    /// Delete leftover temporary files in `dir` (from a crash during a write).
-    pub(crate) fn remove_stale_temp_files(&self, dir: &str) -> io::Result<()> {
-        for name in self.list(dir)? {
-            if name.starts_with('.') && name.contains(TEMP_MARKER) {
-                fs::remove_file(self.full(&format!("{dir}/{name}")))?;
+        for part in path.split('/').filter(|s| !s.is_empty()) {
+            if part == "." || part == ".." || part.contains(['\\', ':', '\0']) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid path component {part:?}"),
+                ));
             }
+            p.push(part);
         }
-        Ok(())
+        Ok(p)
     }
 }
 
@@ -86,7 +97,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 
 impl Storage for DirStorage {
     fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.full(path)) {
+        match fs::read(self.full(path)?) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -94,7 +105,7 @@ impl Storage for DirStorage {
     }
 
     fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
-        let target = self.full(path);
+        let target = self.full(path)?;
         let dir = target
             .parent()
             .ok_or_else(|| io::Error::other("path has no parent"))?;
@@ -121,7 +132,7 @@ impl Storage for DirStorage {
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
-        let target = self.full(path);
+        let target = self.full(path)?;
         match fs::remove_file(&target) {
             Ok(()) => sync_dir(target.parent().unwrap_or(&self.root)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -130,7 +141,7 @@ impl Storage for DirStorage {
     }
 
     fn list(&self, dir: &str) -> io::Result<Vec<String>> {
-        let entries = match fs::read_dir(self.full(dir)) {
+        let entries = match fs::read_dir(self.full(dir)?) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
@@ -145,8 +156,38 @@ impl Storage for DirStorage {
         Ok(names)
     }
 
+    fn try_lock(&self, path: &str) -> io::Result<Option<LockGuard>> {
+        let target = self.full(path)?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&target)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Box::new(file))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    fn remove_stale_temp_files(&self, dir: &str) -> io::Result<()> {
+        for name in self.list(dir)? {
+            if name.starts_with('.') && name.contains(TEMP_MARKER) {
+                match fs::remove_file(self.full(&format!("{dir}/{name}"))?) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn create_dir(&self, path: &str) -> io::Result<bool> {
-        let target = self.full(path);
+        let target = self.full(path)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -167,7 +208,7 @@ impl Storage for DirStorage {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MemStorage {
-    state: Mutex<MemState>,
+    state: Arc<Mutex<MemState>>,
 }
 
 #[cfg(test)]
@@ -178,6 +219,22 @@ struct MemState {
     /// Fault injection: the number of mutating operations left before a simulated crash.
     budget: Option<usize>,
     crashed: bool,
+    /// Paths currently locked by a `try_lock` guard.
+    locks: std::collections::BTreeSet<String>,
+}
+
+/// Releases a path in a `MemStorage` when dropped.
+#[cfg(test)]
+struct MemLock {
+    state: Arc<Mutex<MemState>>,
+    path: String,
+}
+
+#[cfg(test)]
+impl Drop for MemLock {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().locks.remove(&self.path);
+    }
 }
 
 #[cfg(test)]
@@ -198,8 +255,9 @@ impl MemStorage {
         let mut state = self.state.lock().unwrap().clone();
         state.budget = None;
         state.crashed = false;
+        state.locks.clear(); // the crashed process is gone, and so are its locks
         MemStorage {
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
         }
     }
 
@@ -267,6 +325,24 @@ impl Storage for MemStorage {
     fn create_dir(&self, path: &str) -> io::Result<bool> {
         self.mutate(|s| s.dirs.insert(path.to_owned()))
     }
+
+    fn try_lock(&self, path: &str) -> io::Result<Option<LockGuard>> {
+        let mut state = self.state.lock().unwrap();
+        if state.crashed {
+            return Err(io::Error::other("simulated crash"));
+        }
+        if !state.locks.insert(path.to_owned()) {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(MemLock {
+            state: self.state.clone(),
+            path: path.to_owned(),
+        })))
+    }
+
+    fn remove_stale_temp_files(&self, _dir: &str) -> io::Result<()> {
+        Ok(()) // in-memory writes never leave temporary files
+    }
 }
 
 #[cfg(test)]
@@ -293,6 +369,80 @@ mod tests {
         storage.remove("a/b.bin").unwrap();
         assert_eq!(storage.read("a/b.bin").unwrap(), None);
         assert_eq!(storage.list("missing").unwrap(), Vec::<String>::new());
+    }
+
+    fn exercise_locks(storage: &dyn Storage) {
+        let first = storage.try_lock("runs/1/run.lock").unwrap();
+        assert!(first.is_some());
+        assert!(
+            storage.try_lock("runs/1/run.lock").unwrap().is_none(),
+            "already held"
+        );
+        assert!(
+            storage.try_lock("runs/2/run.lock").unwrap().is_some(),
+            "other files are free"
+        );
+        drop(first);
+        assert!(
+            storage.try_lock("runs/1/run.lock").unwrap().is_some(),
+            "released on drop"
+        );
+    }
+
+    #[test]
+    fn directory_storage_refuses_paths_that_leave_the_root() {
+        let dir = std::env::temp_dir().join(format!("tyrosine-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let storage = DirStorage::new(dir.join("root"));
+        for bad in [
+            "../x",
+            "runs/../../x",
+            "runs/./x",
+            "runs\\x",
+            "C:/x",
+            "runs/a\0b",
+        ] {
+            let kind = |e: io::Result<_>| e.map(|_: ()| ()).unwrap_err().kind();
+            assert_eq!(
+                kind(storage.write_atomic(bad, b"x")),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+            assert_eq!(
+                storage.read(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+            assert_eq!(
+                storage.list(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+            assert_eq!(
+                kind(storage.remove(bad)),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+        }
+        assert!(!dir.join("x").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_storage_locks() {
+        exercise_locks(&MemStorage::new());
+        // A restart releases every lock.
+        let s = MemStorage::new();
+        let _held = s.try_lock("x.lock").unwrap().unwrap();
+        assert!(s.restarted().try_lock("x.lock").unwrap().is_some());
+    }
+
+    #[test]
+    fn directory_storage_locks() {
+        let dir = std::env::temp_dir().join(format!("tyrosine-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        exercise_locks(&DirStorage::new(&dir));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

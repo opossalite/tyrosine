@@ -156,13 +156,15 @@ impl Network {
             return Err(TyrosineError::InputLength {
                 expected: self.num_inputs,
                 actual: inputs.len(),
+                row: None,
             });
         }
-        assert_eq!(
-            outputs.len(),
-            self.num_outputs(),
-            "output buffer has the wrong length"
-        );
+        if outputs.len() != self.num_outputs() {
+            return Err(TyrosineError::BatchLength {
+                expected: self.num_outputs(),
+                actual: outputs.len(),
+            });
+        }
         scratch.clear();
         scratch.resize(self.num_slots, 0.0);
         scratch[0] = 1.0;
@@ -215,7 +217,21 @@ mod tests {
             net.activate(&[1.0]),
             Err(TyrosineError::InputLength {
                 expected: 3,
-                actual: 1
+                actual: 1,
+                row: None
+            })
+        );
+    }
+
+    #[test]
+    fn wrong_output_buffer_is_an_error() {
+        let net = Network::from_genome(&Genome::empty(2, 2), Activation::Identity);
+        let mut out = [0.0; 3];
+        assert_eq!(
+            net.activate_into(&[0.0, 0.0], &mut out, &mut Vec::new()),
+            Err(TyrosineError::BatchLength {
+                expected: 2,
+                actual: 3
             })
         );
     }

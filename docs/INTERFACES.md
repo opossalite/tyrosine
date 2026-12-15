@@ -195,7 +195,8 @@ lineage within one run is always complete.
   A missing or corrupt manifest is rebuilt from `runs/` and never causes an error.
   `History::runs` may use it, but must fall back to scanning.
 - **Lock file**: `Run::create` and `Run::open` take an exclusive advisory lock on
-  `runs/<id>/run.lock` (crate `fs4`) for as long as the `Run` lives. If the lock is held,
+  `runs/<id>/run.lock` (`std::fs::File::try_lock`, so the minimum Rust version is 1.89) for
+  as long as the `Run` lives. If the lock is held,
   return `TyrosineError::RunBusy { id }`. `History` never locks.
 - **TOML**: `NeatConfig::from_toml_str(&str) -> Result<NeatConfig, TyrosineError>` and
   `RunConfig::from_toml_file(path)`. Missing fields take their defaults (`NeatConfig`
@@ -292,6 +293,10 @@ pub struct ErrorPayload {
     pub code: String,
     /// Human-readable, from the error's Display.
     pub message: String,
+    /// Only for `persistence` errors: `TyrosineError::Persistence`'s `committed` flag.
+    /// `Some(true)`: the operation took effect, do not resubmit. `Some(false)`: nothing
+    /// changed. `None` (and omitted on the wire) for every other error.
+    pub committed: Option<bool>,
 }
 
 pub enum ErrorLayer {

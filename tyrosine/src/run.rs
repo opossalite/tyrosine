@@ -10,7 +10,14 @@
 //! <root>/runs/<run-id>/run.msgpack                       static metadata and configuration
 //! <root>/runs/<run-id>/working.msgpack                   the current, unevaluated generation
 //! <root>/runs/<run-id>/generations/generation-NNNNNN.msgpack   evaluated generations
+//! <root>/runs/<run-id>/run.lock                          held while a `Run` has the run open
+//! <root>/manifest.msgpack                                rebuildable index of the runs
 //! ```
+//!
+//! `run.lock` is an operating-system file lock, so a crashed process never leaves a run
+//! locked. It is what makes crash repair on `open` safe: only the one process holding the
+//! lock may delete leftover temporary files or rewrite `working.msgpack`. The manifest is
+//! only a cache (see `manifest.rs`); nothing depends on it being correct.
 //!
 //! # Commit protocol
 //!
@@ -32,32 +39,39 @@
 //! - Without any generation file, the current generation is `working.msgpack`, or, if
 //!   even that is missing, generation 0 recreated from the seed.
 
-// TODO(Phase 6): manifest.msgpack (a rebuildable index of runs), an advisory lock file
-// per run, `History` for reading past generations, and TOML configuration files.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::NeatConfig;
 use crate::error::TyrosineError;
+use crate::manifest;
+use crate::network::Network;
 use crate::persist::{self, DecodeError, v1};
-use crate::population::Population;
+use crate::population::{Individual, Population};
 #[cfg(test)]
 use crate::storage::MemStorage;
-use crate::storage::{DirStorage, Storage};
+use crate::storage::{DirStorage, LockGuard, Storage};
+use crate::views::{GenomeView, IndividualView, RunInfo, SpeciesView};
 
 /// Identifies a run under a persistence root.
 pub type RunId = String;
 
 /// Everything needed to create a run.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunConfig {
+    /// The number of inputs of every network (not counting the bias, which is added).
     pub num_inputs: usize,
+    /// The number of outputs of every network. At least 1.
     pub num_outputs: usize,
+    /// The number of individuals. At least 1.
     pub population_size: usize,
     /// The run seed. The same seed, configuration and fitness values always give the
     /// same results.
     pub seed: u64,
+    /// The evolutionary hyper-parameters. Stored with the run, so later changes to the
+    /// defaults never alter an existing run.
     pub neat: NeatConfig,
 }
 
@@ -70,8 +84,81 @@ pub enum Persistence {
     Directory(PathBuf),
 }
 
+impl RunConfig {
+    /// Read a run configuration from TOML text.
+    ///
+    /// `num_inputs`, `num_outputs`, `population_size` and `seed` are required; the
+    /// `[neat]` table is optional and read as in [`NeatConfig::from_toml_str`], so
+    /// anything missing there keeps its default. Unknown settings are an error. TOML
+    /// integers are signed 64-bit, so the largest seed that can be written is 2^63 − 1.
+    ///
+    /// ```
+    /// use tyrosine::RunConfig;
+    ///
+    /// let config = RunConfig::from_toml_str(
+    ///     r#"
+    ///     num_inputs = 2
+    ///     num_outputs = 1
+    ///     population_size = 150
+    ///     seed = 42
+    ///
+    ///     [neat]
+    ///     add_node_rate = 0.05
+    ///     "#,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(config.population_size, 150);
+    /// assert_eq!(config.neat.add_node_rate, 0.05);
+    /// ```
+    pub fn from_toml_str(text: &str) -> Result<RunConfig, TyrosineError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            num_inputs: usize,
+            num_outputs: usize,
+            population_size: usize,
+            seed: u64,
+        }
+
+        let mut table: toml::Table = text
+            .parse()
+            .map_err(|e| TyrosineError::InvalidConfig(format!("not valid TOML: {e}")))?;
+        let neat = match table.remove("neat") {
+            None => NeatConfig::default(),
+            Some(toml::Value::Table(t)) => NeatConfig::from_toml_table(t)?,
+            Some(_) => {
+                return Err(TyrosineError::InvalidConfig(
+                    "`neat` must be a table, written as [neat]".into(),
+                ));
+            }
+        };
+        let fields: Fields = table
+            .try_into()
+            .map_err(|e| TyrosineError::InvalidConfig(e.to_string()))?;
+        Ok(RunConfig {
+            num_inputs: fields.num_inputs,
+            num_outputs: fields.num_outputs,
+            population_size: fields.population_size,
+            seed: fields.seed,
+            neat,
+        })
+    }
+
+    /// Read a run configuration from a TOML file. See [`RunConfig::from_toml_str`].
+    pub fn from_toml_file(path: impl AsRef<std::path::Path>) -> Result<RunConfig, TyrosineError> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path).map_err(|e| TyrosineError::Persistence {
+            committed: false,
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        RunConfig::from_toml_str(&text)
+    }
+}
+
 /// Where a forked run came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ForkOrigin {
     /// The run that was forked.
     pub run: RunId,
@@ -87,6 +174,8 @@ pub struct Run {
     store: Option<Store>,
     finalized: bool,
     forked_from: Option<ForkOrigin>,
+    /// Keeps the run exclusively open for as long as the `Run` lives.
+    _lock: Option<LockGuard>,
 }
 
 struct Store {
@@ -108,6 +197,7 @@ impl Run {
                     store: None,
                     finalized: false,
                     forked_from: None,
+                    _lock: None,
                 })
             }
             Persistence::Directory(root) => Run::create_in(Arc::new(DirStorage::new(root)), config),
@@ -116,15 +206,11 @@ impl Run {
 
     /// Open an existing run to continue it, repairing anything an interrupted operation
     /// left behind.
+    ///
+    /// A run can be open in only one `Run` at a time, in this or any other process.
+    /// Opening it again returns [`TyrosineError::RunBusy`] until the first one is dropped.
     pub fn open(root: impl Into<PathBuf>, id: &str) -> Result<Run, TyrosineError> {
-        let storage = DirStorage::new(root);
-        let dir = format!("runs/{id}");
-        for d in [dir.clone(), format!("{dir}/generations")] {
-            storage
-                .remove_stale_temp_files(&d)
-                .map_err(|e| io_error(&d, e, false))?;
-        }
-        Run::open_in(Arc::new(storage), id)
+        Run::open_in(Arc::new(DirStorage::new(root)), id)
     }
 
     /// Start a new run from generation `generation` of an existing run.
@@ -159,15 +245,226 @@ impl Run {
         &self.config
     }
 
-    /// The current population.
-    // Phase 5 replaces this with read-only views and batch activation on `Run`.
-    pub fn population(&self) -> &Population {
+    /// The population, for the tests in this crate.
+    #[cfg(test)]
+    pub(crate) fn population(&self) -> &Population {
         &self.population
     }
 
     /// The current generation number.
     pub fn generation(&self) -> u64 {
         self.population.generation()
+    }
+
+    /// Activate every individual once: `inputs[i]` goes to the individual at position `i`.
+    ///
+    /// `inputs` must have one row per individual, and every row must have
+    /// `config().num_inputs` values. The result has one row of `num_outputs` values per
+    /// individual, in the same order. Activation is stateless and does not affect
+    /// evolution.
+    ///
+    /// With the `parallel` feature the individuals are activated on several threads. The
+    /// result is identical either way: every row is computed on its own and written to
+    /// its own place, and all checks happen before any work starts.
+    pub fn activate(&self, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, TyrosineError> {
+        let size = self.population.size();
+        if inputs.len() != size {
+            return Err(TyrosineError::BatchLength {
+                expected: size,
+                actual: inputs.len(),
+            });
+        }
+        let flat = self.flatten_rows(inputs.iter().map(|row| (None, row.as_slice())))?;
+        Ok(self.collect_rows(self.activate_batch(None, &flat)))
+    }
+
+    /// Like [`Run::activate`], with flat row-major buffers.
+    ///
+    /// `inputs` must hold `population size × num_inputs` values and `outputs` must have
+    /// room for `population size × num_outputs` values.
+    pub fn activate_flat(&self, inputs: &[f64], outputs: &mut [f64]) -> Result<(), TyrosineError> {
+        let size = self.population.size();
+        let (num_inputs, num_outputs) = (self.config.num_inputs, self.config.num_outputs);
+        let expected_inputs = size.saturating_mul(num_inputs);
+        if inputs.len() != expected_inputs {
+            return Err(TyrosineError::BatchLength {
+                expected: expected_inputs,
+                actual: inputs.len(),
+            });
+        }
+        let expected_outputs = size.saturating_mul(num_outputs);
+        if outputs.len() != expected_outputs {
+            return Err(TyrosineError::BatchLength {
+                expected: expected_outputs,
+                actual: outputs.len(),
+            });
+        }
+        self.activate_rows(None, inputs, outputs);
+        Ok(())
+    }
+
+    /// Activate only some individuals: `inputs[j]` goes to the individual at
+    /// `positions[j]`. Positions may repeat. The result has one row per entry of
+    /// `positions`.
+    pub fn activate_subset(
+        &self,
+        positions: &[usize],
+        inputs: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, TyrosineError> {
+        if inputs.len() != positions.len() {
+            return Err(TyrosineError::BatchLength {
+                expected: positions.len(),
+                actual: inputs.len(),
+            });
+        }
+        let flat = self.flatten_rows(
+            positions
+                .iter()
+                .zip(inputs)
+                .map(|(&position, row)| (Some(position), row.as_slice())),
+        )?;
+        Ok(self.collect_rows(self.activate_batch(Some(positions), &flat)))
+    }
+
+    /// Check every row (its position, if given, then its length), in order, and join the
+    /// rows into one flat buffer. The first problem is the error, whatever the thread
+    /// count of the later, parallel work.
+    fn flatten_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = (Option<usize>, &'a [f64])>,
+    ) -> Result<Vec<f64>, TyrosineError> {
+        let num_inputs = self.config.num_inputs;
+        let mut flat = Vec::new();
+        for (row, (position, input)) in rows.enumerate() {
+            if let Some(position) = position {
+                self.individual_at(position)?;
+            }
+            if input.len() != num_inputs {
+                return Err(TyrosineError::InputLength {
+                    expected: num_inputs,
+                    actual: input.len(),
+                    row: Some(row),
+                });
+            }
+            flat.extend_from_slice(input);
+        }
+        Ok(flat)
+    }
+
+    /// Activate with checked inputs and return the flat outputs.
+    fn activate_batch(&self, positions: Option<&[usize]>, flat_inputs: &[f64]) -> Vec<f64> {
+        let rows = positions.map_or(self.population.size(), <[usize]>::len);
+        let mut outputs = vec![0.0; rows * self.config.num_outputs];
+        self.activate_rows(positions, flat_inputs, &mut outputs);
+        outputs
+    }
+
+    fn collect_rows(&self, flat_outputs: Vec<f64>) -> Vec<Vec<f64>> {
+        flat_outputs
+            .chunks(self.config.num_outputs)
+            .map(<[f64]>::to_vec)
+            .collect()
+    }
+
+    /// The one place where networks are run for a batch. Row `r` of `inputs` is run on the
+    /// individual at `positions[r]` (or at position `r`), and its result goes to row `r`
+    /// of `outputs`. Everything must be checked already: the buffers have the right
+    /// sizes and every position exists.
+    fn activate_rows(&self, positions: Option<&[usize]>, inputs: &[f64], outputs: &mut [f64]) {
+        let (num_inputs, num_outputs) = (self.config.num_inputs, self.config.num_outputs);
+        let individuals = self.population.individuals();
+        let run_row = |(row, out): (usize, &mut [f64]), scratch: &mut Vec<f64>| {
+            let position = positions.map_or(row, |p| p[row]);
+            individuals[position]
+                .network
+                .activate_into(
+                    &inputs[row * num_inputs..(row + 1) * num_inputs],
+                    out,
+                    scratch,
+                )
+                .expect("buffer sizes and positions were checked");
+        };
+
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            outputs
+                .par_chunks_mut(num_outputs)
+                .enumerate()
+                .with_min_len(16)
+                .for_each_init(Vec::new, |scratch, item| run_row(item, scratch));
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            let mut scratch = Vec::new();
+            for item in outputs.chunks_mut(num_outputs).enumerate() {
+                run_row(item, &mut scratch);
+            }
+        }
+    }
+
+    fn individual_at(&self, position: usize) -> Result<&Individual, TyrosineError> {
+        self.population
+            .individuals()
+            .get(position)
+            .ok_or(TyrosineError::PositionOutOfRange {
+                position,
+                size: self.population.size(),
+            })
+    }
+
+    /// A summary of the run.
+    pub fn info(&self) -> RunInfo {
+        RunInfo {
+            id: self.id.clone(),
+            config: self.config.clone(),
+            generation: self.population.generation(),
+            num_species: self.population.num_species(),
+            persistent: self.store.is_some(),
+            finalized: self.finalized,
+            forked_from: self.forked_from.clone(),
+        }
+    }
+
+    /// Every individual of the current generation, in population order.
+    pub fn individuals(&self) -> Vec<IndividualView> {
+        self.population
+            .individuals()
+            .iter()
+            .enumerate()
+            .map(|(position, i)| IndividualView::new(position, i, None))
+            .collect()
+    }
+
+    /// One individual of the current generation.
+    pub fn individual(&self, position: usize) -> Result<IndividualView, TyrosineError> {
+        Ok(IndividualView::new(
+            position,
+            self.individual_at(position)?,
+            None,
+        ))
+    }
+
+    /// The genome of one individual.
+    pub fn genome(&self, position: usize) -> Result<GenomeView, TyrosineError> {
+        Ok(GenomeView::from_genome(
+            &self.individual_at(position)?.genome,
+        ))
+    }
+
+    /// A standalone copy of one individual's network. It stays usable after the run
+    /// evolves.
+    pub fn network(&self, position: usize) -> Result<Network, TyrosineError> {
+        Ok(self.individual_at(position)?.network.clone())
+    }
+
+    /// The species of the current generation, oldest first.
+    pub fn species(&self) -> Vec<SpeciesView> {
+        self.population
+            .species()
+            .iter()
+            .map(SpeciesView::from_species)
+            .collect()
     }
 
     /// Record the evaluated generation and evolve the next one.
@@ -181,12 +478,15 @@ impl Run {
             return Err(TyrosineError::RunFinalized);
         }
         let next = self.population.evolved(fitness)?;
+        let evaluated = self.population.generation();
         if let Some(store) = &self.store {
             store.write_generation(&self.population, fitness)?;
         }
         self.population = next;
         if let Some(store) = &self.store {
-            store.write_working(&self.population)?;
+            let working = store.write_working(&self.population);
+            store.update_manifest(self.manifest_entry(Some(evaluated), false));
+            working?;
         }
         Ok(())
     }
@@ -199,13 +499,17 @@ impl Run {
         }
         self.population.validate_fitness(fitness)?;
         if let Some(store) = &self.store {
-            store.write_generation(&self.population, fitness)?;
-            self.finalized = true;
+            store.write_generation(&self.population, fitness)?; // failure: nothing changed
+            self.finalized = true; // committed from here on
             let path = format!("{}/working.msgpack", store.dir);
-            store
+            let removed = store
                 .storage
                 .remove(&path)
-                .map_err(|e| io_error(&path, e, true))?;
+                .map_err(|e| io_error(&path, e, true));
+            store.update_manifest(
+                self.manifest_entry(Some(self.population.generation()), removed.is_ok()),
+            );
+            removed?;
         }
         self.finalized = true;
         Ok(())
@@ -218,6 +522,7 @@ impl Run {
         let population = new_population(&config)?;
 
         let id = claim_run_id(storage.as_ref())?;
+        let lock = lock_run(storage.as_ref(), &id)?;
 
         let store = Store {
             storage,
@@ -238,18 +543,24 @@ impl Run {
             .write_atomic(&path, &persist::encode_named(persist::KIND_RUN, &run_file))
             .map_err(|e| io_error(&path, e, false))?;
         // From here on the run exists: generation 0 can always be recreated from the seed.
-        store.write_working(&population)?;
-        Ok(Run {
+        let run = Run {
             id,
             config,
             population,
             store: Some(store),
             finalized: false,
             forked_from: None,
-        })
+            _lock: Some(lock),
+        };
+        let store = run.store.as_ref().expect("persistent run");
+        let working = store.write_working(&run.population);
+        store.update_manifest(run.manifest_entry(None, false));
+        working?;
+        Ok(run)
     }
 
     pub(crate) fn open_in(storage: Arc<dyn Storage>, id: &str) -> Result<Run, TyrosineError> {
+        check_run_id(id)?;
         let store = Store {
             storage,
             dir: format!("runs/{id}"),
@@ -261,10 +572,17 @@ impl Run {
             None => return Err(TyrosineError::RunNotFound { id: id.to_owned() }),
         };
         let config = run_config(&run_file);
-        let forked_from = run_file.forked_from.as_ref().map(|f| ForkOrigin {
-            run: f.run.clone(),
-            generation: f.generation,
-        });
+        let forked_from = run_file.forked_from.as_ref().map(fork_origin);
+
+        // Only one `Run` may have the run open. Cleaning up and repairing below is only
+        // safe while holding the lock, because another writer could be mid-write.
+        let lock = lock_run(store.storage.as_ref(), id)?;
+        for dir in [store.dir.clone(), format!("{}/generations", store.dir)] {
+            store
+                .storage
+                .remove_stale_temp_files(&dir)
+                .map_err(|e| io_error(&dir, e, false))?;
+        }
         let load = |state: &v1::PopulationState, path: &str| {
             Population::from_state(
                 config.neat.clone(),
@@ -345,14 +663,18 @@ impl Run {
             }
         };
 
-        Ok(Run {
+        let run = Run {
             id: id.to_owned(),
             config,
             population,
             store: Some(store),
             finalized: false,
             forked_from,
-        })
+            _lock: Some(lock),
+        };
+        let store = run.store.as_ref().expect("persistent run");
+        store.update_manifest(run.manifest_entry(newest, false));
+        Ok(run)
     }
 
     pub(crate) fn fork_in(
@@ -361,54 +683,18 @@ impl Run {
         generation: u64,
     ) -> Result<Run, TyrosineError> {
         let source_dir = format!("runs/{source}");
-        let source_store = Store {
-            storage: storage.clone(),
-            dir: source_dir.clone(),
-        };
-        let run_path = format!("{source_dir}/run.msgpack");
-        let Some(source_file): Option<v1::RunFile> =
-            source_store.read(&run_path, persist::KIND_RUN)?
-        else {
-            return Err(TyrosineError::RunNotFound {
-                id: source.to_owned(),
-            });
-        };
-
         // The population exactly as it was before generation `generation` was evaluated.
-        let record_path = format!(
-            "{source_dir}/generations/{}",
-            persist::generation_file_name(generation)
-        );
-        let Some(record): Option<v1::GenerationFile> =
-            source_store.read(&record_path, persist::KIND_GENERATION)?
-        else {
-            return Err(TyrosineError::GenerationNotFound {
-                run: source.to_owned(),
-                generation,
-            });
-        };
+        let LoadedGeneration {
+            run_file: source_file,
+            population,
+            ..
+        } = load_generation(storage.as_ref(), source, generation)?;
         let config = run_config(&source_file);
-        let population = Population::from_state(
-            config.neat.clone(),
-            source_file.num_inputs,
-            source_file.num_outputs,
-            config.population_size,
-            &record.state,
-        )
-        .map_err(|message| TyrosineError::Corrupt {
-            path: record_path.clone(),
-            message,
-        })?;
-        if population.generation() != generation {
-            return Err(TyrosineError::Corrupt {
-                path: record_path,
-                message: "generation number does not match the file name".into(),
-            });
-        }
 
         // Build the new run. `run.msgpack` is written last: until it exists, the
         // directory is not a run, so a crash part-way through leaves nothing visible.
         let id = claim_run_id(storage.as_ref())?;
+        let lock = lock_run(storage.as_ref(), &id)?;
         let store = Store {
             storage,
             dir: format!("runs/{id}"),
@@ -456,14 +742,43 @@ impl Run {
             .write_atomic(&path, &persist::encode_named(persist::KIND_RUN, &run_file))
             .map_err(|e| io_error(&path, e, false))?;
 
-        Ok(Run {
+        let run = Run {
             id,
             config,
             population,
             store: Some(store),
             finalized: false,
             forked_from: Some(forked_from),
-        })
+            _lock: Some(lock),
+        };
+        let store = run.store.as_ref().expect("persistent run");
+        store.update_manifest(run.manifest_entry(generation.checked_sub(1), false));
+        Ok(run)
+    }
+
+    fn manifest_entry(&self, latest_generation: Option<u64>, finalized: bool) -> v1::ManifestEntry {
+        v1::ManifestEntry {
+            id: self.id.clone(),
+            latest_generation,
+            finalized,
+        }
+    }
+}
+
+/// Take the exclusive lock on a run, or fail with `RunBusy`.
+fn lock_run(storage: &dyn Storage, id: &str) -> Result<LockGuard, TyrosineError> {
+    let path = format!("runs/{id}/run.lock");
+    match storage.try_lock(&path) {
+        Ok(Some(guard)) => Ok(guard),
+        Ok(None) => Err(TyrosineError::RunBusy { id: id.to_owned() }),
+        Err(e) => Err(io_error(&path, e, false)),
+    }
+}
+
+fn fork_origin(record: &v1::ForkRecord) -> ForkOrigin {
+    ForkOrigin {
+        run: record.run.clone(),
+        generation: record.generation,
     }
 }
 
@@ -490,7 +805,7 @@ fn claim_run_id(storage: &dyn Storage) -> Result<RunId, TyrosineError> {
     }
 }
 
-fn run_config(file: &v1::RunFile) -> RunConfig {
+pub(crate) fn run_config(file: &v1::RunFile) -> RunConfig {
     RunConfig {
         num_inputs: file.num_inputs as usize,
         num_outputs: file.num_outputs as usize,
@@ -510,7 +825,112 @@ fn new_population(config: &RunConfig) -> Result<Population, TyrosineError> {
     )
 }
 
-fn io_error(path: &str, e: std::io::Error, committed: bool) -> TyrosineError {
+/// Read and decode one persistence file; `None` if it does not exist.
+pub(crate) fn read_file<T: serde::de::DeserializeOwned>(
+    storage: &dyn Storage,
+    path: &str,
+    kind: &str,
+) -> Result<Option<T>, TyrosineError> {
+    let Some(bytes) = storage.read(path).map_err(|e| io_error(path, e, false))? else {
+        return Ok(None);
+    };
+    match persist::decode(kind, &bytes) {
+        Ok(v) => Ok(Some(v)),
+        Err(DecodeError::UnsupportedVersion(found)) => Err(TyrosineError::UnsupportedFormat {
+            path: path.to_owned(),
+            found,
+            supported: persist::FORMAT_VERSION,
+        }),
+        Err(DecodeError::Corrupt(message)) => Err(TyrosineError::Corrupt {
+            path: path.to_owned(),
+            message,
+        }),
+    }
+}
+
+/// Run IDs become directory names, and callers (such as the server's clients) choose
+/// them, so only plain names are accepted: ASCII letters, digits, `-` and `_`. Anything
+/// else cannot be a run, whatever is on disk.
+pub(crate) fn check_run_id(id: &str) -> Result<(), TyrosineError> {
+    let plain = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if plain {
+        Ok(())
+    } else {
+        Err(TyrosineError::RunNotFound { id: id.to_owned() })
+    }
+}
+
+/// The `run.msgpack` of a run, or `RunNotFound`.
+pub(crate) fn read_run_file(storage: &dyn Storage, id: &str) -> Result<v1::RunFile, TyrosineError> {
+    check_run_id(id)?;
+    read_file(
+        storage,
+        &format!("runs/{id}/run.msgpack"),
+        persist::KIND_RUN,
+    )?
+    .ok_or_else(|| TyrosineError::RunNotFound { id: id.to_owned() })
+}
+
+/// One recorded generation of a run, with the population as it was when it was evaluated.
+pub(crate) struct LoadedGeneration {
+    pub run_file: v1::RunFile,
+    pub record: v1::GenerationFile,
+    pub population: Population,
+}
+
+/// Load a recorded generation, checking it against the run's configuration.
+pub(crate) fn load_generation(
+    storage: &dyn Storage,
+    id: &str,
+    generation: u64,
+) -> Result<LoadedGeneration, TyrosineError> {
+    let run_file = read_run_file(storage, id)?;
+    let path = format!(
+        "runs/{id}/generations/{}",
+        persist::generation_file_name(generation)
+    );
+    let record: v1::GenerationFile = read_file(storage, &path, persist::KIND_GENERATION)?
+        .ok_or_else(|| TyrosineError::GenerationNotFound {
+            run: id.to_owned(),
+            generation,
+        })?;
+    let config = run_config(&run_file);
+    let corrupt = |message: String| TyrosineError::Corrupt {
+        path: path.clone(),
+        message,
+    };
+    let population = Population::from_state(
+        config.neat.clone(),
+        run_file.num_inputs,
+        run_file.num_outputs,
+        config.population_size,
+        &record.state,
+    )
+    .map_err(corrupt)?;
+    if population.generation() != generation {
+        return Err(corrupt(
+            "generation number does not match the file name".into(),
+        ));
+    }
+    if record.fitness.len() != population.size() {
+        return Err(corrupt(format!(
+            "has {} fitness values for a population of {}",
+            record.fitness.len(),
+            population.size()
+        )));
+    }
+    Ok(LoadedGeneration {
+        run_file,
+        record,
+        population,
+    })
+}
+
+pub(crate) fn io_error(path: &str, e: std::io::Error, committed: bool) -> TyrosineError {
     TyrosineError::Persistence {
         committed,
         path: path.to_owned(),
@@ -519,30 +939,17 @@ fn io_error(path: &str, e: std::io::Error, committed: bool) -> TyrosineError {
 }
 
 impl Store {
+    /// Record the run in the manifest. Best effort: the manifest is only a cache.
+    fn update_manifest(&self, entry: v1::ManifestEntry) {
+        manifest::update(self.storage.as_ref(), entry);
+    }
+
     fn read<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         kind: &str,
     ) -> Result<Option<T>, TyrosineError> {
-        let Some(bytes) = self
-            .storage
-            .read(path)
-            .map_err(|e| io_error(path, e, false))?
-        else {
-            return Ok(None);
-        };
-        match persist::decode(kind, &bytes) {
-            Ok(v) => Ok(Some(v)),
-            Err(DecodeError::UnsupportedVersion(found)) => Err(TyrosineError::UnsupportedFormat {
-                path: path.to_owned(),
-                found,
-                supported: persist::FORMAT_VERSION,
-            }),
-            Err(DecodeError::Corrupt(message)) => Err(TyrosineError::Corrupt {
-                path: path.to_owned(),
-                message,
-            }),
-        }
+        read_file(self.storage.as_ref(), path, kind)
     }
 
     /// Record an evaluated generation: the commit point. Failure means nothing changed.
@@ -668,6 +1075,7 @@ mod tests {
         assert_eq!(run.evolve(&f), Err(TyrosineError::RunFinalized));
         assert_eq!(storage.read("runs/000001/working.msgpack").unwrap(), None);
 
+        drop(run); // ends the session and releases the run
         let run = Run::open_in(storage, "000001").unwrap();
         assert_eq!(run.generation(), 4);
         assert_eq!(run.population().state_bytes(), reference(4));
@@ -732,6 +1140,98 @@ mod tests {
         let fork = Run::open_in(storage, "000002").unwrap();
         assert_eq!(fork.forked_from().map(|o| o.generation), Some(2));
         assert_eq!(fork.population().state_bytes(), reference(3));
+    }
+
+    #[test]
+    fn a_run_can_only_be_open_once() {
+        let storage = memory_storage();
+        let mut run = Run::create_in(storage.clone(), config()).unwrap();
+        let f = fitness(run.population());
+        run.evolve(&f).unwrap();
+
+        assert!(matches!(
+            Run::open_in(storage.clone(), "000001"),
+            Err(TyrosineError::RunBusy { id }) if id == "000001"
+        ));
+        // Other runs are unaffected, and forking the busy run is fine: the source is only read.
+        let other = Run::create_in(storage.clone(), config()).unwrap();
+        assert_eq!(other.id(), "000002");
+        let fork = Run::fork_in(storage.clone(), "000001", 0).unwrap();
+        assert_eq!(fork.id(), "000003");
+
+        // Dropping the run releases it, finalized or not.
+        drop(run);
+        let reopened = Run::open_in(storage.clone(), "000001").unwrap();
+        assert_eq!(reopened.generation(), 1);
+        assert!(matches!(
+            Run::open_in(storage.clone(), "000001"),
+            Err(TyrosineError::RunBusy { .. })
+        ));
+        drop(reopened);
+        assert!(Run::open_in(storage, "000001").is_ok());
+    }
+
+    #[test]
+    fn the_run_lock_works_between_real_directory_handles() {
+        let root = std::env::temp_dir().join(format!("tyrosine-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = Run::create(config(), Persistence::Directory(root.clone())).unwrap();
+        // A second handle on the same directory is refused, as a second process would be.
+        assert!(matches!(
+            Run::open(&root, run.id()),
+            Err(TyrosineError::RunBusy { .. })
+        ));
+        let id = run.id().to_owned();
+        drop(run);
+        drop(Run::open(&root, &id).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_manifest_tracks_runs_and_can_be_rebuilt() {
+        let storage = memory_storage();
+        let mut run = Run::create_in(storage.clone(), config()).unwrap();
+        let manifest = || manifest::read(storage.as_ref()).expect("manifest exists");
+        assert_eq!(manifest().runs.len(), 1);
+        assert_eq!(manifest().runs[0].latest_generation, None);
+
+        for _ in 0..3 {
+            let f = fitness(run.population());
+            run.evolve(&f).unwrap();
+        }
+        assert_eq!(manifest().runs[0].latest_generation, Some(2));
+        assert!(!manifest().runs[0].finalized);
+
+        let f = fitness(run.population());
+        run.finalize_generation(&f).unwrap();
+        assert_eq!(manifest().runs[0].latest_generation, Some(3));
+        assert!(manifest().runs[0].finalized);
+
+        let fork = Run::fork_in(storage.clone(), "000001", 2).unwrap();
+        let entries = manifest().runs;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].id, fork.id());
+        assert_eq!(entries[1].latest_generation, Some(1));
+
+        // Whatever the manifest says, rebuilding from the directories gives the same.
+        let expected = manifest();
+        assert_eq!(manifest::rebuild(storage.as_ref()), expected);
+
+        // A deleted or corrupt manifest is repaired by the next commit, never an error.
+        drop(fork);
+        for damage in [None, Some(&b"garbage"[..])] {
+            match damage {
+                None => storage.remove(manifest::PATH).unwrap(),
+                Some(bytes) => storage.write_atomic(manifest::PATH, bytes).unwrap(),
+            }
+            assert!(manifest::read(storage.as_ref()).is_none());
+            let mut again = Run::open_in(storage.clone(), "000002").unwrap();
+            let f = fitness(again.population());
+            again.evolve(&f).unwrap();
+            let entries = manifest().runs;
+            assert_eq!(entries.len(), 2, "rebuilt from the directories");
+            assert_eq!(entries[0].id, "000001");
+        }
     }
 
     #[test]
@@ -879,8 +1379,10 @@ mod tests {
         }
         let f = fitness(run.population());
         run.finalize_generation(&f).unwrap();
+        drop(run);
         let run = Run::open(&root, &id).unwrap();
         assert_eq!(run.population().state_bytes(), reference(4));
+        drop(run);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

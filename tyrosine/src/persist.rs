@@ -24,6 +24,7 @@ pub(crate) const FORMAT_VERSION: u16 = 1;
 pub(crate) const KIND_RUN: &str = "tyrosine.run";
 pub(crate) const KIND_WORKING: &str = "tyrosine.working";
 pub(crate) const KIND_GENERATION: &str = "tyrosine.generation";
+pub(crate) const KIND_MANIFEST: &str = "tyrosine.manifest";
 
 #[derive(Serialize, Deserialize)]
 struct Envelope<T> {
@@ -118,6 +119,26 @@ pub(crate) mod v1 {
         pub generation: u64,
     }
 
+    /// `manifest.msgpack` at the persistence root: an index of the runs. It is only a
+    /// cache, written after every commit and rebuilt from the run directories whenever it
+    /// is missing or unreadable. Nothing in the library depends on it being correct;
+    /// external tools may use it to list runs without scanning the directories.
+    #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+    pub(crate) struct ManifestFile {
+        /// Sorted by run ID.
+        pub runs: Vec<ManifestEntry>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct ManifestEntry {
+        pub id: String,
+        /// The newest recorded generation, if any.
+        pub latest_generation: Option<u64>,
+        /// Whether the last session ended with `finalize_generation` and the run has not
+        /// been opened again since.
+        pub finalized: bool,
+    }
+
     /// `working.msgpack`: the current, not yet evaluated generation.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub(crate) struct WorkingFile {
@@ -157,6 +178,15 @@ pub(crate) mod v1 {
         pub individuals: Vec<IndividualRecord>,
         /// Oldest first.
         pub species: Vec<SpeciesRecord>,
+        /// The compatibility threshold for the next speciation, saved only when
+        /// `NeatConfig::target_species` makes it change (F5).
+        ///
+        /// Generation files store this struct positionally (as an array), so this field
+        /// must stay **last**: files written before it existed, and runs with a fixed
+        /// threshold, have one element fewer, which reads as `None`. A fixed-threshold
+        /// generation file is therefore byte-identical to the layout before F5.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub compatibility_threshold: Option<f64>,
     }
 
     /// The ChaCha8 generator's position. `word_pos` is a `u128` split into two halves,
