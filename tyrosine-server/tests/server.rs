@@ -9,8 +9,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Client, Scratch, TestServer, assert_error, config, fitness_of, inputs, outputs};
-use tyrosine::{History, Persistence, Run};
+use common::{
+    Client, PROJECT, Scratch, TestServer, assert_error, config, fitness_of, inputs, outputs,
+};
+use tyrosine::{Project, Run};
 use tyrosine_server::protocol::{
     ClientMessage, ErrorLayer, MAX_FRAME_BYTES, Op, PROTOCOL_VERSION, Reply, ServerMessage, encode,
 };
@@ -19,8 +21,8 @@ use ErrorLayer::{Application, Protocol};
 
 fn create_persistent(client: &mut Client, seed: u64) -> String {
     match client.call(Op::CreateRun {
+        project: PROJECT.into(),
         config: config(seed),
-        persistent: true,
     }) {
         Ok(Reply::RunId(id)) => id,
         other => panic!("expected a run ID, got {other:?}"),
@@ -107,7 +109,9 @@ fn a_request_before_hello_is_refused_and_the_connection_closed() {
     let mut client = Client::connect(&server.socket);
     client.send(&ClientMessage::Request {
         id: 42,
-        op: Op::HistoryRuns,
+        op: Op::ListRuns {
+            project: PROJECT.into(),
+        },
     });
     match client.read() {
         Some(ServerMessage::Response { id: 42, result }) => {
@@ -146,7 +150,14 @@ fn an_oversized_frame_is_refused_and_the_connection_closed() {
     }
     client.assert_closed();
     // The server is unaffected.
-    assert!(server.client().call(Op::HistoryRuns).is_ok());
+    assert!(
+        server
+            .client()
+            .call(Op::ListRuns {
+                project: PROJECT.into()
+            })
+            .is_ok()
+    );
 }
 
 #[test]
@@ -169,7 +180,14 @@ fn bad_messages_get_an_error_and_the_session_continues() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(client.call(Op::HistoryRuns).is_ok(), "still usable");
+    assert!(
+        client
+            .call(Op::ListRuns {
+                project: PROJECT.into()
+            })
+            .is_ok(),
+        "still usable"
+    );
 }
 
 /// A framed `{"Request": {"id": id, "op": "<name>"}}` with an operation name chosen freely.
@@ -203,7 +221,13 @@ fn a_second_hello_is_refused_but_harmless() {
         }
         other => panic!("unexpected {other:?}"),
     }
-    assert!(client.call(Op::HistoryRuns).is_ok());
+    assert!(
+        client
+            .call(Op::ListRuns {
+                project: PROJECT.into()
+            })
+            .is_ok()
+    );
 }
 
 #[test]
@@ -255,12 +279,13 @@ fn a_session_has_at_most_one_run() {
     let mut client = server.client();
     let id = create_persistent(&mut client, 1);
     for op in [
-        Op::CreateRun {
-            config: config(2),
-            persistent: false,
+        Op::CreateRunInMemory { config: config(2) },
+        Op::OpenRun {
+            project: PROJECT.into(),
+            id: id.clone(),
         },
-        Op::OpenRun { id: id.clone() },
         Op::ForkRun {
+            project: PROJECT.into(),
             run: id.clone(),
             generation: 0,
         },
@@ -269,7 +294,13 @@ fn a_session_has_at_most_one_run() {
     }
     // After closing, another run can be opened.
     assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
-    assert_eq!(client.call(Op::OpenRun { id }), Ok(Reply::Done));
+    assert_eq!(
+        client.call(Op::OpenRun {
+            project: PROJECT.into(),
+            id
+        }),
+        Ok(Reply::Done)
+    );
 }
 
 // ---------------------------------------------------------------------------------
@@ -283,13 +314,12 @@ fn the_workflow_operations_match_the_library() {
     let cfg = config(5);
     // CreateRun (in memory)
     assert_eq!(
-        client.call(Op::CreateRun {
-            config: cfg.clone(),
-            persistent: false
+        client.call(Op::CreateRunInMemory {
+            config: cfg.clone()
         }),
         Ok(Reply::RunId("memory".into()))
     );
-    let mut direct = Run::create(cfg.clone(), Persistence::InMemory).unwrap();
+    let mut direct = Run::create_in_memory(cfg.clone()).unwrap();
 
     for generation in 0..6u32 {
         assert_same_population(&mut client, &direct);
@@ -340,7 +370,10 @@ fn finalize_close_and_open_match_the_library() {
     let direct_root = Scratch::new("direct");
     let mut client = server.client();
     let id = create_persistent(&mut client, 8);
-    let mut direct = Run::create(config(8), Persistence::Directory(direct_root.0.clone())).unwrap();
+    let mut direct = Project::open_or_create(direct_root.0.clone())
+        .unwrap()
+        .create_run(config(8))
+        .unwrap();
     assert_eq!(id, direct.id());
     for salt in 0..3 {
         evolve_both(&mut client, &mut direct, f64::from(salt));
@@ -359,8 +392,17 @@ fn finalize_close_and_open_match_the_library() {
     drop(direct);
 
     // OpenRun continues it, exactly like Run::open does.
-    assert_eq!(client.call(Op::OpenRun { id: id.clone() }), Ok(Reply::Done));
-    let mut direct = Run::open(&direct_root.0, &id).unwrap();
+    assert_eq!(
+        client.call(Op::OpenRun {
+            project: PROJECT.into(),
+            id: id.clone()
+        }),
+        Ok(Reply::Done)
+    );
+    let mut direct = Project::open(&direct_root.0)
+        .unwrap()
+        .open_run(&id)
+        .unwrap();
     assert_same_population(&mut client, &direct);
     evolve_both(&mut client, &mut direct, 9.0);
     assert_same_population(&mut client, &direct);
@@ -369,8 +411,17 @@ fn finalize_close_and_open_match_the_library() {
     assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
     assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
     drop(direct);
-    assert_eq!(client.call(Op::OpenRun { id: id.clone() }), Ok(Reply::Done));
-    let direct = Run::open(&direct_root.0, &id).unwrap();
+    assert_eq!(
+        client.call(Op::OpenRun {
+            project: PROJECT.into(),
+            id: id.clone()
+        }),
+        Ok(Reply::Done)
+    );
+    let direct = Project::open(&direct_root.0)
+        .unwrap()
+        .open_run(&id)
+        .unwrap();
     assert_same_population(&mut client, &direct);
     assert!(!direct.info().finalized);
 }
@@ -381,7 +432,10 @@ fn fork_matches_the_library() {
     let direct_root = Scratch::new("direct-fork");
     let mut client = server.client();
     let id = create_persistent(&mut client, 3);
-    let mut direct = Run::create(config(3), Persistence::Directory(direct_root.0.clone())).unwrap();
+    let mut direct = Project::open_or_create(direct_root.0.clone())
+        .unwrap()
+        .create_run(config(3))
+        .unwrap();
     for salt in 0..4 {
         evolve_both(&mut client, &mut direct, f64::from(salt));
     }
@@ -389,10 +443,14 @@ fn fork_matches_the_library() {
     drop(direct);
 
     let reply = client.call(Op::ForkRun {
+        project: PROJECT.into(),
         run: id.clone(),
         generation: 2,
     });
-    let direct_fork = Run::fork(&direct_root.0, &id, 2).unwrap();
+    let direct_fork = Project::open(&direct_root.0)
+        .unwrap()
+        .fork_run(&id, 2)
+        .unwrap();
     assert_eq!(reply, Ok(Reply::RunId(direct_fork.id().to_owned())));
     assert_same_population(&mut client, &direct_fork);
     assert_eq!(
@@ -410,11 +468,14 @@ fn the_history_operations_match_the_library() {
     let direct_root = Scratch::new("direct-history");
     let mut client = server.client();
     let id = create_persistent(&mut client, 6);
-    let mut direct = Run::create(config(6), Persistence::Directory(direct_root.0.clone())).unwrap();
+    let mut direct = Project::open_or_create(direct_root.0.clone())
+        .unwrap()
+        .create_run(config(6))
+        .unwrap();
     for salt in 0..5 {
         evolve_both(&mut client, &mut direct, f64::from(salt));
     }
-    let history = History::open(&direct_root.0).unwrap();
+    let history = Project::open(&direct_root.0).unwrap();
 
     // History works while the run is open, and when it is not.
     for open in [true, false] {
@@ -422,16 +483,22 @@ fn the_history_operations_match_the_library() {
             assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
         }
         assert_eq!(
-            client.call(Op::HistoryRuns),
+            client.call(Op::ListRuns {
+                project: PROJECT.into()
+            }),
             Ok(Reply::Runs(history.runs().unwrap()))
         );
         assert_eq!(
-            client.call(Op::HistoryGenerations { run: id.clone() }),
+            client.call(Op::ListGenerations {
+                project: PROJECT.into(),
+                run: id.clone()
+            }),
             Ok(Reply::Generations(history.generations(&id).unwrap()))
         );
         for generation in [0, 3, 4] {
             assert_eq!(
-                client.call(Op::HistoryGeneration {
+                client.call(Op::Generation {
+                    project: PROJECT.into(),
                     run: id.clone(),
                     generation
                 }),
@@ -444,6 +511,7 @@ fn the_history_operations_match_the_library() {
         for individual in last.individuals.iter().take(4) {
             assert_eq!(
                 client.call(Op::Lineage {
+                    project: PROJECT.into(),
                     run: id.clone(),
                     individual: individual.id
                 }),
@@ -508,7 +576,8 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
         );
     }
     assert_error(
-        client.call(Op::HistoryGeneration {
+        client.call(Op::Generation {
+            project: PROJECT.into(),
             run: id.clone(),
             generation: 0,
         }),
@@ -517,6 +586,7 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
     );
     assert_error(
         client.call(Op::Lineage {
+            project: PROJECT.into(),
             run: id.clone(),
             individual: 0,
         }),
@@ -524,7 +594,8 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
         "individual_not_found",
     );
     assert_error(
-        client.call(Op::HistoryGenerations {
+        client.call(Op::ListGenerations {
+            project: PROJECT.into(),
             run: "999999".into(),
         }),
         Application,
@@ -533,7 +604,10 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
 
     // None of that disturbed the run: it is still at generation 0 and evolves normally.
     let direct_root = Scratch::new("direct-errors");
-    let mut direct = Run::create(cfg, Persistence::Directory(direct_root.0.clone())).unwrap();
+    let mut direct = Project::open_or_create(direct_root.0.clone())
+        .unwrap()
+        .create_run(cfg)
+        .unwrap();
     assert_same_population(&mut client, &direct);
     evolve_both(&mut client, &mut direct, 1.0);
     assert_same_population(&mut client, &direct);
@@ -542,6 +616,7 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
     assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
     assert_error(
         client.call(Op::OpenRun {
+            project: PROJECT.into(),
             id: "999999".into(),
         }),
         Application,
@@ -549,6 +624,7 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
     );
     assert_error(
         client.call(Op::ForkRun {
+            project: PROJECT.into(),
             run: id,
             generation: 99,
         }),
@@ -560,10 +636,7 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
         ..config(1)
     };
     assert_error(
-        client.call(Op::CreateRun {
-            config: bad,
-            persistent: false,
-        }),
+        client.call(Op::CreateRunInMemory { config: bad }),
         Application,
         "invalid_config",
     );
@@ -576,17 +649,26 @@ fn clients_cannot_name_paths_outside_the_root() {
     for bad in ["../x", "../../etc", "/etc", "a/b", "..", ""] {
         let bad = bad.to_owned();
         for op in [
-            Op::OpenRun { id: bad.clone() },
+            Op::OpenRun {
+                project: PROJECT.into(),
+                id: bad.clone(),
+            },
             Op::ForkRun {
+                project: PROJECT.into(),
                 run: bad.clone(),
                 generation: 0,
             },
-            Op::HistoryGenerations { run: bad.clone() },
-            Op::HistoryGeneration {
+            Op::ListGenerations {
+                project: PROJECT.into(),
+                run: bad.clone(),
+            },
+            Op::Generation {
+                project: PROJECT.into(),
                 run: bad.clone(),
                 generation: 0,
             },
             Op::Lineage {
+                project: PROJECT.into(),
                 run: bad.clone(),
                 individual: 0,
             },
@@ -596,6 +678,125 @@ fn clients_cannot_name_paths_outside_the_root() {
             assert_eq!(error.code, "run_not_found", "{name}");
         }
     }
+}
+
+#[test]
+fn clients_cannot_name_projects_outside_the_root() {
+    let server = TestServer::start();
+    let mut client = server.client();
+    for bad in ["../x", "../../etc", "/etc", "a/b", "..", "", "a b"] {
+        let p = bad.to_owned();
+        for op in [
+            Op::CreateProject { name: p.clone() },
+            Op::CreateRun {
+                project: p.clone(),
+                config: config(1),
+            },
+            Op::OpenRun {
+                project: p.clone(),
+                id: "000001".into(),
+            },
+            Op::ForkRun {
+                project: p.clone(),
+                run: "000001".into(),
+                generation: 0,
+            },
+            Op::ListRuns { project: p.clone() },
+            Op::ListGenerations {
+                project: p.clone(),
+                run: "000001".into(),
+            },
+            Op::Generation {
+                project: p.clone(),
+                run: "000001".into(),
+                generation: 0,
+            },
+            Op::Lineage {
+                project: p.clone(),
+                run: "000001".into(),
+                individual: 0,
+            },
+        ] {
+            assert_error(client.call(op), Application, "invalid_project_name");
+        }
+    }
+    // Nothing was created anywhere.
+    assert_eq!(
+        client.call(Op::ListProjects),
+        Ok(Reply::Projects(vec![PROJECT.into()]))
+    );
+}
+
+#[test]
+fn projects_are_created_listed_and_shared_with_the_library() {
+    let server = TestServer::start();
+    let mut client = server.client();
+
+    // Create, refuse a duplicate, list.
+    for name in ["zeta", "alpha"] {
+        let op = Op::CreateProject { name: name.into() };
+        assert_eq!(client.call(op), Ok(Reply::Done));
+    }
+    assert_error(
+        client.call(Op::CreateProject {
+            name: "alpha".into(),
+        }),
+        Application,
+        "project_exists",
+    );
+    assert_eq!(
+        client.call(Op::ListProjects),
+        Ok(Reply::Projects(vec![
+            "alpha".into(),
+            PROJECT.into(),
+            "zeta".into()
+        ]))
+    );
+
+    // Runs need an existing project, and each project numbers its own runs.
+    assert_error(
+        client.call(Op::CreateRun {
+            project: "missing".into(),
+            config: config(1),
+        }),
+        Application,
+        "project_not_found",
+    );
+    assert_error(
+        client.call(Op::ListRuns {
+            project: "missing".into(),
+        }),
+        Application,
+        "project_not_found",
+    );
+    for project in ["alpha", "zeta"] {
+        let reply = client.call(Op::CreateRun {
+            project: project.into(),
+            config: config(1),
+        });
+        assert_eq!(reply, Ok(Reply::RunId("000001".into())));
+        client.call(Op::CloseRun).unwrap();
+    }
+
+    // The server's projects are ordinary library projects, both ways.
+    let alpha = Project::open(Project::path_in_root(&server.root, "alpha").unwrap()).unwrap();
+    assert_eq!(alpha.runs().unwrap().len(), 1);
+    let made_here =
+        Project::create(Project::path_in_root(&server.root, "from-library").unwrap()).unwrap();
+    drop(made_here.create_run(config(2)).unwrap());
+    match client.call(Op::ListRuns {
+        project: "from-library".into(),
+    }) {
+        Ok(Reply::Runs(runs)) => assert_eq!(runs[0].id, "000001"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        client.call(Op::OpenRun {
+            project: "from-library".into(),
+            id: "000001".into(),
+        }),
+        Ok(Reply::Done)
+    );
 }
 
 // ---------------------------------------------------------------------------------
@@ -610,23 +811,47 @@ fn a_run_open_in_one_session_is_busy_in_another() {
     let id = create_persistent(&mut a, 1);
 
     assert_error(
-        b.call(Op::OpenRun { id: id.clone() }),
+        b.call(Op::OpenRun {
+            project: PROJECT.into(),
+            id: id.clone(),
+        }),
         Application,
         "run_busy",
     );
     // Other runs are not affected, and neither is reading history.
-    assert!(b.call(Op::HistoryRuns).is_ok());
+    assert!(
+        b.call(Op::ListRuns {
+            project: PROJECT.into()
+        })
+        .is_ok()
+    );
 
     assert_eq!(a.call(Op::CloseRun), Ok(Reply::Done));
-    assert_eq!(b.call(Op::OpenRun { id: id.clone() }), Ok(Reply::Done));
-    assert_error(a.call(Op::OpenRun { id }), Application, "run_busy");
+    assert_eq!(
+        b.call(Op::OpenRun {
+            project: PROJECT.into(),
+            id: id.clone()
+        }),
+        Ok(Reply::Done)
+    );
+    assert_error(
+        a.call(Op::OpenRun {
+            project: PROJECT.into(),
+            id,
+        }),
+        Application,
+        "run_busy",
+    );
 }
 
 /// Open a run, retrying while the server is still noticing that the previous session's
 /// connection has dropped.
 fn open_when_free(client: &mut Client, id: &str) {
     for _ in 0..500 {
-        match client.call(Op::OpenRun { id: id.to_owned() }) {
+        match client.call(Op::OpenRun {
+            project: PROJECT.into(),
+            id: id.to_owned(),
+        }) {
             Ok(_) => return,
             Err(e) if e.code == "run_busy" => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => panic!("{e:?}"),
@@ -641,7 +866,10 @@ fn a_client_that_drops_mid_run_leaves_a_run_that_can_be_continued() {
     let direct_root = Scratch::new("direct-drop");
     let mut first = server.client();
     let id = create_persistent(&mut first, 4);
-    let mut direct = Run::create(config(4), Persistence::Directory(direct_root.0.clone())).unwrap();
+    let mut direct = Project::open_or_create(direct_root.0.clone())
+        .unwrap()
+        .create_run(config(4))
+        .unwrap();
     for salt in 0..3 {
         evolve_both(&mut first, &mut direct, f64::from(salt));
     }
@@ -653,7 +881,10 @@ fn a_client_that_drops_mid_run_leaves_a_run_that_can_be_continued() {
     assert_same_population(&mut second, &direct);
     // The history of the dropped session is all there, and the run continues identically.
     assert_eq!(
-        second.call(Op::HistoryGenerations { run: id.clone() }),
+        second.call(Op::ListGenerations {
+            project: PROJECT.into(),
+            run: id.clone()
+        }),
         Ok(Reply::Generations(vec![0, 1, 2]))
     );
     evolve_both(&mut second, &mut direct, 7.0);
@@ -670,15 +901,18 @@ fn sessions_run_independently_and_at_the_same_time() {
             let mut client = server.client();
             std::thread::spawn(move || {
                 let cfg = config(seed);
-                assert!(
-                    client
-                        .call(Op::CreateRun {
-                            config: cfg.clone(),
-                            persistent: seed % 2 == 0,
-                        })
-                        .is_ok()
-                );
-                let mut direct = Run::create(cfg, Persistence::InMemory).unwrap();
+                let op = if seed % 2 == 0 {
+                    Op::CreateRun {
+                        project: PROJECT.into(),
+                        config: cfg.clone(),
+                    }
+                } else {
+                    Op::CreateRunInMemory {
+                        config: cfg.clone(),
+                    }
+                };
+                assert!(client.call(op).is_ok());
+                let mut direct = Run::create_in_memory(cfg).unwrap();
                 for salt in 0..8 {
                     evolve_both(&mut client, &mut direct, f64::from(salt));
                 }

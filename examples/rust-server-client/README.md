@@ -10,10 +10,13 @@ code runs in another process, such as a game engine.
 
 ```sh
 cargo install tyrosine-server             # once (or use a build from this repository)
-tyrosine-server --root ~/tyrosine-data &  # start the server
+tyrosine-server &                         # start the server
 cargo run --release                       # connect on the default socket
 cargo run --release -- --socket <path>    # or on another one
 ```
+
+Its runs are saved in the server's project `xor-example`, which it creates the first
+time.
 
 The client in [`src/main.rs`](src/main.rs) uses the message types, framing and socket
 naming from the `tyrosine-server` crate, so it does not define the protocol again. To

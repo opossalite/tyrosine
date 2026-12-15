@@ -7,7 +7,7 @@
 //! The manifest is only a cache. It is updated (best effort) after every commit, and
 //! rebuilt by scanning `runs/` whenever it is missing or unreadable, so a lost or corrupt
 //! manifest never causes an error. Nothing in the library reads it back for correctness:
-//! [`History`](crate::History) always reports what is actually on disk. It exists so that
+//! [`Project`](crate::Project) always reports what is actually on disk. It exists so that
 //! external tools can list runs cheaply.
 //!
 //! With several processes writing different runs at once, an update can be lost. The

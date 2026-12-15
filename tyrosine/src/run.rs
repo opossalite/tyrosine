@@ -39,7 +39,6 @@
 //! - Without any generation file, the current generation is `working.msgpack`, or, if
 //!   even that is missing, generation 0 recreated from the seed.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -51,8 +50,10 @@ use crate::network::Network;
 use crate::persist::{self, DecodeError, v1};
 use crate::population::{Individual, Population};
 #[cfg(test)]
+use crate::storage::DirStorage;
+#[cfg(test)]
 use crate::storage::MemStorage;
-use crate::storage::{DirStorage, LockGuard, Storage};
+use crate::storage::{LockGuard, Storage};
 use crate::views::{GenomeView, IndividualView, RunInfo, SpeciesView};
 
 /// Identifies a run under a persistence root.
@@ -73,15 +74,6 @@ pub struct RunConfig {
     /// The evolutionary hyper-parameters. Stored with the run, so later changes to the
     /// defaults never alter an existing run.
     pub neat: NeatConfig,
-}
-
-/// Where a run keeps its history.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Persistence {
-    /// Nothing is written; the run has no history.
-    InMemory,
-    /// History is kept under this root directory.
-    Directory(PathBuf),
 }
 
 impl RunConfig {
@@ -185,49 +177,21 @@ struct Store {
 }
 
 impl Run {
-    /// Create a run and its generation 0.
-    pub fn create(config: RunConfig, persistence: Persistence) -> Result<Run, TyrosineError> {
-        match persistence {
-            Persistence::InMemory => {
-                let population = new_population(&config)?;
-                Ok(Run {
-                    id: "memory".into(),
-                    config,
-                    population,
-                    store: None,
-                    finalized: false,
-                    forked_from: None,
-                    _lock: None,
-                })
-            }
-            Persistence::Directory(root) => Run::create_in(Arc::new(DirStorage::new(root)), config),
-        }
-    }
-
-    /// Open an existing run to continue it, repairing anything an interrupted operation
-    /// left behind.
-    ///
-    /// A run can be open in only one `Run` at a time, in this or any other process.
-    /// Opening it again returns [`TyrosineError::RunBusy`] until the first one is dropped.
-    pub fn open(root: impl Into<PathBuf>, id: &str) -> Result<Run, TyrosineError> {
-        Run::open_in(Arc::new(DirStorage::new(root)), id)
-    }
-
-    /// Start a new run from generation `generation` of an existing run.
-    ///
-    /// The new run gets its own ID. Its current generation is the source's generation
-    /// `generation` exactly as it was before that generation was evaluated, so the next
-    /// fitness submission decides how the fork continues: submitting the same fitness as
-    /// the source did reproduces the source's next generation exactly, and different
-    /// fitness gives a new, equally deterministic branch. Recorded generations
-    /// `0..generation` are copied, so the new run's history is complete on its own.
-    /// The source run is not changed.
-    pub fn fork(
-        root: impl Into<PathBuf>,
-        source: &str,
-        generation: u64,
-    ) -> Result<Run, TyrosineError> {
-        Run::fork_in(Arc::new(DirStorage::new(root)), source, generation)
+    /// Create a run that is never saved: it disappears when the `Run` is dropped. Its ID
+    /// is `memory`. Useful for tests and quick experiments; to keep the history, create
+    /// the run in a [`Project`](crate::Project) with
+    /// [`Project::create_run`](crate::Project::create_run).
+    pub fn create_in_memory(config: RunConfig) -> Result<Run, TyrosineError> {
+        let population = new_population(&config)?;
+        Ok(Run {
+            id: "memory".into(),
+            config,
+            population,
+            store: None,
+            finalized: false,
+            forked_from: None,
+            _lock: None,
+        })
     }
 
     /// Where this run was forked from, if it is a fork.
@@ -492,7 +456,8 @@ impl Run {
     }
 
     /// Record the evaluated generation without evolving, and end this session. The run
-    /// can be reopened later with [`Run::open`], which continues it from this generation.
+    /// can be reopened later with [`Project::open_run`](crate::Project::open_run), which
+    /// continues it from this generation.
     pub fn finalize_generation(&mut self, fitness: &[f64]) -> Result<(), TyrosineError> {
         if self.finalized {
             return Err(TyrosineError::RunFinalized);
@@ -852,16 +817,22 @@ pub(crate) fn read_file<T: serde::de::DeserializeOwned>(
 /// them, so only plain names are accepted: ASCII letters, digits, `-` and `_`. Anything
 /// else cannot be a run, whatever is on disk.
 pub(crate) fn check_run_id(id: &str) -> Result<(), TyrosineError> {
-    let plain = !id.is_empty()
-        && id.len() <= 64
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if plain {
+    if is_plain_name(id) {
         Ok(())
     } else {
         Err(TyrosineError::RunNotFound { id: id.to_owned() })
     }
+}
+
+/// 1 to 64 ASCII letters, digits, `-` and `_`: safe as a directory name everywhere, and
+/// unable to name anything outside its parent directory. Used for run IDs and project
+/// names.
+pub(crate) fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// The `run.msgpack` of a run, or `RunNotFound`.
@@ -1175,15 +1146,15 @@ mod tests {
     fn the_run_lock_works_between_real_directory_handles() {
         let root = std::env::temp_dir().join(format!("tyrosine-busy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let run = Run::create(config(), Persistence::Directory(root.clone())).unwrap();
+        let run = Run::create_in(Arc::new(DirStorage::new(root.clone())), config()).unwrap();
         // A second handle on the same directory is refused, as a second process would be.
         assert!(matches!(
-            Run::open(&root, run.id()),
+            Run::open_in(Arc::new(DirStorage::new(root.clone())), run.id()),
             Err(TyrosineError::RunBusy { .. })
         ));
         let id = run.id().to_owned();
         drop(run);
-        drop(Run::open(&root, &id).unwrap());
+        drop(Run::open_in(Arc::new(DirStorage::new(root.clone())), &id).unwrap());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1371,7 +1342,7 @@ mod tests {
     fn works_on_a_real_directory() {
         let root = std::env::temp_dir().join(format!("tyrosine-run-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let mut run = Run::create(config(), Persistence::Directory(root.clone())).unwrap();
+        let mut run = Run::create_in(Arc::new(DirStorage::new(root.clone())), config()).unwrap();
         let id = run.id().to_owned();
         for _ in 0..3 {
             let f = fitness(run.population());
@@ -1380,7 +1351,7 @@ mod tests {
         let f = fitness(run.population());
         run.finalize_generation(&f).unwrap();
         drop(run);
-        let run = Run::open(&root, &id).unwrap();
+        let run = Run::open_in(Arc::new(DirStorage::new(root.clone())), &id).unwrap();
         assert_eq!(run.population().state_bytes(), reference(4));
         drop(run);
         std::fs::remove_dir_all(&root).unwrap();
@@ -1388,7 +1359,7 @@ mod tests {
 
     #[test]
     fn in_memory_runs_work() {
-        let mut run = Run::create(config(), Persistence::InMemory).unwrap();
+        let mut run = Run::create_in_memory(config()).unwrap();
         let f = fitness(run.population());
         run.evolve(&f).unwrap();
         assert_eq!(run.population().state_bytes(), reference(1));

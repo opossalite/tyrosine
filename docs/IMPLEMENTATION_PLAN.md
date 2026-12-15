@@ -238,7 +238,7 @@ Atomic writes: write `.<name>.tmp-<pid>-<n>` in the same directory, `sync_all`, 
 over the target, then `fsync` the directory (Unix). `Run::open` removes leftover temporary
 files.
 
-Runs with `Persistence::InMemory` write nothing and have no history.
+Runs from `Run::create_in_memory` (first `Persistence::InMemory`) write nothing and have no history.
 
 **Forking** (`Run::fork(root, source, generation)`, R22). Because every generation file is
 a complete snapshot, any recorded generation can be the start of a new run:
@@ -433,7 +433,7 @@ reproduced.
   (§2.5).
 - **Q5 Scope of determinism. Decided:** no timestamps are stored. The creation timestamp
   was removed from [REQ] §7. The run ID is the only value outside the guarantee.
-- **Q6 In-memory runs. Decided:** `Persistence::InMemory` is supported. It writes
+- **Q6 In-memory runs. Decided:** in-memory runs (`Run::create_in_memory`, first `Persistence::InMemory`) are supported. It writes
   nothing and has no history.
 - **Q7 Edition 2026. Resolved:** the maintainer set it back to 2024.
 - **Q8 Finalizing. Decided:** finalizing ends a session, not a run. Finalized runs can
@@ -628,6 +628,16 @@ numbers differ, so the connection counts are not exactly equal.)
   (Linux still sets it atomically); a test checks it is 0600 on every Unix.
 - **crates.io**: both crates pass `cargo publish --workspace --dry-run`, with docs.rs
   building all features.
+- **Projects** (approved by the maintainer; [`INTERFACES.md`](INTERFACES.md) §1.1 and
+  §3.2). A project is a folder of runs, what a persistence root was, so files on disk
+  are unchanged and old roots open as projects. `Project` (`project.rs`) replaces
+  `History`, the `Persistence` enum and the public `Run::create/open/fork`: projects are
+  opened by path (`create`, `open`, `open_or_create`) or by name in Tyrosine's default
+  location (`Project::default_path`). The server keeps named projects in
+  `<root>/projects/<name>/`, its default root moved into the library
+  (`Project::default_root`), and the protocol gained project operations in place
+  (version 1). Project names are checked, so clients still cannot reach paths outside
+  the root.
 
 ### Future goals (after Phase 8)
 - **G1 Recurrent networks** (Q3, absorbs F6 and D15). An opt-in
@@ -642,7 +652,7 @@ numbers differ, so the connection counts are not exactly equal.)
   happen in a fixed order. Acceptance: a double pole balancing *without* velocities example
   that reproduces P1's setting.
 - **G2 Runs/generations manager GUI** (R21). It is a separate application that reads the
-  history through `History` or the server.
+  history through `Project` or the server.
 
 ---
 

@@ -32,8 +32,10 @@ Contents:
 
 ## 1. How evolution works in Tyrosine
 
-A **run** is one evolution experiment: a population of networks plus its history. Each
-round of a run is a **generation**, and every generation follows the same loop:
+A **run** is one evolution experiment: a population of networks plus its history. Runs
+are kept in **projects**: a project is a folder that holds any number of runs, for
+example every attempt at one task. Each round of a run is a **generation**, and every
+generation follows the same loop:
 
 1. **Activate**: feed inputs to the networks and read their outputs. You decide what the
    inputs are: a dataset, a game state, a simulation step.
@@ -92,25 +94,32 @@ it is slower.
 ### 2.2 A first run
 
 ```rust
-use tyrosine::{NeatConfig, Persistence, Run, RunConfig};
+use tyrosine::{NeatConfig, Project, Run, RunConfig, TyrosineError};
 
-fn main() -> Result<(), tyrosine::TyrosineError> {
-    let config = RunConfig {
+fn main() -> Result<(), TyrosineError> {
+    // The project: the folder where runs are saved (created if missing). See 2.4.
+    let project: Project = Project::open_or_create("my-project")?;
+
+    // What this run is: the networks' shape, the population size and the seed.
+    let config: RunConfig = RunConfig {
         num_inputs: 2,
         num_outputs: 1,
         population_size: 150,
         seed: 1,
+        // How evolution behaves: the defaults are a good start (see 2.3).
         neat: NeatConfig::default(),
     };
-    let mut run = Run::create(config, Persistence::InMemory)?;
+    // A new run in the project. Every generation is saved as soon as it is evolved.
+    let mut run: Run = project.create_run(config)?;
+    println!("run ID: {}", run.id()); // "000001": keep it to resume the run later
 
     for _ in 0..100 {
         // One row of inputs per individual, in position order.
-        let inputs = vec![vec![1.0, 0.0]; 150];
-        let outputs = run.activate(&inputs)?;
+        let inputs: Vec<Vec<f64>> = vec![vec![1.0, 0.0]; 150];
+        let outputs: Vec<Vec<f64>> = run.activate(&inputs)?;
         // One fitness per individual, in the same order. Here: "output close to 1".
-        let fitness: Vec<f64> = outputs.iter().map(|o| o[0]).collect();
-        run.evolve(&fitness)?;
+        let fitness: Vec<f64> = outputs.iter().map(|row: &Vec<f64>| row[0]).collect();
+        run.evolve(&fitness)?; // saves this generation and breeds the next
     }
     Ok(())
 }
@@ -126,9 +135,16 @@ Other ways to activate:
 
 ### 2.3 Settings
 
-`RunConfig` holds what every run needs: `num_inputs`, `num_outputs`, `population_size`,
-`seed`, and the NEAT settings `neat` (a `NeatConfig`). The defaults follow the NEAT
-papers and are a good start. Change only what you need:
+A run is described by two types:
+
+- **`RunConfig`** is *what the run is*: `num_inputs` and `num_outputs` (the shape of
+  every network, given by your task), `population_size`, `seed`, and `neat`. A run
+  stores its `RunConfig` and keeps it for good: reopening or forking it always uses the
+  original.
+- **`NeatConfig`** (the `neat` field) is *how evolution behaves*: the algorithm's
+  tuning, such as mutation rates, how species form and how stagnant species are culled.
+  The defaults follow the NEAT papers and are a good start; most programs use
+  `NeatConfig::default()`. Change only what you need:
 
 ```rust
 let neat = NeatConfig {
@@ -173,29 +189,55 @@ let config = RunConfig::from_toml_file("tyrosine.toml")?;
 A misspelled setting is an error, not silently ignored. A run stores its own copy of its
 settings, so changing the file or Tyrosine's defaults never affects an existing run.
 
-### 2.4 Saving, resuming and forking runs
+### 2.4 Projects: saving, resuming and forking runs
 
-With `Persistence::Directory`, every generation is saved as soon as you call `evolve`:
+A **project** is a folder of runs. You choose where it is, in one of two ways:
+
+- **Any folder you name**: `Project::open_or_create("experiments/xor")?`. Relative paths
+  are relative to where your program runs.
+- **A named project in Tyrosine's default location**: `Project::default_path("xor")?`
+  gives the folder `projects/xor` inside Tyrosine's data folder (the table in
+  [section 3.2](#32-start-it)). This is where `tyrosine-server` keeps its projects, so a
+  project made this way can also be used through the server, and vice versa. Names are
+  1 to 64 letters, digits, `-` or `_`.
 
 ```rust
-let mut run = Run::create(config, Persistence::Directory("data".into()))?;
-println!("run ID: {}", run.id()); // "000001", "000002", ...
+let path = Project::default_path("xor")?;           // or any folder: "experiments/xor"
+let project: Project = Project::open_or_create(path)?;
 ```
 
-- **Stop at any time.** Even if your program crashes or is killed, the run is
-  intact. At most the generation you were evaluating is lost (it is recomputed).
-- **Resume**: `Run::open("data", "000001")?` continues where the run stopped.
+There are three ways to get a project, depending on what you expect to find:
+
+| Call | If the project exists | If it does not |
+|---|---|---|
+| `Project::open_or_create(path)` | opens it | creates it |
+| `Project::create(path)` | error `ProjectExists` | creates it |
+| `Project::open(path)` | opens it | error `ProjectNotFound` |
+
+A folder that already holds other files can become a project: Tyrosine only adds its own
+`runs/` folder and `manifest.msgpack` file.
+
+Inside a project:
+
+- **New run**: `project.create_run(config)?`. Runs are numbered in order, `000001`,
+  `000002`, ...; `run.id()` gives the ID. Keep it: it is how you resume the run.
+- **Stop at any time.** Every generation is saved as soon as you call `evolve`. Even if
+  your program crashes or is killed, the run is intact. At most the generation you were
+  evaluating is lost (it is recomputed).
+- **Resume**: `project.open_run("000001")?` continues where the run stopped, from this
+  program or any other.
 - **Finish cleanly**: `run.finalize_generation(&fitness)?` saves the last generation's
   fitness without breeding another, and ends the session. The run can still be
   reopened and continued.
-- **Fork**: `Run::fork("data", "000001", 30)?` starts a new run from generation 30 of
+- **Fork**: `project.fork_run("000001", 30)?` starts a new run from generation 30 of
   run 000001, for example to try a different fitness function from that point. The
   original is not changed. Submitting the same fitness values as the original
   reproduces it exactly.
 - A run can be open in only one place at a time. Opening it twice (in one program or
   two) gives the error `RunBusy`.
 
-`Persistence::InMemory` saves nothing; the run is gone when your program ends.
+`Run::create_in_memory(config)` makes a run that belongs to no project and saves
+nothing: it is gone when your program ends. Use it for tests and quick experiments.
 
 ### 2.5 Looking at runs
 
@@ -208,17 +250,21 @@ While a run is open:
   `dot -Tpng winner.dot -o winner.png`.
 - `run.species()`: the species and their members.
 
-Saved runs, also while another program is running them, and without changing anything:
+A project's saved runs, also while another program is running them. Reading never
+changes anything:
 
 ```rust
-let history = tyrosine::History::open("data")?;
-for run in history.runs()? {
+for run in project.runs()? {
     println!("{}: latest generation {:?}", run.id, run.latest_generation);
 }
-let record = history.generation("000001", 10)?; // everything about generation 10
+let generations: Vec<u64> = project.generations("000001")?; // [0, 1, 2, ...]
+let record = project.generation("000001", 10)?; // everything about generation 10
 println!("best fitness {}", record.summary.best_fitness);
-let lineage = history.lineage("000001", 4321)?; // ancestors and descendants
+let lineage = project.lineage("000001", 4321)?; // ancestors and descendants of individual 4321
 ```
+
+`Project::list_in_root(root)` lists the named projects in a root folder, for example
+`Project::list_in_root(Project::default_root().unwrap())` for the default location.
 
 ### 2.6 Errors
 
@@ -257,18 +303,34 @@ with multi-core activation.
 ### 3.2 Start it
 
 ```sh
-tyrosine-server --root ~/tyrosine-data
+tyrosine-server
 ```
 
-It prints where it keeps runs and where it listens, then waits for programs to connect:
+It prints where it keeps projects and where it listens, then waits for programs to
+connect:
 
 ```text
-tyrosine-server 0.10.0 serving /home/you/tyrosine-data on /run/user/1000/tyrosine.sock
+tyrosine-server 0.10.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
 ```
+
+Clients work in **projects**, named folders of runs (see [section 2.4](#24-projects-saving-resuming-and-forking-runs)).
+The server keeps each project in `projects/<name>/` inside its root folder. By default,
+the root is Tyrosine's default location, your system's folder for application data:
+
+| System | Default root |
+|---|---|
+| Linux | `~/.local/share/tyrosine` (or `$XDG_DATA_HOME/tyrosine` if that is set) |
+| macOS | `~/Library/Application Support/tyrosine` |
+| Windows | `%LOCALAPPDATA%\tyrosine`, usually `C:\Users\<you>\AppData\Local\tyrosine` |
+
+To keep them somewhere else, for example on a bigger disk, pass `--root`:
+`tyrosine-server --root ~/experiments/tyrosine`. Use the same folder every time to see
+the same projects. Rust programs that use the library with `Project::default_path` see
+the same projects as a server started without `--root`.
 
 | Option | Meaning |
 |---|---|
-| `--root <dir>` | **Required.** Where runs are saved (created if missing). See [section 4](#4-where-your-runs-are-saved-and-managing-them). |
+| `--root <dir>` | Where projects are saved, each in `projects/<name>/` (created if missing). Default: the folder in the table above. See [section 4](#4-where-your-runs-are-saved-and-managing-them). |
 | `--socket <name>` | Where to listen. Default: `$XDG_RUNTIME_DIR/tyrosine.sock` on Linux, `tyrosine.sock` in the temporary directory on macOS, and the named pipe `\\.\pipe\tyrosine` on Windows (give just the name, e.g. `--socket tyrosine2`). Clients use the same default, so you only need this to run several servers. |
 | `-h`, `--help` / `-V`, `--version` | Help and version. |
 
@@ -289,7 +351,7 @@ the same machine.
 Description=Tyrosine NEAT server
 
 [Service]
-ExecStart=%h/.cargo/bin/tyrosine-server --root %h/tyrosine-data
+ExecStart=%h/.cargo/bin/tyrosine-server
 Restart=on-failure
 
 [Install]
@@ -312,19 +374,26 @@ pip install msgpack
 from tyrosine_client import Client
 
 with Client() as tyrosine:                    # connects on the default socket
-    run_id = tyrosine.create_run(num_inputs=2, num_outputs=1,
+    project = tyrosine.open_or_create_project("my-project")
+    run_id = tyrosine.create_run(project, num_inputs=2, num_outputs=1,
                                  population_size=150, seed=1,
                                  neat={"add_node_rate": 0.05})  # optional settings
+    print("run", run_id)                      # "000001": keep it to resume the run
     for generation in range(100):
         outputs = tyrosine.activate([[1.0, 0.0]] * 150)   # one row per individual
         fitness = [out[0] for out in outputs]             # one value per individual
         tyrosine.evolve(fitness)
+
+# Later, from any program: resume the run by its project and ID.
+with Client() as tyrosine:
+    tyrosine.open_run("my-project", run_id)
 ```
 
-The client has a method for every operation: `open_run`, `fork_run`, `close_run`,
-`activate_subset`, `finalize_generation`, `info`, `individuals`, `genome`, `species`,
-`history_runs`, `history_generations`, `history_generation` and `lineage`. Failures
-raise `ServerError`, whose `code` names the problem (see [section 5.5](#55-errors)).
+The client has a method for every operation: `create_project`, `list_projects`,
+`create_run_in_memory`, `open_run`, `fork_run`, `close_run`, `activate_subset`,
+`finalize_generation`, `info`, `individuals`, `genome`, `species`, `list_runs`,
+`list_generations`, `generation` and `lineage`. Failures raise `ServerError`, whose
+`code` names the problem (see [section 5.5](#55-errors)).
 
 The complete example, [`examples/python-server-client`](../examples/python-server-client/),
 evolves XOR. `python xor.py --server tyrosine-server` even starts a private server for
@@ -342,25 +411,34 @@ complete client.
 
 Each connection is a **session**:
 
-- A session has at most one open run. `CreateRun`, `OpenRun` and `ForkRun` open one;
-  `CloseRun` and `FinalizeGeneration` close it.
+- A session has at most one open run. `CreateRun`, `CreateRunInMemory`, `OpenRun` and
+  `ForkRun` open one; `CloseRun` and `FinalizeGeneration` close it. Project operations
+  and reading saved runs work with or without an open run.
 - A run can be open in only one session at a time; others get `run_busy`. Saved history
   can be read by any session at any time.
 - When a client disconnects, its run is closed (not finalized) and can be reopened
-  later. A run created with `persistent: false` is discarded.
+  later. A run created with `CreateRunInMemory` is discarded.
 - Many sessions can run at the same time, each on its own run.
 
 ---
 
 ## 4. Where your runs are saved, and managing them
 
-Runs are saved under the **root** directory you choose: the `--root` of the server, or
-the path in `Persistence::Directory(path)` for the library. Nothing is saved anywhere
-else, and the root can be anywhere you like. The library and the server use the same
-format, so a run made with one can be opened with the other.
+Runs are saved in their **project** folder. With the library, that is the folder you
+give to `Project::open_or_create` (or `create`, `open`). Named projects, including every
+project of the server, are in `projects/<name>/` of a root folder: the server's `--root`,
+or Tyrosine's default location ([section 3.2](#32-start-it)). Nothing is saved anywhere
+else. The library and the server use the same format, so a run made with one can be
+opened with the other.
 
 ```text
-<root>/
+<root>/                               only for named projects
+└── projects/
+    └── <name>/                       a project (with the library: any folder you choose)
+```
+
+```text
+<project>/
 ├── manifest.msgpack                  an index of the runs (a cache)
 └── runs/
     ├── 000001/                       one folder per run, named by its ID
@@ -380,7 +458,7 @@ format, so a run made with one can be opened with the other.
   size and the networks' size. As a guide, 150 small XOR networks take about 30 KB per
   generation; 10 000 generations of that are about 300 MB.
 - Files are [MessagePack](https://msgpack.org). To read them from your own code, use
-  `History` (Rust) or the server's history operations rather than parsing the files:
+  `Project` (Rust) or the server's operations for saved runs rather than parsing the files:
   their layout is internal and may gain fields.
 - `working.msgpack` disappears after `FinalizeGeneration`; that is normal.
 - Files named like `.working.msgpack.tmp-1234-5` are half-written files from an
@@ -389,12 +467,15 @@ format, so a run made with one can be opened with the other.
 ### What you can safely do
 
 - **Back up or copy a run**: copy its whole folder (`runs/000001/`), ideally while no
-  program has it open. Put it under `runs/` of any root to use it there; it keeps its
-  ID, so make sure that ID is not already taken.
+  program has it open. Put it under `runs/` of any project to use it there; it keeps
+  its ID, so make sure that ID is not already taken.
 - **Delete a run**: delete its whole folder while no program has it open. Its ID is
   then free (IDs continue from the highest one present).
-- **Move the root**: move or rename the whole root directory while nothing uses it, and
-  pass the new path next time.
+- **Move, copy or rename a project**: move the whole project folder while nothing uses
+  it, and open it at its new path. A named project's name is its folder's name.
+- **Delete a project**: delete its whole folder while nothing uses it.
+- **Move the root**: move the whole root folder while nothing uses it, and pass the new
+  path (`--root`) next time.
 - **Delete `manifest.msgpack`**: it is rebuilt automatically.
 - **Leftover `run.lock` files** are harmless: the lock is held by the operating system,
   not by the file, so a crashed program never leaves a run locked.
@@ -457,9 +538,12 @@ After the handshake, send requests one at a time and wait for each response:
 
 | Operation | Fields | Reply | Needs an open run |
 |---|---|---|---|
-| `CreateRun` | `config` (see below), `persistent` (bool) | `{"RunId": id}` | no; opens it |
-| `OpenRun` | `id` | `"Done"` | no; opens it |
-| `ForkRun` | `run`, `generation` | `{"RunId": new id}` | no; opens the new run |
+| `CreateProject` | `name` | `"Done"` | no |
+| `ListProjects` | none | `{"Projects": [name, ...]}` | no |
+| `CreateRun` | `project`, `config` (see below) | `{"RunId": id}` | no; opens it |
+| `CreateRunInMemory` | `config` | `{"RunId": "memory"}` | no; opens it |
+| `OpenRun` | `project`, `id` | `"Done"` | no; opens it |
+| `ForkRun` | `project`, `run`, `generation` | `{"RunId": new id}` | no; opens the new run |
 | `CloseRun` | none | `"Done"` | no |
 | `Activate` | `inputs`: flat list, `population_size × num_inputs` | `{"Outputs": {"rows", "values"}}` | yes |
 | `ActivateSubset` | `positions`, `inputs`: `len(positions) × num_inputs` | `{"Outputs": {"rows", "values"}}` | yes |
@@ -470,15 +554,18 @@ After the handshake, send requests one at a time and wait for each response:
 | `Individual` | `position` | `{"Individual": {...}}` | yes |
 | `Genome` | `position` | `{"Genome": {"nodes", "connections"}}` | yes |
 | `Species` | none | `{"Species": [...]}` | yes |
-| `HistoryRuns` | none | `{"Runs": [...]}` | no |
-| `HistoryGenerations` | `run` | `{"Generations": [0, 1, ...]}` | no |
-| `HistoryGeneration` | `run`, `generation` | `{"Generation": {"summary", "individuals", "genomes", "species"}}` | no |
-| `Lineage` | `run`, `individual` (an ID) | `{"Lineage": {...}}` | no |
+| `ListRuns` | `project` | `{"Runs": [...]}` | no |
+| `ListGenerations` | `project`, `run` | `{"Generations": [0, 1, ...]}` | no |
+| `Generation` | `project`, `run`, `generation` | `{"Generation": {"summary", "individuals", "genomes", "species"}}` | no |
+| `Lineage` | `project`, `run`, `individual` (an ID) | `{"Lineage": {...}}` | no |
+
+A `project` is a project's name (1 to 64 ASCII letters, digits, `-` or `_`). Projects
+must be created with `CreateProject` before runs can be created in them.
 
 Inputs and outputs are flat and row-major: row `i` is individual `i` (or `positions[i]`).
 `Outputs.values` has `rows × num_outputs` numbers.
 
-The `config` of `CreateRun` is a map with `num_inputs`, `num_outputs`,
+The `config` of `CreateRun` and `CreateRunInMemory` is a map with `num_inputs`, `num_outputs`,
 `population_size`, `seed` and `neat`; `neat` is a map of NEAT settings by name (as in
 [section 2.3](#23-settings)), and may be empty to use every default.
 
@@ -494,7 +581,7 @@ The shapes inside replies use these field names:
 - Species: `id`, `members` (positions), `created_generation`, `best_fitness`,
   `last_improved_generation`.
 - Generation summary: `generation`, `best_fitness`, `mean_fitness`, `num_species`.
-- Run summary (`HistoryRuns`): `id`, `config`, `latest_generation`, `forked_from`.
+- Run summary (`ListRuns`): `id`, `config`, `latest_generation`, `forked_from`.
 - Lineage: `individual`, `generations` (where it appears), `ancestors` (list of
   `[id, parents]`), `descendants` (IDs).
 
@@ -522,6 +609,9 @@ Match on `code`; `message` is for people.
 | `fitness_length` | Application | Not one fitness value per individual. |
 | `non_finite_fitness` | Application | A fitness value is NaN or infinite. |
 | `position_out_of_range` | Application | No individual at that position. |
+| `project_not_found` | Application | No project with that name. |
+| `project_exists` | Application | `CreateProject`: there already is a project with that name. |
+| `invalid_project_name` | Application | Not a usable project name. |
 | `run_not_found` | Application | No run with that ID. |
 | `run_busy` | Application | The run is open elsewhere. |
 | `run_finalized` | Application | The run was finalized in this session. |

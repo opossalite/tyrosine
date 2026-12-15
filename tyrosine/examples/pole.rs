@@ -16,7 +16,7 @@
 //!
 //! Run with `cargo run --release --example pole [seed] [steps]`.
 
-use tyrosine::{NeatConfig, Persistence, Run, RunConfig};
+use tyrosine::{NeatConfig, Run, RunConfig};
 
 const POPULATION: usize = 150;
 const MAX_GENERATIONS: u64 = 200;
@@ -147,7 +147,7 @@ fn main() {
         seed,
         neat: NeatConfig::default(),
     };
-    let mut run = Run::create(config, Persistence::InMemory).expect("valid configuration");
+    let mut run = Run::create_in_memory(config).expect("valid configuration");
 
     for _ in 0..MAX_GENERATIONS {
         let steps = evaluate(&run, max_steps);

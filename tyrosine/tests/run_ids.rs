@@ -5,7 +5,7 @@
 //! Run IDs are chosen by callers (the server's clients), so they must never be able to
 //! reach files outside `runs/`.
 
-use tyrosine::{History, NeatConfig, Persistence, Run, RunConfig, TyrosineError};
+use tyrosine::{NeatConfig, Project, RunConfig, TyrosineError};
 
 fn is_not_found<T>(result: Result<T, TyrosineError>) -> bool {
     matches!(result, Err(TyrosineError::RunNotFound { .. }))
@@ -24,7 +24,10 @@ fn ids_that_are_not_plain_names_never_find_a_run() {
         seed: 1,
         neat: NeatConfig::default(),
     };
-    let mut run = Run::create(config, Persistence::Directory(root.clone())).unwrap();
+    let mut run = Project::open_or_create(root.clone())
+        .unwrap()
+        .create_run(config)
+        .unwrap();
     run.evolve(&[1.0; 10]).unwrap();
     drop(run);
 
@@ -32,7 +35,7 @@ fn ids_that_are_not_plain_names_never_find_a_run() {
     copy_dir(&root.join("runs/000001"), &root.join("decoy"));
     copy_dir(&root.join("runs/000001"), &base.join("outside"));
 
-    let history = History::open(&root).unwrap();
+    let history = Project::open(&root).unwrap();
     for id in [
         "../decoy",
         "../../outside",
@@ -46,8 +49,14 @@ fn ids_that_are_not_plain_names_never_find_a_run() {
         "000001\0",
         &"x".repeat(65),
     ] {
-        assert!(is_not_found(Run::open(&root, id)), "open {id:?}");
-        assert!(is_not_found(Run::fork(&root, id, 0)), "fork {id:?}");
+        assert!(
+            is_not_found(Project::open(&root).unwrap().open_run(id)),
+            "open {id:?}"
+        );
+        assert!(
+            is_not_found(Project::open(&root).unwrap().fork_run(id, 0)),
+            "fork {id:?}"
+        );
         assert!(is_not_found(history.generations(id)), "generations {id:?}");
         assert!(is_not_found(history.generation(id, 0)), "generation {id:?}");
         assert!(is_not_found(history.lineage(id, 0)), "lineage {id:?}");
@@ -56,7 +65,7 @@ fn ids_that_are_not_plain_names_never_find_a_run() {
     assert!(!root.join("decoy/run.lock").exists());
     assert!(!base.join("outside/run.lock").exists());
     // Real IDs still work.
-    assert!(Run::open(&root, "000001").is_ok());
+    assert!(Project::open(&root).unwrap().open_run("000001").is_ok());
 
     std::fs::remove_dir_all(&base).unwrap();
 }

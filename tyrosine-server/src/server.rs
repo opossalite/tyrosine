@@ -14,21 +14,20 @@ use std::sync::Arc;
 
 use interprocess::local_socket::Listener;
 use interprocess::local_socket::traits::Listener as _;
-use tyrosine::{History, Persistence, Run, TyrosineError};
+use tyrosine::{Project, Run, TyrosineError};
 
 use crate::protocol::{
     ClientMessage, ErrorPayload, FrameError, MAX_FRAME_BYTES, Op, PROTOCOL_VERSION, Reply,
     ServerMessage, decode, encode, read_frame, write_frame,
 };
 
-/// A server for one persistence root.
+/// A server for one Tyrosine root: a folder of named projects, `root/projects/<name>`.
 pub struct Server {
     root: PathBuf,
-    history: History,
 }
 
 impl Server {
-    /// A server that keeps its runs under `root`, creating the directory if needed.
+    /// A server that keeps its projects under `root`, creating the directory if needed.
     pub fn new(root: impl Into<PathBuf>) -> Result<Server, TyrosineError> {
         let root = root.into();
         std::fs::create_dir_all(&root).map_err(|e| TyrosineError::Persistence {
@@ -36,13 +35,16 @@ impl Server {
             path: root.display().to_string(),
             message: e.to_string(),
         })?;
-        Ok(Server {
-            history: History::open(&root)?,
-            root,
-        })
+        Ok(Server { root })
     }
 
-    /// The persistence root.
+    /// The existing project called `name`. Names are checked, so clients cannot reach
+    /// anything outside the root.
+    fn project(&self, name: &str) -> Result<Project, TyrosineError> {
+        Project::open(Project::path_in_root(&self.root, name)?)
+    }
+
+    /// The root folder.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -147,6 +149,10 @@ fn is_transient(e: &io::Error) -> bool {
 }
 
 /// What arrived on the connection.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per message, matched at once; boxing would only add an allocation"
+)]
 enum Incoming {
     /// The client closed the connection between messages.
     Closed,
@@ -214,27 +220,40 @@ struct Session<'a> {
 impl Session<'_> {
     fn handle(&mut self, op: Op) -> Result<Reply, ErrorPayload> {
         match op {
+            // --- Projects ---
+            Op::CreateProject { name } => {
+                Project::create(Project::path_in_root(&self.server.root, &name)?)?;
+                Ok(Reply::Done)
+            }
+            Op::ListProjects => Ok(Reply::Projects(Project::list_in_root(&self.server.root)?)),
+
             // --- Session ---
-            Op::CreateRun { config, persistent } => {
+            Op::CreateRun { project, config } => {
                 self.require_no_run()?;
-                let persistence = if persistent {
-                    Persistence::Directory(self.server.root.clone())
-                } else {
-                    Persistence::InMemory
-                };
-                let run = Run::create(config, persistence)?;
+                let run = self.server.project(&project)?.create_run(config)?;
                 let id = run.id().to_owned();
                 self.run = Some(run);
                 Ok(Reply::RunId(id))
             }
-            Op::OpenRun { id } => {
+            Op::CreateRunInMemory { config } => {
                 self.require_no_run()?;
-                self.run = Some(Run::open(&self.server.root, &id)?);
+                let run = Run::create_in_memory(config)?;
+                let id = run.id().to_owned();
+                self.run = Some(run);
+                Ok(Reply::RunId(id))
+            }
+            Op::OpenRun { project, id } => {
+                self.require_no_run()?;
+                self.run = Some(self.server.project(&project)?.open_run(&id)?);
                 Ok(Reply::Done)
             }
-            Op::ForkRun { run, generation } => {
+            Op::ForkRun {
+                project,
+                run,
+                generation,
+            } => {
                 self.require_no_run()?;
-                let fork = Run::fork(&self.server.root, &run, generation)?;
+                let fork = self.server.project(&project)?.fork_run(&run, generation)?;
                 let id = fork.id().to_owned();
                 self.run = Some(fork);
                 Ok(Reply::RunId(id))
@@ -301,16 +320,26 @@ impl Session<'_> {
             Op::Genome { position: p } => Ok(Reply::Genome(self.run()?.genome(position(p))?)),
             Op::Species => Ok(Reply::Species(self.run()?.species())),
 
-            // --- History ---
-            Op::HistoryRuns => Ok(Reply::Runs(self.server.history.runs()?)),
-            Op::HistoryGenerations { run } => {
-                Ok(Reply::Generations(self.server.history.generations(&run)?))
-            }
-            Op::HistoryGeneration { run, generation } => Ok(Reply::Generation(
-                self.server.history.generation(&run, generation)?,
+            // --- Saved runs ---
+            Op::ListRuns { project } => Ok(Reply::Runs(self.server.project(&project)?.runs()?)),
+            Op::ListGenerations { project, run } => Ok(Reply::Generations(
+                self.server.project(&project)?.generations(&run)?,
             )),
-            Op::Lineage { run, individual } => Ok(Reply::Lineage(
-                self.server.history.lineage(&run, individual)?,
+            Op::Generation {
+                project,
+                run,
+                generation,
+            } => Ok(Reply::Generation(
+                self.server
+                    .project(&project)?
+                    .generation(&run, generation)?,
+            )),
+            Op::Lineage {
+                project,
+                run,
+                individual,
+            } => Ok(Reply::Lineage(
+                self.server.project(&project)?.lineage(&run, individual)?,
             )),
         }
     }

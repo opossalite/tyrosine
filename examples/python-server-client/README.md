@@ -16,7 +16,7 @@ evolution.
 3. Either start a server and connect to it:
 
    ```sh
-   tyrosine-server --root ~/tyrosine-data &
+   tyrosine-server &
    python xor.py
    ```
 
@@ -26,6 +26,7 @@ evolution.
    python xor.py --server tyrosine-server
    ```
 
-Runs started against your own server are saved under its `--root`. Use `--in-memory` to
-not save them. The [user guide](../../docs/USER_GUIDE.md) covers the server, where runs
+Runs are saved in the server's project `xor-example`, created the first time: the
+folder `projects/xor-example/` in the server's root (by default your system's
+application-data folder; see the guide). Use `--in-memory` to not save them. The [user guide](../../docs/USER_GUIDE.md) covers the server, where runs
 are kept, and the protocol.

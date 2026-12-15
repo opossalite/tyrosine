@@ -22,15 +22,21 @@ POPULATION = 150
 
 
 def solve_xor(client, seed, max_generations, persistent):
-    run_id = client.create_run(
+    settings = dict(
         num_inputs=2,
         num_outputs=1,
         population_size=POPULATION,
         seed=seed,
         neat={"compatibility_threshold": 3.0},  # any setting left out keeps its default
-        persistent=persistent,
     )
-    print(f"run {run_id} on tyrosine-server {client.server_version}")
+    if persistent:
+        # Runs live in projects; this one is created the first time.
+        project = client.open_or_create_project("xor-example")
+        run_id = client.create_run(project, **settings)
+        print(f"run {run_id} in project {project} on tyrosine-server {client.server_version}")
+    else:
+        run_id = client.create_run_in_memory(**settings)
+        print(f"in-memory run on tyrosine-server {client.server_version}")
 
     for _ in range(max_generations):
         error = [0.0] * POPULATION  # each individual's total error over the four cases

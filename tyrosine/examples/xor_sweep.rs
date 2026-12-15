@@ -9,7 +9,7 @@
 //! Reference at the time of writing (seeds 200..400, limit 100): 97% solved, median
 //! generation about 44; all solved within 300 generations.
 
-use tyrosine::{NeatConfig, Persistence, Run, RunConfig};
+use tyrosine::{NeatConfig, Run, RunConfig};
 
 const CASES: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
@@ -42,7 +42,7 @@ fn solve(seed: u64, limit: u64) -> Option<u64> {
         seed,
         neat: NeatConfig::default(),
     };
-    let mut run = Run::create(config, Persistence::InMemory).unwrap();
+    let mut run = Run::create_in_memory(config).unwrap();
     while run.generation() <= limit {
         let (fitness, solved) = evaluate(&run);
         if solved {

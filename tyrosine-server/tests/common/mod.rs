@@ -38,7 +38,11 @@ impl Drop for Scratch {
     }
 }
 
-/// A server listening on its own socket, with its own root.
+/// The project every test server starts with.
+pub const PROJECT: &str = "test";
+
+/// A server listening on its own socket, with its own root, holding the project
+/// [`PROJECT`].
 pub struct TestServer {
     pub socket: String,
     pub root: PathBuf,
@@ -58,6 +62,8 @@ impl TestServer {
             scratch.0.join("s").to_string_lossy().into_owned()
         };
         let server = Arc::new(Server::new(&root).unwrap());
+        tyrosine::Project::create(tyrosine::Project::path_in_root(&root, PROJECT).unwrap())
+            .unwrap();
         let listener = socket::bind(&socket).unwrap();
         std::thread::spawn(move || {
             let _ = server.serve(listener);

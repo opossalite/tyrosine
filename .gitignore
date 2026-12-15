@@ -4,6 +4,7 @@
 # Files the example projects create when run.
 examples/*/Cargo.lock
 examples/*/data/
+examples/rust-library/xor-project/
 examples/*/winner.dot
 __pycache__/
 examples/python-server-client/build/

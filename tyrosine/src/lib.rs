@@ -12,7 +12,7 @@
 //! 3. pass the fitness array to [`Run::evolve`], and repeat.
 //!
 //! ```
-//! use tyrosine::{NeatConfig, Persistence, Run, RunConfig};
+//! use tyrosine::{NeatConfig, Run, RunConfig};
 //!
 //! let config = RunConfig {
 //!     num_inputs: 2,
@@ -21,8 +21,8 @@
 //!     seed: 42,
 //!     neat: NeatConfig::default(),
 //! };
-//! // `Persistence::Directory(path)` would also keep the run's history on disk.
-//! let mut run = Run::create(config, Persistence::InMemory).unwrap();
+//! // To save every generation, create the run in a `Project` instead (see `Project`).
+//! let mut run = Run::create_in_memory(config).unwrap();
 //!
 //! for _ in 0..3 {
 //!     let inputs = vec![vec![1.0, 0.0]; 50]; // one input row per individual
@@ -50,12 +50,12 @@
 mod config;
 mod error;
 mod genome;
-mod history;
 mod innovation;
 mod manifest;
 mod network;
 mod persist;
 mod population;
+mod project;
 mod rng;
 mod run;
 mod selection;
@@ -66,10 +66,10 @@ mod views;
 pub use config::{Activation, InitialConnectivity, NeatConfig};
 pub use error::TyrosineError;
 pub use genome::{Innovation, NodeId, NodeKind};
-pub use history::{GenerationRecord, History, Lineage, RunSummary};
 pub use network::Network;
 pub use population::{IndividualId, Parents};
-pub use run::{ForkOrigin, Persistence, Run, RunConfig, RunId};
+pub use project::{GenerationRecord, Lineage, Project, RunSummary};
+pub use run::{ForkOrigin, Run, RunConfig, RunId};
 pub use species::SpeciesId;
 pub use views::{
     ConnectionView, GenerationSummary, GenomeView, IndividualView, NodeView, RunInfo, SpeciesView,

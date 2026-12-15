@@ -81,29 +81,49 @@ class Client:
     def __exit__(self, *exc):
         self.close()
 
+    # --- Projects ---------------------------------------------------------------------
+
+    def create_project(self, name):
+        """Create a project (a named folder of runs on the server). Raises ServerError
+        with code `project_exists` if there already is one."""
+        self.call({"CreateProject": {"name": name}})
+
+    def open_or_create_project(self, name):
+        """Make sure the project exists, creating it if needed. Returns `name`."""
+        try:
+            self.create_project(name)
+        except ServerError as e:
+            if e.code != "project_exists":
+                raise
+        return name
+
+    def list_projects(self):
+        """The names of all projects, sorted."""
+        return self.call("ListProjects")["Projects"]
+
     # --- Runs -------------------------------------------------------------------------
 
-    def create_run(self, num_inputs, num_outputs, population_size, seed, neat=None,
-                   persistent=True):
-        """Create a run and open it; returns its ID. `neat` holds NEAT settings by name
-        (anything missing keeps its default). A persistent run is saved under the
-        server's root; otherwise it lasts only as long as this connection."""
-        config = {
-            "num_inputs": num_inputs,
-            "num_outputs": num_outputs,
-            "population_size": population_size,
-            "seed": seed,
-            "neat": neat or {},
-        }
-        return self.call({"CreateRun": {"config": config, "persistent": persistent}})["RunId"]
+    def create_run(self, project, num_inputs, num_outputs, population_size, seed, neat=None):
+        """Create a run in `project` and open it; returns its ID ("000001", ...). Keep
+        the ID: it is how the run is resumed. Every evaluated generation is saved. `neat`
+        holds NEAT settings by name (anything missing keeps its default)."""
+        config = _config(num_inputs, num_outputs, population_size, seed, neat)
+        return self.call({"CreateRun": {"project": project, "config": config}})["RunId"]
 
-    def open_run(self, run_id):
+    def create_run_in_memory(self, num_inputs, num_outputs, population_size, seed,
+                             neat=None):
+        """Create a run that is never saved and ends with this connection."""
+        config = _config(num_inputs, num_outputs, population_size, seed, neat)
+        return self.call({"CreateRunInMemory": {"config": config}})["RunId"]
+
+    def open_run(self, project, run_id):
         """Open a saved run to continue it."""
-        self.call({"OpenRun": {"id": run_id}})
+        self.call({"OpenRun": {"project": project, "id": run_id}})
 
-    def fork_run(self, run_id, generation):
+    def fork_run(self, project, run_id, generation):
         """Start a new run from a saved generation of another; returns the new ID."""
-        return self.call({"ForkRun": {"run": run_id, "generation": generation}})["RunId"]
+        op = {"ForkRun": {"project": project, "run": run_id, "generation": generation}}
+        return self.call(op)["RunId"]
 
     def close_run(self):
         """Close the open run (it stays saved and can be opened again)."""
@@ -147,21 +167,25 @@ class Client:
     def species(self):
         return self.call("Species")["Species"]
 
-    # --- Saved history (no open run needed) -------------------------------------------
+    # --- Saved runs (no open run needed) ----------------------------------------------
 
-    def history_runs(self):
-        return self.call("HistoryRuns")["Runs"]
+    def list_runs(self, project):
+        """Summaries of the runs in a project."""
+        return self.call({"ListRuns": {"project": project}})["Runs"]
 
-    def history_generations(self, run_id):
-        return self.call({"HistoryGenerations": {"run": run_id}})["Generations"]
+    def list_generations(self, project, run_id):
+        """The saved generation numbers of a run."""
+        return self.call({"ListGenerations": {"project": project, "run": run_id}})["Generations"]
 
-    def history_generation(self, run_id, generation):
-        reply = self.call({"HistoryGeneration": {"run": run_id, "generation": generation}})
-        return reply["Generation"]
+    def generation(self, project, run_id, generation):
+        """Everything saved about one generation: summary, individuals, genomes, species."""
+        op = {"Generation": {"project": project, "run": run_id, "generation": generation}}
+        return self.call(op)["Generation"]
 
-    def lineage(self, run_id, individual_id):
-        reply = self.call({"Lineage": {"run": run_id, "individual": individual_id}})
-        return reply["Lineage"]
+    def lineage(self, project, run_id, individual_id):
+        """The ancestors and descendants of an individual."""
+        op = {"Lineage": {"project": project, "run": run_id, "individual": individual_id}}
+        return self.call(op)["Lineage"]
 
     # --- The wire -----------------------------------------------------------------------
 
@@ -199,6 +223,16 @@ class Client:
                 raise ConnectionError("the server closed the connection")
             data += chunk
         return data
+
+
+def _config(num_inputs, num_outputs, population_size, seed, neat):
+    return {
+        "num_inputs": num_inputs,
+        "num_outputs": num_outputs,
+        "population_size": population_size,
+        "seed": seed,
+        "neat": neat or {},
+    }
 
 
 @contextlib.contextmanager

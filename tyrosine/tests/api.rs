@@ -4,9 +4,7 @@
 
 //! Tests of the public `Run` API, written against public items only.
 
-use tyrosine::{
-    GenomeView, NeatConfig, NodeKind, Parents, Persistence, Run, RunConfig, TyrosineError,
-};
+use tyrosine::{GenomeView, NeatConfig, NodeKind, Parents, Project, Run, RunConfig, TyrosineError};
 
 const SIZE: usize = 40;
 
@@ -18,7 +16,7 @@ fn run_with_seed(seed: u64) -> Run {
         seed,
         neat: NeatConfig::default(),
     };
-    Run::create(config, Persistence::InMemory).unwrap()
+    Run::create_in_memory(config).unwrap()
 }
 
 fn inputs(rows: usize) -> Vec<Vec<f64>> {
@@ -315,14 +313,17 @@ fn a_species_target_survives_reopening() {
             ..NeatConfig::default()
         },
     };
-    let mut reference = Run::create(config.clone(), Persistence::InMemory).unwrap();
-    let mut saved = Run::create(config, Persistence::Directory(root.clone())).unwrap();
+    let mut reference = Run::create_in_memory(config.clone()).unwrap();
+    let mut saved = Project::open_or_create(root.clone())
+        .unwrap()
+        .create_run(config)
+        .unwrap();
     let id = saved.id().to_owned();
     let mut species_counts = Vec::new();
     for generation in 0..20 {
         if generation == 10 {
             drop(saved);
-            saved = Run::open(&root, &id).unwrap();
+            saved = Project::open(&root).unwrap().open_run(&id).unwrap();
         }
         let f = fitness(&reference);
         assert_eq!(fitness(&saved), f, "generation {generation}");

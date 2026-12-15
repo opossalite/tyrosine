@@ -91,7 +91,28 @@ pub enum TyrosineError {
         supported: u16,
     },
 
-    /// No run with this ID exists under the persistence root.
+    /// The folder is not a project (it has no `runs/` folder).
+    #[error("{path} is not a Tyrosine project")]
+    ProjectNotFound {
+        /// The folder that was asked for.
+        path: String,
+    },
+
+    /// The folder already is a project, so it cannot be created again.
+    #[error("{path} is already a Tyrosine project")]
+    ProjectExists {
+        /// The folder that was asked for.
+        path: String,
+    },
+
+    /// A project name is not 1 to 64 ASCII letters, digits, `-` or `_`.
+    #[error("`{name}` is not a valid project name (use 1 to 64 letters, digits, - or _)")]
+    InvalidProjectName {
+        /// The name that was given.
+        name: String,
+    },
+
+    /// No run with this ID exists in the project.
     #[error("no run with ID {id}")]
     RunNotFound {
         /// The run ID that was asked for.
@@ -152,6 +173,9 @@ impl TyrosineError {
             TyrosineError::Persistence { .. } => "persistence",
             TyrosineError::Corrupt { .. } => "corrupt",
             TyrosineError::UnsupportedFormat { .. } => "unsupported_format",
+            TyrosineError::ProjectNotFound { .. } => "project_not_found",
+            TyrosineError::ProjectExists { .. } => "project_exists",
+            TyrosineError::InvalidProjectName { .. } => "invalid_project_name",
             TyrosineError::RunNotFound { .. } => "run_not_found",
             TyrosineError::RunBusy { .. } => "run_busy",
             TyrosineError::IndividualNotFound { .. } => "individual_not_found",
@@ -204,6 +228,9 @@ mod tests {
                 path: s(),
                 message: s(),
             },
+            TyrosineError::ProjectNotFound { path: s() },
+            TyrosineError::ProjectExists { path: s() },
+            TyrosineError::InvalidProjectName { name: s() },
             TyrosineError::UnsupportedFormat {
                 path: s(),
                 found: 0,
@@ -245,6 +272,9 @@ mod tests {
             TyrosineError::GenerationNotFound { .. } => 11,
             TyrosineError::RunFinalized => 12,
             TyrosineError::PositionOutOfRange { .. } => 13,
+            TyrosineError::ProjectNotFound { .. } => 14,
+            TyrosineError::ProjectExists { .. } => 15,
+            TyrosineError::InvalidProjectName { .. } => 16,
         }
     }
 

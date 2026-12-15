@@ -6,7 +6,7 @@
 //!
 //! Run with `cargo run --release --example xor [seed]`.
 
-use tyrosine::{NeatConfig, Persistence, Run, RunConfig};
+use tyrosine::{NeatConfig, Run, RunConfig};
 
 const CASES: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
@@ -47,7 +47,7 @@ fn main() {
         seed,
         neat: NeatConfig::default(),
     };
-    let mut run = Run::create(config, Persistence::InMemory).expect("valid configuration");
+    let mut run = Run::create_in_memory(config).expect("valid configuration");
 
     for _ in 0..300 {
         let (fitness, correct) = evaluate(&run);

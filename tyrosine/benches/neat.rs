@@ -9,7 +9,7 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::time::Instant;
-use tyrosine::{NeatConfig, Persistence, Run, RunConfig};
+use tyrosine::{NeatConfig, Run, RunConfig};
 
 const INPUTS: usize = 6;
 const OUTPUTS: usize = 2;
@@ -31,7 +31,7 @@ fn grown_run(size: usize, generations: usize, neat: NeatConfig) -> Run {
         seed: 1,
         neat,
     };
-    let mut run = Run::create(config, Persistence::InMemory).unwrap();
+    let mut run = Run::create_in_memory(config).unwrap();
     for g in 0..generations {
         run.evolve(&fitness(size, g)).unwrap();
     }
@@ -117,7 +117,7 @@ fn create(c: &mut Criterion) {
                 seed: 1,
                 neat: NeatConfig::default(),
             },
-            |config| Run::create(config, Persistence::InMemory).unwrap(),
+            |config| Run::create_in_memory(config).unwrap(),
             BatchSize::SmallInput,
         );
     });

@@ -6,7 +6,7 @@
 //! tyrosine-server.
 //!
 //! ```text
-//! tyrosine-server --root ./data &            start the server (once)
+//! tyrosine-server &                          start the server (once)
 //! cargo run --release                        connect on the default socket
 //! cargo run --release -- --socket <path>     or on another one
 //! ```
@@ -27,6 +27,8 @@ use tyrosine_server::protocol::{
 use tyrosine_server::socket;
 
 const POPULATION: usize = 150;
+/// The project (a named folder of runs on the server) this example keeps its runs in.
+const PROJECT: &str = "xor-example";
 const XOR: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
     ([0.0, 1.0], 1.0),
@@ -123,14 +125,23 @@ fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError
         seed: 1,
         neat: NeatConfig::default(),
     };
+    // Runs live in projects. Create ours the first time; afterwards it already exists.
+    match client.call(Op::CreateProject {
+        name: PROJECT.into(),
+    }) {
+        Ok(_) => println!("created project {PROJECT}"),
+        Err(ClientError::Server(e)) if e.code == "project_exists" => {}
+        Err(e) => return Err(e),
+    }
     let Reply::RunId(run_id) = client.call(Op::CreateRun {
+        project: PROJECT.into(),
         config,
-        persistent: true,
     })?
     else {
         unreachable!("CreateRun answers with RunId")
     };
-    println!("created run {run_id}");
+    // The ID is how this run is resumed later: `Op::OpenRun { project, id }`.
+    println!("created run {run_id} in project {PROJECT}");
 
     for _ in 0..300 {
         let mut error = vec![0.0; POPULATION];
@@ -165,23 +176,25 @@ fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError
 
 /// The saved history is available to any client, even without an open run.
 fn show_history(client: &mut Client<impl Read + Write>, run_id: &str) -> Result<(), ClientError> {
-    let Reply::Generations(generations) = client.call(Op::HistoryGenerations {
+    let Reply::Generations(generations) = client.call(Op::ListGenerations {
+        project: PROJECT.into(),
         run: run_id.to_owned(),
     })?
     else {
-        unreachable!("HistoryGenerations answers with Generations")
+        unreachable!("ListGenerations answers with Generations")
     };
     println!(
         "{} generations saved; best fitness every 10:",
         generations.len()
     );
     for &generation in generations.iter().step_by(10) {
-        let Reply::Generation(record) = client.call(Op::HistoryGeneration {
+        let Reply::Generation(record) = client.call(Op::Generation {
+            project: PROJECT.into(),
             run: run_id.to_owned(),
             generation,
         })?
         else {
-            unreachable!("HistoryGeneration answers with Generation")
+            unreachable!("Generation answers with Generation")
         };
         println!(
             "  generation {generation:3}: best {:6.3}, mean {:6.3}, {} species",

@@ -7,7 +7,7 @@
 
 #![cfg(feature = "parallel")]
 
-use tyrosine::{NeatConfig, Persistence, Run, RunConfig, TyrosineError};
+use tyrosine::{NeatConfig, Run, RunConfig, TyrosineError};
 
 const SIZE: usize = 300;
 const INPUTS: usize = 4;
@@ -22,7 +22,7 @@ fn grown_run() -> Run {
         seed: 17,
         neat: NeatConfig::default(),
     };
-    let mut run = Run::create(config, Persistence::InMemory).unwrap();
+    let mut run = Run::create_in_memory(config).unwrap();
     for g in 0..25 {
         let fitness: Vec<f64> = (0..SIZE).map(|i| ((i * 31 + g * 7) % 53) as f64).collect();
         run.evolve(&fitness).unwrap();

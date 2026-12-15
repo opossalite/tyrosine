@@ -90,23 +90,43 @@ pub enum ServerMessage {
 /// What a client can ask for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
+    // --- Projects (no open run needed) ---
+    /// Create a project: a named folder of runs in the server's root. Fails with
+    /// `project_exists` if there already is one. → `Reply::Done`
+    CreateProject {
+        /// 1 to 64 ASCII letters, digits, `-` or `_`.
+        name: String,
+    },
+    /// The names of all projects, sorted. → `Reply::Projects`
+    ListProjects,
+
     // --- Session ---
-    /// Create a run and open it. With `persistent: false` the run lives only as long as
-    /// the session, and its ID is `memory`. → `Reply::RunId`
+    /// Create a run in a project, and open it. Every evaluated generation is saved.
+    /// → `Reply::RunId`
     CreateRun {
+        /// The project's name. It must exist (see `CreateProject`).
+        project: String,
         /// The configuration of the run.
         config: RunConfig,
-        /// Whether to keep the run's history on disk under the server's root.
-        persistent: bool,
     },
-    /// Open an existing run to continue it. → `Reply::Done`
+    /// Create a run that is never saved, and open it. It ends with the session; its ID is
+    /// `memory`. → `Reply::RunId`
+    CreateRunInMemory {
+        /// The configuration of the run.
+        config: RunConfig,
+    },
+    /// Open a saved run to continue it. → `Reply::Done`
     OpenRun {
+        /// The project's name.
+        project: String,
         /// The run's ID.
         id: String,
     },
-    /// Start a new run from a recorded generation of an existing one, and open it.
-    /// → `Reply::RunId`
+    /// Start a new run in the same project from a saved generation of a run, and open
+    /// it. → `Reply::RunId`
     ForkRun {
+        /// The project's name.
+        project: String,
         /// The run to fork.
         run: String,
         /// The generation to start from.
@@ -161,23 +181,32 @@ pub enum Op {
     /// → `Reply::Species`
     Species,
 
-    // --- History (no open run needed) ---
-    /// → `Reply::Runs`
-    HistoryRuns,
-    /// → `Reply::Generations`
-    HistoryGenerations {
+    // --- Saved runs (no open run needed) ---
+    /// The runs of a project. → `Reply::Runs`
+    ListRuns {
+        /// The project's name.
+        project: String,
+    },
+    /// The saved generation numbers of a run. → `Reply::Generations`
+    ListGenerations {
+        /// The project's name.
+        project: String,
         /// The run's ID.
         run: String,
     },
-    /// → `Reply::Generation`
-    HistoryGeneration {
+    /// Everything saved about one generation of a run. → `Reply::Generation`
+    Generation {
+        /// The project's name.
+        project: String,
         /// The run's ID.
         run: String,
         /// The generation number.
         generation: u64,
     },
-    /// → `Reply::Lineage`
+    /// The ancestors and descendants of an individual. → `Reply::Lineage`
     Lineage {
+        /// The project's name.
+        project: String,
         /// The run's ID.
         run: String,
         /// The individual's ID.
@@ -213,7 +242,9 @@ pub enum Reply {
     Genome(GenomeView),
     /// The species of the current generation.
     Species(Vec<SpeciesView>),
-    /// The runs under the server's root.
+    /// The names of the projects.
+    Projects(Vec<String>),
+    /// The runs of a project.
     Runs(Vec<RunSummary>),
     /// The recorded generation numbers of a run.
     Generations(Vec<u64>),

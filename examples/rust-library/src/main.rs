@@ -10,15 +10,19 @@
 //! cargo run --release -- list           list the saved runs and their progress
 //! ```
 //!
-//! Runs are saved under `./data` (one folder per run in `data/runs/`). You can stop the program at any moment (Ctrl-C) and
-//! resume later: every generation is saved as soon as it has been evaluated.
+//! Runs are saved in the project folder `./xor-project`, each in `runs/<run id>/`. You
+//! can stop the program at any moment (Ctrl-C) and resume later: every generation is
+//! saved as soon as it has been evaluated.
 
 use std::process::ExitCode;
 
-use tyrosine::{History, Persistence, Run, RunConfig, TyrosineError};
+use tyrosine::{Project, Run, RunConfig, TyrosineError};
 
-/// The persistence root. Each run is saved in `data/runs/<run id>/`.
-const ROOT: &str = "data";
+/// The project: a folder holding this program's runs, here next to the program.
+///
+/// To keep it in Tyrosine's default location instead, where `tyrosine-server` sees it
+/// too, use `Project::default_path("xor")?` as the folder.
+const PROJECT: &str = "xor-project";
 /// How many generations one invocation evolves at most.
 const GENERATIONS_PER_SESSION: u64 = 200;
 
@@ -31,12 +35,19 @@ const XOR: [([f64; 2], f64); 4] = [
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let project: Project = match Project::open_or_create(PROJECT) {
+        Ok(project) => project,
+        Err(e) => {
+            eprintln!("error ({}): {e}", e.code());
+            return ExitCode::FAILURE;
+        }
+    };
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["new"] => RunConfig::from_toml_file("tyrosine.toml")
-            .and_then(|config| Run::create(config, Persistence::Directory(ROOT.into())))
+            .and_then(|config| project.create_run(config))
             .and_then(evolve),
-        ["resume", id] => Run::open(ROOT, id).and_then(evolve),
-        ["list"] => list(),
+        ["resume", id] => project.open_run(id).and_then(evolve),
+        ["list"] => list(&project),
         _ => {
             eprintln!("usage: tyrosine-example-library new | resume <run id> | list");
             return ExitCode::from(2);
@@ -55,7 +66,7 @@ fn main() -> ExitCode {
 /// Evaluate and evolve until a network solves XOR, or for a limited number of
 /// generations.
 fn evolve(mut run: Run) -> Result<(), TyrosineError> {
-    println!("run {} (saved in {ROOT}/runs/{})", run.id(), run.id());
+    println!("run {} (saved in {PROJECT}/runs/{})", run.id(), run.id());
     let size = run.info().config.population_size;
     for _ in 0..GENERATIONS_PER_SESSION {
         // Evaluate the whole population: one row of inputs per individual, per case.
@@ -102,12 +113,11 @@ fn evolve(mut run: Run) -> Result<(), TyrosineError> {
     Ok(())
 }
 
-/// Read the saved runs. `History` only reads, so it is safe to use while a run is going.
-fn list() -> Result<(), TyrosineError> {
-    let history = History::open(ROOT)?;
-    let runs = history.runs()?;
+/// Read the saved runs. Reading never writes, so it is safe while a run is going.
+fn list(project: &Project) -> Result<(), TyrosineError> {
+    let runs = project.runs()?;
     if runs.is_empty() {
-        println!("no runs in {ROOT} yet; start one with `cargo run --release -- new`");
+        println!("no runs in {PROJECT} yet; start one with `cargo run --release -- new`");
     }
     for run in runs {
         match run.latest_generation {
@@ -116,7 +126,7 @@ fn list() -> Result<(), TyrosineError> {
                 run.id, run.config.seed
             ),
             Some(latest) => {
-                let record = history.generation(&run.id, latest)?;
+                let record = project.generation(&run.id, latest)?;
                 println!(
                     "{}: seed {}, {} generations saved, latest best fitness {:.3}",
                     run.id,

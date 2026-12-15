@@ -2,11 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Tests of `History`, using public items and a real directory.
+//! Tests of reading a `Project` (runs, generations, lineage), using public items and a
+//! real directory.
 
 use std::path::PathBuf;
 
-use tyrosine::{History, NeatConfig, Parents, Persistence, Run, RunConfig, TyrosineError};
+use tyrosine::{NeatConfig, Parents, Project, Run, RunConfig, TyrosineError};
 
 const SIZE: usize = 30;
 
@@ -49,7 +50,10 @@ fn fitness(run: &Run) -> Vec<f64> {
 
 /// Create a run in `root` and evolve it for `generations` generations.
 fn evolved_run(root: &Root, seed: u64, generations: u64) -> Run {
-    let mut run = Run::create(config(seed), Persistence::Directory(root.0.clone())).unwrap();
+    let mut run = Project::open_or_create(root.0.clone())
+        .unwrap()
+        .create_run(config(seed))
+        .unwrap();
     for _ in 0..generations {
         let f = fitness(&run);
         run.evolve(&f).unwrap();
@@ -60,11 +64,13 @@ fn evolved_run(root: &Root, seed: u64, generations: u64) -> Run {
 #[test]
 fn lists_runs_and_their_progress() {
     let root = Root::new("history-runs");
-    let history = History::open(&root.0).unwrap();
-    assert!(
-        history.runs().unwrap().is_empty(),
-        "a missing root has no runs"
-    );
+    // A folder that does not exist yet is not a project; a new project has no runs.
+    assert!(matches!(
+        Project::open(&root.0),
+        Err(TyrosineError::ProjectNotFound { .. })
+    ));
+    let history = Project::create(&root.0).unwrap();
+    assert!(history.runs().unwrap().is_empty());
 
     let first = evolved_run(&root, 1, 3);
     let second = evolved_run(&root, 2, 0);
@@ -86,7 +92,10 @@ fn lists_runs_and_their_progress() {
 
     // Forks say where they came from.
     drop(first);
-    let fork = Run::fork(&root.0, "000001", 1).unwrap();
+    let fork = Project::open(&root.0)
+        .unwrap()
+        .fork_run("000001", 1)
+        .unwrap();
     let runs = history.runs().unwrap();
     let fork_summary = runs.iter().find(|r| r.id == fork.id()).unwrap();
     assert_eq!(fork_summary.forked_from, fork.forked_from().cloned());
@@ -97,7 +106,7 @@ fn lists_runs_and_their_progress() {
 fn lists_generations() {
     let root = Root::new("history-generations");
     let run = evolved_run(&root, 1, 4);
-    let history = History::open(&root.0).unwrap();
+    let history = Project::open(&root.0).unwrap();
     assert_eq!(history.generations(run.id()).unwrap(), vec![0, 1, 2, 3]);
     assert_eq!(
         history.generations("000077"),
@@ -110,7 +119,10 @@ fn lists_generations() {
 #[test]
 fn generation_records_match_what_was_submitted() {
     let root = Root::new("history-record");
-    let mut run = Run::create(config(5), Persistence::Directory(root.0.clone())).unwrap();
+    let mut run = Project::open_or_create(root.0.clone())
+        .unwrap()
+        .create_run(config(5))
+        .unwrap();
     let mut submitted = Vec::new();
     for _ in 0..4 {
         let f = fitness(&run);
@@ -124,7 +136,7 @@ fn generation_records_match_what_was_submitted() {
         run.evolve(&f).unwrap();
     }
 
-    let history = History::open(&root.0).unwrap();
+    let history = Project::open(&root.0).unwrap();
     for (g, (f, individuals, genomes)) in submitted.iter().enumerate() {
         let record = history.generation(run.id(), g as u64).unwrap();
         let best = f.iter().copied().fold(f64::MIN, f64::max);
@@ -177,7 +189,7 @@ fn generation_records_match_what_was_submitted() {
 fn history_can_read_while_the_run_is_active() {
     let root = Root::new("history-live");
     let mut run = evolved_run(&root, 3, 2);
-    let history = History::open(&root.0).unwrap();
+    let history = Project::open(&root.0).unwrap();
     for expected in 2..5 {
         let f = fitness(&run);
         run.evolve(&f).unwrap();
@@ -197,7 +209,7 @@ fn parents_of(p: Parents) -> Vec<u64> {
 fn lineage_follows_parents_and_descendants() {
     let root = Root::new("history-lineage");
     let run = evolved_run(&root, 7, 12);
-    let history = History::open(&root.0).unwrap();
+    let history = Project::open(&root.0).unwrap();
     let last = history.generations(run.id()).unwrap().len() as u64 - 1;
 
     // An individual of the last recorded generation: has ancestors, no descendants yet.
@@ -253,7 +265,7 @@ fn lineage_follows_parents_and_descendants() {
 fn elites_exist_in_several_generations() {
     let root = Root::new("history-elites");
     let run = evolved_run(&root, 9, 8);
-    let history = History::open(&root.0).unwrap();
+    let history = Project::open(&root.0).unwrap();
     let ids = |g| -> Vec<u64> {
         history
             .generation(run.id(), g)
@@ -278,7 +290,7 @@ fn elites_exist_in_several_generations() {
 fn lineage_errors() {
     let root = Root::new("history-lineage-errors");
     let run = evolved_run(&root, 1, 2);
-    let history = History::open(&root.0).unwrap();
+    let history = Project::open(&root.0).unwrap();
     assert_eq!(
         history.lineage(run.id(), 1_000_000),
         Err(TyrosineError::IndividualNotFound {
@@ -298,16 +310,19 @@ fn a_fork_keeps_its_lineage_after_the_source_is_gone() {
     let source = evolved_run(&root, 4, 6);
     let source_id = source.id().to_owned();
     drop(source);
-    let mut fork = Run::fork(&root.0, &source_id, 5).unwrap();
+    let mut fork = Project::open(&root.0)
+        .unwrap()
+        .fork_run(&source_id, 5)
+        .unwrap();
     let f = fitness(&fork);
     fork.evolve(&f).unwrap();
     let fork_id = fork.id().to_owned();
     drop(fork);
 
-    let history = History::open(&root.0).unwrap();
+    let history = Project::open(&root.0).unwrap();
     let before = history.lineage(&fork_id, 0).unwrap();
     std::fs::remove_dir_all(root.0.join("runs").join(&source_id)).unwrap();
-    let after = History::open(&root.0)
+    let after = Project::open(&root.0)
         .unwrap()
         .lineage(&fork_id, 0)
         .unwrap();
@@ -321,7 +336,7 @@ fn damaged_files_are_reported_not_hidden() {
     let run = evolved_run(&root, 1, 3);
     let id = run.id().to_owned();
     drop(run);
-    let history = History::open(&root.0).unwrap();
+    let history = Project::open(&root.0).unwrap();
     let path = root
         .0
         .join(format!("runs/{id}/generations/generation-000001.msgpack"));
