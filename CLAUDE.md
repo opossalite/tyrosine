@@ -1,0 +1,59 @@
+# Tyrosine — instructions for coding agents
+
+Tyrosine is a deterministic Rust implementation of NEAT (neuroevolution), with an
+IPC server planned so other languages can use it.
+
+## Start here
+
+1. `docs/IMPLEMENTATION_PLAN.md` §0 (status) and §6 (roadmap): what is done and what to
+   do next. Work through the phases in order; each has acceptance criteria.
+2. `docs/INTERFACES.md`: the exact public API, history and server protocol for Phases 5–7.
+3. The module documentation in `tyrosine/src/`, especially `genome.rs` (invariants) and
+   `run.rs` (commit protocol).
+
+`docs/REQUIREMENTS.md` is the maintainer's spec; `docs/SPECIFICATION.md` is historical.
+
+## Rules
+
+- **Interfaces are fixed.** Don't change anything in `docs/INTERFACES.md`, the commit
+  protocol in `src/run.rs`, or the file formats in `src/persist.rs` without asking the
+  maintainer first. If an interface seems wrong, stop and say why.
+- **Before every commit**, all of these must pass (CI runs the same):
+  ```sh
+  cargo fmt --all --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+  cargo test --workspace --release
+  ```
+- Work directly on `master`. Commit only when the maintainer asks.
+- Every new Rust file starts with the MPL-2.0 notice (copy it from any existing file).
+
+## Determinism (the easiest thing to break)
+
+The same seed, configuration and fitness values must give bit-identical results on every
+operating system.
+
+- All randomness goes through `src/rng.rs`, using the `Rng` passed in explicitly. Never
+  call `rand::rng()`, and never use `rand`/`rand_distr` distributions.
+- No `HashMap`/`HashSet` (clippy blocks them): iterate `BTreeMap`, `BTreeSet` or `Vec`.
+- Float maths only through `libm` (`libm::exp`, `libm::tanh`, …); clippy blocks the
+  `f64` methods. No `mul_add`, no parallel sums.
+- Use `u32`/`u64` for anything stored or hashed, never `usize`.
+- Activation must never touch the RNG.
+- Don't bump `rand_chacha` or `libm`: they are pinned on purpose.
+
+## The two regression tests
+
+- **`golden_fixture`** (`src/population.rs`) hashes the full state after 50 generations.
+  If it fails, evolution results changed. If the change was intended (for example a new
+  rule), update the hash and explain why in the commit message. If it was not intended,
+  find the cause; never update the hash just to make the test pass.
+- **`tests/xor.rs`** needs at least 18 of 20 seeded runs to solve XOR within 100
+  generations; it currently gets 19. Any intended change to results reshuffles which
+  seeds succeed, so this test can fail by bad luck. If it fails:
+  1. Measure the real rate: `cargo run --release --example xor_sweep`. The reference is
+     about 97% (194/200), median generation about 43.
+  2. If the rate is still about 97%, it was bad luck. Say so to the maintainer and
+     propose a fix to the test, such as more seeds or a different seed range. Do **not**
+     tune `NeatConfig` defaults to make it pass.
+  3. If the rate really dropped, the change made evolution worse. Stop and report it.

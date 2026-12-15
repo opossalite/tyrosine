@@ -23,7 +23,7 @@ After Phase 5, the crate's public items are exactly:
 
 `Population` becomes `pub(crate)`: applications use `Run` (with `Persistence::InMemory`
 when they want no files). Remove `Run::population()`. Update `examples/xor.rs`,
-`tests/xor.rs` and the crate-level doc example to use `Run` only.
+`examples/xor_sweep.rs`, `tests/xor.rs` and the crate-level doc example to use `Run` only.
 
 ### 1.2 New methods on `Run`
 

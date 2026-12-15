@@ -4,8 +4,8 @@
 > Companion document: [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) (bugs, paper deviations, roadmap).
 > Snapshot date: 2026-12-12, commit `7caa210`, crate version `0.9.0`.
 >
-> **Historical document.** This describes the code before the rewrite on branch
-> `core-phases-0-3` (SQLite persistence, no determinism, untyped nodes, and so on). It is
+> **Historical document.** This describes the code before the rewrite in commit
+> `d66b02a` (SQLite persistence, no determinism, untyped nodes, and so on). It is
 > kept for its paper references (§1, §4). For the current design, read the module
 > documentation in `tyrosine/src/` and [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md).
 

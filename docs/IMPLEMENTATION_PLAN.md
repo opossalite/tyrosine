@@ -28,7 +28,7 @@ still work. Severity: 🔴 critical · 🟠 major · 🟡 minor.
 
 ## 0. Where things stand
 
-**Done** (branch `core-phases-0-3`): Phases 0–3, most of Phase 4, and the core of
+**Done** (commit `d66b02a`): Phases 0–3, most of Phase 4, and the core of
 Phase 6. In detail:
 
 - Builds as a Cargo workspace. SQLite is gone. CI checks formatting, clippy (warnings are
