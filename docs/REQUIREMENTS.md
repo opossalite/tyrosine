@@ -168,9 +168,9 @@ The algorithm must also define behavior for:
 
 Every individual must have a unique ID within its evolution run.
 
-An individual's ID identifies its continuing evolutionary lineage, not an immutable genome snapshot.
+An individual's ID identifies one genome within its evolutionary lineage.
 
-IDs must be retained when an existing individual survives or its genome is mutated.
+IDs must be retained when an existing individual survives unchanged into the next generation (for example, a species champion carried over by elitism).
 
 New offspring receive new IDs.
 
@@ -184,7 +184,7 @@ This supports lineage tracking across generations.
 
 Genome hashes are unnecessary.
 
-Historical generation files preserve the actual genome contents at each point in time, allowing the same individual ID to be associated with different genome states across generations.
+Historical generation files preserve the actual genome contents at each point in time. A surviving individual appears in each generation it survives, under the same ID and with the same genome.
 
 Species IDs should also be tracked consistently within a run.
 
@@ -254,7 +254,6 @@ Contains relatively static metadata describing the run:
 
 - Run ID.
 - File-format version.
-- Creation timestamp.
 - Tyrosine version.
 - Population size.
 - Input dimensions.
