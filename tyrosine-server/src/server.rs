@@ -230,14 +230,15 @@ impl Session<'_> {
             // --- Session ---
             Op::CreateRun { project, config } => {
                 self.require_no_run()?;
-                let run = self.server.project(&project)?.create_run(config)?;
+                let path = Project::path_in_root(&self.server.root, &project)?;
+                let run = Project::open_or_create(path)?.create_run(config)?;
                 let id = run.id().to_owned();
                 self.run = Some(run);
                 Ok(Reply::RunId(id))
             }
             Op::CreateRunInMemory { config } => {
                 self.require_no_run()?;
-                let run = Run::create_in_memory(config)?;
+                let run = Run::new(config)?;
                 let id = run.id().to_owned();
                 self.run = Some(run);
                 Ok(Reply::RunId(id))
@@ -264,44 +265,30 @@ impl Session<'_> {
             }
 
             // --- Primary workflow ---
-            Op::Activate { inputs } => {
+            Op::ActivateAll { inputs } => {
                 let run = self.run()?;
                 let config = run.info().config;
                 let mut values = vec![0.0; config.population_size * config.num_outputs];
-                run.activate_flat(&inputs, &mut values)?;
+                run.activate_all_flat(&inputs, &mut values)?;
                 Ok(Reply::Outputs {
                     rows: config.population_size as u64,
                     values,
                 })
             }
-            Op::ActivateSubset { positions, inputs } => {
-                let run = self.run()?;
-                let num_inputs = run.info().config.num_inputs;
-                let expected = positions.len().saturating_mul(num_inputs);
-                if inputs.len() != expected {
-                    return Err(TyrosineError::BatchLength {
-                        expected,
-                        actual: inputs.len(),
-                    }
-                    .into());
-                }
-                let rows: Vec<Vec<f64>> = (0..positions.len())
-                    .map(|r| inputs[r * num_inputs..(r + 1) * num_inputs].to_vec())
-                    .collect();
-                let positions: Vec<usize> = positions.iter().map(|&p| position(p)).collect();
-                let outputs = run.activate_subset(&positions, &rows)?;
-                Ok(Reply::Outputs {
-                    rows: outputs.len() as u64,
-                    values: outputs.into_iter().flatten().collect(),
-                })
-            }
+            Op::Activate {
+                position: p,
+                inputs,
+            } => Ok(Reply::Outputs {
+                rows: 1,
+                values: self.run()?.activate(position(p), &inputs)?,
+            }),
             Op::Evolve { fitness } => {
                 self.run_mut()?.evolve(&fitness)?;
                 Ok(Reply::Done)
             }
-            Op::FinalizeGeneration { fitness } => {
+            Op::Finish { fitness } => {
                 let run = self.run_mut()?;
-                let result = run.finalize_generation(&fitness);
+                let result = run.finish(&fitness);
                 // Even if only a trailing write failed, the generation is recorded and
                 // the session is over: the run is closed either way.
                 if run.info().finalized {

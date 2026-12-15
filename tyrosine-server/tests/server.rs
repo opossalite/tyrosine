@@ -33,11 +33,11 @@ fn create_persistent(client: &mut Client, seed: u64) -> String {
 fn evolve_both(client: &mut Client, direct: &mut Run, salt: f64) {
     let config = direct.info().config;
     let input = inputs(&config, salt);
-    let (rows, values) = outputs(client.call(Op::Activate {
+    let (rows, values) = outputs(client.call(Op::ActivateAll {
         inputs: input.clone(),
     }));
     let mut expected = vec![0.0; values.len()];
-    direct.activate_flat(&input, &mut expected).unwrap();
+    direct.activate_all_flat(&input, &mut expected).unwrap();
     assert_eq!(
         (rows as usize, &values),
         (config.population_size, &expected)
@@ -253,13 +253,13 @@ fn operations_that_need_a_run_say_so() {
     let server = TestServer::start();
     let mut client = server.client();
     let needs_run = [
-        Op::Activate { inputs: vec![] },
-        Op::ActivateSubset {
-            positions: vec![],
+        Op::ActivateAll { inputs: vec![] },
+        Op::Activate {
+            position: 0,
             inputs: vec![],
         },
         Op::Evolve { fitness: vec![] },
-        Op::FinalizeGeneration { fitness: vec![] },
+        Op::Finish { fitness: vec![] },
         Op::Info,
         Op::Individuals,
         Op::Individual { position: 0 },
@@ -319,7 +319,7 @@ fn the_workflow_operations_match_the_library() {
         }),
         Ok(Reply::RunId("memory".into()))
     );
-    let mut direct = Run::create_in_memory(cfg.clone()).unwrap();
+    let mut direct = Run::new(cfg.clone()).unwrap();
 
     for generation in 0..6u32 {
         assert_same_population(&mut client, &direct);
@@ -340,24 +340,20 @@ fn the_workflow_operations_match_the_library() {
             );
         }
 
-        // ActivateSubset: out of order, with a repeated position
-        let positions = [3usize, 0, 3, 23];
-        let subset_inputs: Vec<f64> = (0..positions.len() * cfg.num_inputs)
-            .map(|i| (i as f64 + f64::from(generation)).cos())
-            .collect();
-        let rows: Vec<Vec<f64>> = subset_inputs
-            .chunks(cfg.num_inputs)
-            .map(<[f64]>::to_vec)
-            .collect();
-        let expected = direct.activate_subset(&positions, &rows).unwrap();
-        let (n, values) = outputs(client.call(Op::ActivateSubset {
-            positions: positions.iter().map(|&p| p as u64).collect(),
-            inputs: subset_inputs,
-        }));
-        assert_eq!(n as usize, positions.len());
-        assert_eq!(values, expected.into_iter().flatten().collect::<Vec<_>>());
+        // Activate: one network at a time
+        for position in [3usize, 0, 23] {
+            let input: Vec<f64> = (0..cfg.num_inputs)
+                .map(|i| (i as f64 + f64::from(generation)).cos())
+                .collect();
+            let expected = direct.activate(position, &input).unwrap();
+            let (n, values) = outputs(client.call(Op::Activate {
+                position: position as u64,
+                inputs: input,
+            }));
+            assert_eq!((n, values), (1, expected));
+        }
 
-        // Activate and Evolve
+        // ActivateAll and Evolve
         evolve_both(&mut client, &mut direct, f64::from(generation));
     }
     assert_same_population(&mut client, &direct);
@@ -379,15 +375,15 @@ fn finalize_close_and_open_match_the_library() {
         evolve_both(&mut client, &mut direct, f64::from(salt));
     }
 
-    // FinalizeGeneration records the generation and closes the run.
+    // Finish records the generation and closes the run.
     let fitness: Vec<f64> = (0..24).map(|i| f64::from(i % 5)).collect();
     assert_eq!(
-        client.call(Op::FinalizeGeneration {
+        client.call(Op::Finish {
             fitness: fitness.clone()
         }),
         Ok(Reply::Done)
     );
-    direct.finalize_generation(&fitness).unwrap();
+    direct.finish(&fitness).unwrap();
     assert_error(client.call(Op::Info), Protocol, "no_open_run");
     drop(direct);
 
@@ -543,17 +539,17 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
         "non_finite_fitness",
     );
     assert_error(
-        client.call(Op::Activate { inputs: vec![0.0] }),
+        client.call(Op::ActivateAll { inputs: vec![0.0] }),
         Application,
         "batch_length",
     );
     assert_error(
-        client.call(Op::ActivateSubset {
-            positions: vec![0, 1],
-            inputs: vec![0.0; 5],
+        client.call(Op::Activate {
+            position: 0,
+            inputs: vec![0.0; cfg.num_inputs + 1],
         }),
         Application,
-        "batch_length",
+        "input_length",
     );
     for position in [cfg.population_size as u64, u64::MAX] {
         assert_error(
@@ -567,8 +563,8 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
             "position_out_of_range",
         );
         assert_error(
-            client.call(Op::ActivateSubset {
-                positions: vec![position],
+            client.call(Op::Activate {
+                position,
                 inputs: vec![0.0; cfg.num_inputs],
             }),
             Application,
@@ -753,15 +749,7 @@ fn projects_are_created_listed_and_shared_with_the_library() {
         ]))
     );
 
-    // Runs need an existing project, and each project numbers its own runs.
-    assert_error(
-        client.call(Op::CreateRun {
-            project: "missing".into(),
-            config: config(1),
-        }),
-        Application,
-        "project_not_found",
-    );
+    // Reading a missing project is an error, but creating a run creates it.
     assert_error(
         client.call(Op::ListRuns {
             project: "missing".into(),
@@ -769,6 +757,18 @@ fn projects_are_created_listed_and_shared_with_the_library() {
         Application,
         "project_not_found",
     );
+    let reply = client.call(Op::CreateRun {
+        project: "made-by-run".into(),
+        config: config(1),
+    });
+    assert_eq!(reply, Ok(Reply::RunId("000001".into())));
+    client.call(Op::CloseRun).unwrap();
+    match client.call(Op::ListProjects) {
+        Ok(Reply::Projects(names)) => assert!(names.contains(&"made-by-run".to_owned())),
+        other => panic!("{other:?}"),
+    }
+
+    // Each project numbers its own runs.
     for project in ["alpha", "zeta"] {
         let reply = client.call(Op::CreateRun {
             project: project.into(),
@@ -912,7 +912,7 @@ fn sessions_run_independently_and_at_the_same_time() {
                     }
                 };
                 assert!(client.call(op).is_ok());
-                let mut direct = Run::create_in_memory(cfg).unwrap();
+                let mut direct = Run::new(cfg).unwrap();
                 for salt in 0..8 {
                     evolve_both(&mut client, &mut direct, f64::from(salt));
                 }

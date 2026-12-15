@@ -31,7 +31,7 @@
 //! generation `L + 1`, and recomputed from generation file `L` otherwise.
 //!
 //! - `evolve`: write generation file `k` (commit), then `working.msgpack` for `k + 1`.
-//! - `finalize_generation`: write generation file `k` (commit), then delete
+//! - `finish`: write generation file `k` (commit), then delete
 //!   `working.msgpack`. Reopening the run recomputes `k + 1`, so finalized runs can
 //!   always be resumed.
 //! - A crash at any point leaves either the old state (nothing committed) or a committed
@@ -54,10 +54,18 @@ use crate::storage::DirStorage;
 #[cfg(test)]
 use crate::storage::MemStorage;
 use crate::storage::{LockGuard, Storage};
-use crate::views::{GenomeView, IndividualView, RunInfo, SpeciesView};
+use crate::views::{GenerationReport, GenomeView, IndividualView, RunInfo, SpeciesView};
 
 /// Identifies a run under a persistence root.
 pub type RunId = String;
+
+/// The highest and the mean fitness, as saved in a generation's summary. Summed in
+/// position order, so the mean is the same everywhere.
+fn best_and_mean(fitness: &[f64]) -> (f64, f64) {
+    let best = fitness.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mean = fitness.iter().sum::<f64>() / fitness.len() as f64;
+    (best, mean)
+}
 
 /// Everything needed to create a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +85,53 @@ pub struct RunConfig {
 }
 
 impl RunConfig {
+    /// A configuration for networks with `num_inputs` inputs and `num_outputs` outputs,
+    /// with everything else at its default: a population of 150, seed 0 and the default
+    /// [`NeatConfig`]. Change those by chaining:
+    ///
+    /// ```
+    /// use tyrosine::{NeatConfig, RunConfig};
+    ///
+    /// let config = RunConfig::new(2, 1).population(300).seed(7);
+    /// assert_eq!(config.population_size, 300);
+    ///
+    /// let tuned = RunConfig::new(2, 1).neat(NeatConfig {
+    ///     add_node_rate: 0.05,
+    ///     ..NeatConfig::default()
+    /// });
+    /// ```
+    pub fn new(num_inputs: usize, num_outputs: usize) -> RunConfig {
+        RunConfig {
+            num_inputs,
+            num_outputs,
+            population_size: 150,
+            seed: 0,
+            neat: NeatConfig::default(),
+        }
+    }
+
+    /// Set the number of individuals.
+    #[must_use]
+    pub fn population(mut self, population_size: usize) -> RunConfig {
+        self.population_size = population_size;
+        self
+    }
+
+    /// Set the seed. The same seed, configuration and fitness values always give the
+    /// same results.
+    #[must_use]
+    pub fn seed(mut self, seed: u64) -> RunConfig {
+        self.seed = seed;
+        self
+    }
+
+    /// Set the NEAT settings.
+    #[must_use]
+    pub fn neat(mut self, neat: NeatConfig) -> RunConfig {
+        self.neat = neat;
+        self
+    }
+
     /// Read a run configuration from TOML text.
     ///
     /// `num_inputs`, `num_outputs`, `population_size` and `seed` are required; the
@@ -178,10 +233,17 @@ struct Store {
 
 impl Run {
     /// Create a run that is never saved: it disappears when the `Run` is dropped. Its ID
-    /// is `memory`. Useful for tests and quick experiments; to keep the history, create
-    /// the run in a [`Project`](crate::Project) with
-    /// [`Project::create_run`](crate::Project::create_run).
-    pub fn create_in_memory(config: RunConfig) -> Result<Run, TyrosineError> {
+    /// is `memory`. Good for tests and quick experiments; to keep the run, create it in
+    /// a [`Project`](crate::Project) with
+    /// [`Project::create_run`](crate::Project::create_run) instead.
+    ///
+    /// ```
+    /// use tyrosine::{Run, RunConfig};
+    ///
+    /// let run = Run::new(RunConfig::new(2, 1)).unwrap();
+    /// assert_eq!(run.generation(), 0);
+    /// ```
+    pub fn new(config: RunConfig) -> Result<Run, TyrosineError> {
         let population = new_population(&config)?;
         Ok(Run {
             id: "memory".into(),
@@ -220,7 +282,34 @@ impl Run {
         self.population.generation()
     }
 
-    /// Activate every individual once: `inputs[i]` goes to the individual at position `i`.
+    /// The number of individuals.
+    pub fn population_size(&self) -> usize {
+        self.population.size()
+    }
+
+    /// The number of species in the current generation.
+    pub fn num_species(&self) -> usize {
+        self.population.species().len()
+    }
+
+    /// Activate one network: the individual at `position`.
+    ///
+    /// ```
+    /// use tyrosine::{Run, RunConfig};
+    ///
+    /// let run = Run::new(RunConfig::new(2, 1)).unwrap();
+    /// let outputs: Vec<f64> = run.activate(0, &[1.0, 0.0]).unwrap();
+    /// assert_eq!(outputs.len(), 1);
+    /// ```
+    ///
+    /// Errors if there is no individual at `position`, or `inputs` does not have
+    /// `num_inputs` values. To keep a network, or to use it from another thread, take a
+    /// copy with [`Run::network`].
+    pub fn activate(&self, position: usize, inputs: &[f64]) -> Result<Vec<f64>, TyrosineError> {
+        self.individual_at(position)?.network.try_activate(inputs)
+    }
+
+    /// Activate every network once: `inputs[i]` goes to the individual at position `i`.
     ///
     /// `inputs` must have one row per individual, and every row must have
     /// `config().num_inputs` values. The result has one row of `num_outputs` values per
@@ -230,7 +319,7 @@ impl Run {
     /// With the `parallel` feature the individuals are activated on several threads. The
     /// result is identical either way: every row is computed on its own and written to
     /// its own place, and all checks happen before any work starts.
-    pub fn activate(&self, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, TyrosineError> {
+    pub fn activate_all(&self, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, TyrosineError> {
         let size = self.population.size();
         if inputs.len() != size {
             return Err(TyrosineError::BatchLength {
@@ -238,15 +327,25 @@ impl Run {
                 actual: inputs.len(),
             });
         }
-        let flat = self.flatten_rows(inputs.iter().map(|row| (None, row.as_slice())))?;
-        Ok(self.collect_rows(self.activate_batch(None, &flat)))
+        let flat = self.flatten_rows(inputs.iter().map(Vec::as_slice))?;
+        let mut outputs = vec![0.0; size * self.config.num_outputs];
+        self.activate_rows(&flat, &mut outputs);
+        Ok(outputs
+            .chunks(self.config.num_outputs)
+            .map(<[f64]>::to_vec)
+            .collect())
     }
 
-    /// Like [`Run::activate`], with flat row-major buffers.
+    /// Like [`Run::activate_all`], with flat row-major buffers. The fastest way to
+    /// activate, because nothing is allocated.
     ///
     /// `inputs` must hold `population size × num_inputs` values and `outputs` must have
     /// room for `population size × num_outputs` values.
-    pub fn activate_flat(&self, inputs: &[f64], outputs: &mut [f64]) -> Result<(), TyrosineError> {
+    pub fn activate_all_flat(
+        &self,
+        inputs: &[f64],
+        outputs: &mut [f64],
+    ) -> Result<(), TyrosineError> {
         let size = self.population.size();
         let (num_inputs, num_outputs) = (self.config.num_inputs, self.config.num_outputs);
         let expected_inputs = size.saturating_mul(num_inputs);
@@ -263,46 +362,20 @@ impl Run {
                 actual: outputs.len(),
             });
         }
-        self.activate_rows(None, inputs, outputs);
+        self.activate_rows(inputs, outputs);
         Ok(())
     }
 
-    /// Activate only some individuals: `inputs[j]` goes to the individual at
-    /// `positions[j]`. Positions may repeat. The result has one row per entry of
-    /// `positions`.
-    pub fn activate_subset(
-        &self,
-        positions: &[usize],
-        inputs: &[Vec<f64>],
-    ) -> Result<Vec<Vec<f64>>, TyrosineError> {
-        if inputs.len() != positions.len() {
-            return Err(TyrosineError::BatchLength {
-                expected: positions.len(),
-                actual: inputs.len(),
-            });
-        }
-        let flat = self.flatten_rows(
-            positions
-                .iter()
-                .zip(inputs)
-                .map(|(&position, row)| (Some(position), row.as_slice())),
-        )?;
-        Ok(self.collect_rows(self.activate_batch(Some(positions), &flat)))
-    }
-
-    /// Check every row (its position, if given, then its length), in order, and join the
-    /// rows into one flat buffer. The first problem is the error, whatever the thread
-    /// count of the later, parallel work.
+    /// Check the length of every row, in order, and join the rows into one flat buffer.
+    /// The first problem is the error, whatever the thread count of the later, parallel
+    /// work.
     fn flatten_rows<'a>(
         &self,
-        rows: impl Iterator<Item = (Option<usize>, &'a [f64])>,
+        rows: impl Iterator<Item = &'a [f64]>,
     ) -> Result<Vec<f64>, TyrosineError> {
         let num_inputs = self.config.num_inputs;
         let mut flat = Vec::new();
-        for (row, (position, input)) in rows.enumerate() {
-            if let Some(position) = position {
-                self.individual_at(position)?;
-            }
+        for (row, input) in rows.enumerate() {
             if input.len() != num_inputs {
                 return Err(TyrosineError::InputLength {
                     expected: num_inputs,
@@ -315,38 +388,18 @@ impl Run {
         Ok(flat)
     }
 
-    /// Activate with checked inputs and return the flat outputs.
-    fn activate_batch(&self, positions: Option<&[usize]>, flat_inputs: &[f64]) -> Vec<f64> {
-        let rows = positions.map_or(self.population.size(), <[usize]>::len);
-        let mut outputs = vec![0.0; rows * self.config.num_outputs];
-        self.activate_rows(positions, flat_inputs, &mut outputs);
-        outputs
-    }
-
-    fn collect_rows(&self, flat_outputs: Vec<f64>) -> Vec<Vec<f64>> {
-        flat_outputs
-            .chunks(self.config.num_outputs)
-            .map(<[f64]>::to_vec)
-            .collect()
-    }
-
-    /// The one place where networks are run for a batch. Row `r` of `inputs` is run on the
-    /// individual at `positions[r]` (or at position `r`), and its result goes to row `r`
-    /// of `outputs`. Everything must be checked already: the buffers have the right
-    /// sizes and every position exists.
-    fn activate_rows(&self, positions: Option<&[usize]>, inputs: &[f64], outputs: &mut [f64]) {
+    /// The one place where the whole population is run. Row `r` of `inputs` is run on the
+    /// individual at position `r`, and its result goes to row `r` of `outputs`. The
+    /// buffer sizes must be checked already.
+    fn activate_rows(&self, inputs: &[f64], outputs: &mut [f64]) {
         let (num_inputs, num_outputs) = (self.config.num_inputs, self.config.num_outputs);
         let individuals = self.population.individuals();
         let run_row = |(row, out): (usize, &mut [f64]), scratch: &mut Vec<f64>| {
-            let position = positions.map_or(row, |p| p[row]);
-            individuals[position]
-                .network
-                .activate_into(
-                    &inputs[row * num_inputs..(row + 1) * num_inputs],
-                    out,
-                    scratch,
-                )
-                .expect("buffer sizes and positions were checked");
+            individuals[row].network.activate_into(
+                &inputs[row * num_inputs..(row + 1) * num_inputs],
+                out,
+                scratch,
+            ); // buffer sizes were checked
         };
 
         #[cfg(feature = "parallel")]
@@ -431,6 +484,69 @@ impl Run {
             .collect()
     }
 
+    /// Score every network with `score`, then evolve: the easy way to run a generation
+    /// when each network can be scored on its own.
+    ///
+    /// `score` is called once per network, in position order, and returns its fitness
+    /// (higher is better, any finite number). Tyrosine collects the values, calls
+    /// [`Run::evolve`] with them, and returns a [`GenerationReport`] about the generation
+    /// that was just scored, including a copy of its best network. The results are the
+    /// same as computing the fitness yourself and calling `evolve`.
+    ///
+    /// ```
+    /// use tyrosine::{Run, RunConfig};
+    ///
+    /// const XOR: [([f64; 2], f64); 4] =
+    ///     [([0.0, 0.0], 0.0), ([0.0, 1.0], 1.0), ([1.0, 0.0], 1.0), ([1.0, 1.0], 0.0)];
+    ///
+    /// let mut run = Run::new(RunConfig::new(2, 1).seed(1)).unwrap();
+    /// for _ in 0..10 {
+    ///     let report = run
+    ///         .evolve_with(|network| {
+    ///             let error: f64 = XOR
+    ///                 .iter()
+    ///                 .map(|(input, target)| (network.activate(input)[0] - target).abs())
+    ///                 .sum();
+    ///             4.0 - error
+    ///         })
+    ///         .unwrap();
+    ///     println!("generation {}: best {:.3}", report.generation, report.best_fitness);
+    /// }
+    /// assert_eq!(run.generation(), 10);
+    /// ```
+    ///
+    /// When networks cannot be scored one at a time (they compete with each other, or a
+    /// simulation steps them all together), use [`Run::activate_all`] and
+    /// [`Run::evolve`] instead. If `score` returns a value that is not finite, nothing
+    /// changes and the error is `NonFiniteFitness`. Other errors are those of
+    /// [`Run::evolve`]: in particular, `Persistence { committed: true, .. }` means the
+    /// generation was saved and the run moved on, even though no report is returned.
+    pub fn evolve_with(
+        &mut self,
+        mut score: impl FnMut(&Network) -> f64,
+    ) -> Result<GenerationReport, TyrosineError> {
+        if self.finalized {
+            return Err(TyrosineError::RunFinalized);
+        }
+        let individuals = self.population.individuals();
+        let fitness: Vec<f64> = individuals.iter().map(|i| score(&i.network)).collect();
+        self.population.validate_fitness(&fitness)?;
+        let (best_fitness, mean_fitness) = best_and_mean(&fitness);
+        let best = fitness
+            .iter()
+            .position(|&f| f == best_fitness)
+            .expect("a population is never empty");
+        let report = GenerationReport {
+            generation: self.generation(),
+            best_fitness,
+            mean_fitness,
+            num_species: self.num_species(),
+            best: individuals[best].network.clone(),
+        };
+        self.evolve(&fitness)?;
+        Ok(report)
+    }
+
     /// Record the evaluated generation and evolve the next one.
     ///
     /// On `Err(Persistence { committed: false, .. })` or any validation error, nothing
@@ -455,10 +571,12 @@ impl Run {
         Ok(())
     }
 
-    /// Record the evaluated generation without evolving, and end this session. The run
-    /// can be reopened later with [`Project::open_run`](crate::Project::open_run), which
-    /// continues it from this generation.
-    pub fn finalize_generation(&mut self, fitness: &[f64]) -> Result<(), TyrosineError> {
+    /// Record the evaluated generation without evolving, and end this session: use it
+    /// instead of [`Run::evolve`] for the last generation you evaluate. The run can be
+    /// reopened later with [`Project::open_run`](crate::Project::open_run), which
+    /// continues it from this generation. Dropping a run without calling `finish` is
+    /// also safe; only the fitness of the generation in progress is lost.
+    pub fn finish(&mut self, fitness: &[f64]) -> Result<(), TyrosineError> {
         if self.finalized {
             return Err(TyrosineError::RunFinalized);
         }
@@ -752,11 +870,15 @@ fn claim_run_id(storage: &dyn Storage) -> Result<RunId, TyrosineError> {
     let existing = storage
         .list("runs")
         .map_err(|e| io_error("runs", e, false))?;
-    let mut number = existing
-        .iter()
-        .filter_map(|n| n.parse::<u64>().ok())
-        .max()
-        .map_or(1, |m| m + 1);
+    let no_id_left = || TyrosineError::Persistence {
+        committed: false,
+        path: "runs".into(),
+        message: "no run ID left: a run folder is named with the largest possible number".into(),
+    };
+    let mut number = match existing.iter().filter_map(|n| n.parse::<u64>().ok()).max() {
+        None => 1,
+        Some(m) => m.checked_add(1).ok_or_else(no_id_left)?,
+    };
     loop {
         let id = format!("{number:06}");
         let dir = format!("runs/{id}");
@@ -766,7 +888,7 @@ fn claim_run_id(storage: &dyn Storage) -> Result<RunId, TyrosineError> {
         {
             return Ok(id);
         }
-        number += 1;
+        number = number.checked_add(1).ok_or_else(no_id_left)?;
     }
 }
 
@@ -929,8 +1051,7 @@ impl Store {
         population: &Population,
         fitness: &[f64],
     ) -> Result<(), TyrosineError> {
-        let best = fitness.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mean = fitness.iter().sum::<f64>() / fitness.len() as f64;
+        let (best, mean) = best_and_mean(fitness);
         let record = v1::GenerationFile {
             fitness: fitness.to_vec(),
             summary: v1::Summary {
@@ -1042,7 +1163,7 @@ mod tests {
             run.evolve(&f).unwrap();
         }
         let f = fitness(run.population());
-        run.finalize_generation(&f).unwrap();
+        run.finish(&f).unwrap();
         assert_eq!(run.evolve(&f), Err(TyrosineError::RunFinalized));
         assert_eq!(storage.read("runs/000001/working.msgpack").unwrap(), None);
 
@@ -1174,7 +1295,7 @@ mod tests {
         assert!(!manifest().runs[0].finalized);
 
         let f = fitness(run.population());
-        run.finalize_generation(&f).unwrap();
+        run.finish(&f).unwrap();
         assert_eq!(manifest().runs[0].latest_generation, Some(3));
         assert!(manifest().runs[0].finalized);
 
@@ -1297,7 +1418,7 @@ mod tests {
                 run.evolve(&f)?;
             }
             let f = fitness(run.population());
-            run.finalize_generation(&f)
+            run.finish(&f)
         }
 
         let mut crash_points = 0;
@@ -1349,7 +1470,7 @@ mod tests {
             run.evolve(&f).unwrap();
         }
         let f = fitness(run.population());
-        run.finalize_generation(&f).unwrap();
+        run.finish(&f).unwrap();
         drop(run);
         let run = Run::open_in(Arc::new(DirStorage::new(root.clone())), &id).unwrap();
         assert_eq!(run.population().state_bytes(), reference(4));
@@ -1359,7 +1480,7 @@ mod tests {
 
     #[test]
     fn in_memory_runs_work() {
-        let mut run = Run::create_in_memory(config()).unwrap();
+        let mut run = Run::new(config()).unwrap();
         let f = fitness(run.population());
         run.evolve(&f).unwrap();
         assert_eq!(run.population().state_bytes(), reference(1));

@@ -58,7 +58,7 @@ fn main() -> ExitCode {
         }
     }
     let Some(root) = root.or_else(Project::default_root) else {
-        return usage_error("no home folder found to keep runs in; choose one with --root");
+        return usage_error("no home folder found to keep projects in; choose one with --root");
     };
     let root_shown = root.display().to_string();
     let socket_name = socket_name.unwrap_or_else(socket::default_socket);

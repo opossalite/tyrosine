@@ -22,7 +22,7 @@ fn grown_run() -> Run {
         seed: 17,
         neat: NeatConfig::default(),
     };
-    let mut run = Run::create_in_memory(config).unwrap();
+    let mut run = Run::new(config).unwrap();
     for g in 0..25 {
         let fitness: Vec<f64> = (0..SIZE).map(|i| ((i * 31 + g * 7) % 53) as f64).collect();
         run.evolve(&fitness).unwrap();
@@ -54,7 +54,7 @@ fn activation_is_identical_for_every_thread_count() {
     let rows = rows();
     // The reference: each network on its own, on this thread.
     let reference: Vec<Vec<f64>> = (0..SIZE)
-        .map(|i| run.network(i).unwrap().activate(&rows[i]).unwrap())
+        .map(|i| run.network(i).unwrap().activate(&rows[i]))
         .collect();
     assert!(
         reference
@@ -64,26 +64,21 @@ fn activation_is_identical_for_every_thread_count() {
     );
 
     let flat_inputs: Vec<f64> = rows.iter().flatten().copied().collect();
-    let positions = [250, 3, 3, 299, 0, 128, 77];
-    let subset_rows: Vec<Vec<f64>> = positions.iter().map(|&p| rows[p].clone()).collect();
 
     for threads in [1, 2, 3, 8, 32] {
-        let (batch, flat, subset) = with_threads(threads, || {
-            let batch = run.activate(&rows).unwrap();
+        let (batch, flat) = with_threads(threads, || {
+            let batch = run.activate_all(&rows).unwrap();
             let mut flat = vec![0.0; SIZE * OUTPUTS];
-            run.activate_flat(&flat_inputs, &mut flat).unwrap();
-            let subset = run.activate_subset(&positions, &subset_rows).unwrap();
-            (batch, flat, subset)
+            run.activate_all_flat(&flat_inputs, &mut flat).unwrap();
+            (batch, flat)
         });
         // Bit-identical, not just close.
-        assert_eq!(batch, reference, "activate, {threads} threads");
+        assert_eq!(batch, reference, "activate_all, {threads} threads");
         assert_eq!(
             flat,
             reference.iter().flatten().copied().collect::<Vec<_>>(),
-            "activate_flat, {threads} threads"
+            "activate_all_flat, {threads} threads"
         );
-        let expected: Vec<Vec<f64>> = positions.iter().map(|&p| reference[p].clone()).collect();
-        assert_eq!(subset, expected, "activate_subset, {threads} threads");
     }
 }
 
@@ -101,23 +96,8 @@ fn errors_do_not_depend_on_the_thread_count() {
         row: Some(40),
     });
     for threads in [1, 2, 8, 32] {
-        let result = with_threads(threads, || run.activate(&bad));
+        let result = with_threads(threads, || run.activate_all(&bad));
         assert_eq!(result, expected, "{threads} threads");
-    }
-
-    // The same for positions.
-    let positions = [1, 2, SIZE, SIZE + 5, 3];
-    let rows: Vec<Vec<f64>> = vec![vec![0.0; INPUTS]; positions.len()];
-    for threads in [1, 8] {
-        let result = with_threads(threads, || run.activate_subset(&positions, &rows));
-        assert_eq!(
-            result,
-            Err(TyrosineError::PositionOutOfRange {
-                position: SIZE,
-                size: SIZE
-            }),
-            "{threads} threads"
-        );
     }
 }
 
@@ -131,7 +111,7 @@ fn evolution_is_unaffected_by_parallel_activation() {
             let rows = rows();
             for _ in 0..5 {
                 let fitness: Vec<f64> = run
-                    .activate(&rows)
+                    .activate_all(&rows)
                     .unwrap()
                     .iter()
                     .map(|o| o[0] - o[1] + 0.5 * o[2])

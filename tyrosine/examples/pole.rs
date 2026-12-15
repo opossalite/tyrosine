@@ -11,12 +11,12 @@
 //! without velocities needs memory, and with it recurrent connections.
 //!
 //! Every individual gets its own cart, and all carts advance together: each time step is
-//! one call to [`Run::activate_flat`]. Fitness is the number of time steps both poles stay
+//! one call to [`Run::activate_all_flat`]. Fitness is the number of time steps both poles stay
 //! up. The paper requires 100 000 steps; to keep the example quick the default is fewer.
 //!
 //! Run with `cargo run --release --example pole [seed] [steps]`.
 
-use tyrosine::{NeatConfig, Run, RunConfig};
+use tyrosine::{Run, RunConfig};
 
 const POPULATION: usize = 150;
 const MAX_GENERATIONS: u64 = 200;
@@ -120,7 +120,7 @@ fn evaluate(run: &Run, max_steps: u32) -> Vec<u32> {
             row.copy_from_slice(&inputs(state));
         }
         // One call moves every cart: row `i` goes to individual `i`.
-        run.activate_flat(&flat_inputs, &mut outputs)
+        run.activate_all_flat(&flat_inputs, &mut outputs)
             .expect("sizes match");
         for i in 0..POPULATION {
             if alive[i] {
@@ -140,14 +140,8 @@ fn main() {
         .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_STEPS);
-    let config = RunConfig {
-        num_inputs: 6,
-        num_outputs: 1,
-        population_size: POPULATION,
-        seed,
-        neat: NeatConfig::default(),
-    };
-    let mut run = Run::create_in_memory(config).expect("valid configuration");
+    let config = RunConfig::new(6, 1).population(POPULATION).seed(seed);
+    let mut run = Run::new(config).expect("valid configuration");
 
     for _ in 0..MAX_GENERATIONS {
         let steps = evaluate(&run, max_steps);

@@ -6,7 +6,7 @@
 //!
 //! Run with `cargo run --release --example xor [seed]`.
 
-use tyrosine::{NeatConfig, Run, RunConfig};
+use tyrosine::{Run, RunConfig};
 
 const CASES: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
@@ -23,7 +23,7 @@ fn evaluate(run: &Run) -> (Vec<f64>, Vec<bool>) {
     let mut correct = [true; POPULATION];
     for (input, target) in CASES {
         // One input row per individual: here they all get the same input.
-        let outputs = run.activate(&vec![input.to_vec(); POPULATION]).unwrap();
+        let outputs = run.activate_all(&vec![input.to_vec(); POPULATION]).unwrap();
         for (i, output) in outputs.iter().enumerate() {
             error[i] += (output[0] - target).abs();
             correct[i] &= (output[0] > 0.5) == (target > 0.5);
@@ -40,14 +40,8 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let config = RunConfig {
-        num_inputs: 2,
-        num_outputs: 1,
-        population_size: POPULATION,
-        seed,
-        neat: NeatConfig::default(),
-    };
-    let mut run = Run::create_in_memory(config).expect("valid configuration");
+    let config = RunConfig::new(2, 1).population(POPULATION).seed(seed);
+    let mut run = Run::new(config).expect("valid configuration");
 
     for _ in 0..300 {
         let (fitness, correct) = evaluate(&run);

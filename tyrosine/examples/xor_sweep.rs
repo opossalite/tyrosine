@@ -9,7 +9,7 @@
 //! Reference at the time of writing (seeds 200..400, limit 100): 97% solved, median
 //! generation about 44; all solved within 300 generations.
 
-use tyrosine::{NeatConfig, Run, RunConfig};
+use tyrosine::{Run, RunConfig};
 
 const CASES: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
@@ -24,7 +24,7 @@ fn evaluate(run: &Run) -> (Vec<f64>, bool) {
     let mut error = [0.0; POPULATION];
     let mut correct = [true; POPULATION];
     for (input, target) in CASES {
-        let outputs = run.activate(&vec![input.to_vec(); POPULATION]).unwrap();
+        let outputs = run.activate_all(&vec![input.to_vec(); POPULATION]).unwrap();
         for (i, output) in outputs.iter().enumerate() {
             error[i] += (output[0] - target).abs();
             correct[i] &= (output[0] > 0.5) == (target > 0.5);
@@ -35,14 +35,8 @@ fn evaluate(run: &Run) -> (Vec<f64>, bool) {
 }
 
 fn solve(seed: u64, limit: u64) -> Option<u64> {
-    let config = RunConfig {
-        num_inputs: 2,
-        num_outputs: 1,
-        population_size: POPULATION,
-        seed,
-        neat: NeatConfig::default(),
-    };
-    let mut run = Run::create_in_memory(config).unwrap();
+    let config = RunConfig::new(2, 1).population(POPULATION).seed(seed);
+    let mut run = Run::new(config).unwrap();
     while run.generation() <= limit {
         let (fitness, solved) = evaluate(&run);
         if solved {

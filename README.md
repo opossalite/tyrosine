@@ -25,40 +25,38 @@ The **[user guide](https://github.com/opossalite/tyrosine/blob/master/docs/USER_
 the evolution loop, settings, projects and saving and resuming runs, where the files are kept and how
 to manage them, and the server protocol for writing a client.
 
-A taste of the Rust library. You activate the networks and score them; Tyrosine breeds
-the next generation:
+A taste of the Rust library. You score the networks; Tyrosine breeds the next
+generation:
 
 ```rust
-use tyrosine::{NeatConfig, Project, Run, RunConfig, TyrosineError};
+use tyrosine::{GenerationReport, Network, Project, Run, RunConfig, TyrosineError};
 
 fn main() -> Result<(), TyrosineError> {
     // A project is the folder where your runs are saved (created if missing).
     let project: Project = Project::open_or_create("my-project")?;
 
-    // What this run is: the networks' shape, the population size and the seed.
-    let config: RunConfig = RunConfig {
-        num_inputs: 2,
-        num_outputs: 1,
-        population_size: 150,
-        seed: 42,
-        // How evolution behaves (mutation rates, species, ...): the defaults are a good start.
-        neat: NeatConfig::default(),
-    };
+    // What to evolve: networks with 2 inputs and 1 output, 150 of them, from seed 42.
+    let config: RunConfig = RunConfig::new(2, 1).population(150).seed(42);
 
-    // Create a new run in the project. Tyrosine gives it an ID ("000001" for the first
-    // run); keep the ID, because it is how you resume the run later.
+    // Create a new run. Tyrosine gives it an ID ("000001" for the first run);
+    // keep the ID, because it is how you resume the run later.
     let mut run: Run = project.create_run(config)?;
     let id: String = run.id().to_owned();
 
-    let inputs: Vec<Vec<f64>> = vec![vec![1.0, 0.0]; 150]; // one row per individual
-    let outputs: Vec<Vec<f64>> = run.activate(&inputs)?;
-    let fitness: Vec<f64> = outputs.iter().map(|row: &Vec<f64>| row[0]).collect();
-    run.evolve(&fitness)?; // saves this generation and breeds the next
+    for _ in 0..10 {
+        // Score every network (higher is better). Tyrosine saves the generation,
+        // then breeds the next one from the best networks.
+        let report: GenerationReport = run.evolve_with(|network: &Network| {
+            let outputs: Vec<f64> = network.activate(&[1.0, 0.0]);
+            outputs[0] // here: the closer the output is to 1, the better
+        })?;
+        println!("generation {}: best {:.3}", report.generation, report.best_fitness);
+    }
     drop(run); // done for now (or the program ends, or even crashes)
 
     // Later, even from another program: resume the run from the same project, by its ID.
     let run: Run = project.open_run(&id)?;
-    println!("run {id} continues at generation {}", run.generation()); // generation 1
+    println!("run {id} continues at generation {}", run.generation()); // generation 10
     Ok(())
 }
 ```

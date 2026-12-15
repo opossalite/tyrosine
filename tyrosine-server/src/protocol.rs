@@ -13,7 +13,7 @@
 //! `{"Ok": ...}` or `{"Err": ...}`. So a request to activate looks like this, as JSON:
 //!
 //! ```text
-//! {"Request": {"id": 7, "op": {"Activate": {"inputs": [0.0, 1.0, ...]}}}}
+//! {"Request": {"id": 7, "op": {"ActivateAll": {"inputs": [0.0, 1.0, ...]}}}}
 //! ```
 //!
 //! # A session
@@ -101,10 +101,10 @@ pub enum Op {
     ListProjects,
 
     // --- Session ---
-    /// Create a run in a project, and open it. Every evaluated generation is saved.
-    /// → `Reply::RunId`
+    /// Create a run in a project, and open it. The project is created if there is none.
+    /// Every evaluated generation is saved. → `Reply::RunId`
     CreateRun {
-        /// The project's name. It must exist (see `CreateProject`).
+        /// The project's name: 1 to 64 ASCII letters, digits, `-` or `_`.
         project: String,
         /// The configuration of the run.
         config: RunConfig,
@@ -137,18 +137,17 @@ pub enum Op {
     CloseRun,
 
     // --- Primary workflow (needs an open run) ---
-    /// Activate every individual once. `inputs` is row-major, one row of `num_inputs`
-    /// values per individual. → `Reply::Outputs`
-    Activate {
+    /// Activate every network once. `inputs` is row-major, one row of `num_inputs`
+    /// values per individual. → `Reply::Outputs` with `population_size` rows
+    ActivateAll {
         /// `population_size × num_inputs` values.
         inputs: Vec<f64>,
     },
-    /// Activate some individuals: row `j` of `inputs` goes to the individual at
-    /// `positions[j]`. → `Reply::Outputs`
-    ActivateSubset {
-        /// The population positions to activate.
-        positions: Vec<u64>,
-        /// `positions.len() × num_inputs` values, row-major.
+    /// Activate one network. → `Reply::Outputs` with one row
+    Activate {
+        /// The individual's position in the population.
+        position: u64,
+        /// `num_inputs` values.
         inputs: Vec<f64>,
     },
     /// Record the fitness of the current generation and evolve the next. → `Reply::Done`
@@ -158,7 +157,7 @@ pub enum Op {
     },
     /// Record the fitness of the current generation without evolving, and close the
     /// run. It can be opened again later. → `Reply::Done`
-    FinalizeGeneration {
+    Finish {
         /// One finite value per individual.
         fitness: Vec<f64>,
     },

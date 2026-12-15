@@ -16,12 +16,12 @@
 
 use std::process::ExitCode;
 
-use tyrosine::{Project, Run, RunConfig, TyrosineError};
+use tyrosine::{Network, Project, Run, RunConfig, TyrosineError};
 
 /// The project: a folder holding this program's runs, here next to the program.
 ///
 /// To keep it in Tyrosine's default location instead, where `tyrosine-server` sees it
-/// too, use `Project::default_path("xor")?` as the folder.
+/// too, use `Project::named("xor")` in place of `Project::open_or_create(PROJECT)`.
 const PROJECT: &str = "xor-project";
 /// How many generations one invocation evolves at most.
 const GENERATIONS_PER_SESSION: u64 = 200;
@@ -63,48 +63,35 @@ fn main() -> ExitCode {
     }
 }
 
-/// Evaluate and evolve until a network solves XOR, or for a limited number of
-/// generations.
+/// Evolve until a network solves XOR, or for a limited number of generations.
 fn evolve(mut run: Run) -> Result<(), TyrosineError> {
     println!("run {} (saved in {PROJECT}/runs/{})", run.id(), run.id());
-    let size = run.info().config.population_size;
     for _ in 0..GENERATIONS_PER_SESSION {
-        // Evaluate the whole population: one row of inputs per individual, per case.
-        let mut error = vec![0.0; size];
-        let mut correct = vec![true; size];
-        for (inputs, target) in XOR {
-            let outputs = run.activate(&vec![inputs.to_vec(); size])?;
-            for (i, out) in outputs.iter().enumerate() {
-                error[i] += (out[0] - target).abs();
-                correct[i] &= (out[0] > 0.5) == (target > 0.5);
-            }
-        }
-        let fitness: Vec<f64> = error.iter().map(|e| (4.0 - e) * (4.0 - e)).collect();
-        let generation = run.generation();
+        // Score each network on the four XOR cases (higher is better). Tyrosine saves
+        // the generation with its scores, then breeds the next one.
+        let report = run.evolve_with(|network: &Network| {
+            let error: f64 = XOR
+                .iter()
+                .map(|(inputs, target)| (network.activate(inputs)[0] - target).abs())
+                .sum();
+            (4.0 - error) * (4.0 - error)
+        })?;
 
-        if let Some(winner) = correct.iter().position(|&c| c) {
-            // Save the fitness of this last generation without evolving a new one. The run
-            // stays resumable.
-            run.finalize_generation(&fitness)?;
-            let genome = run.genome(winner)?;
-            std::fs::write("winner.dot", genome.to_dot()).expect("can write winner.dot");
+        if solves_xor(&report.best) {
+            std::fs::write("winner.dot", report.best.to_dot()).expect("can write winner.dot");
             println!(
-                "solved in generation {generation} by individual {} ({} connections); \
-                 its network is in winner.dot (render with `dot -Tpng winner.dot -o winner.png`)",
-                run.individual(winner)?.id,
-                genome.connections.iter().filter(|c| c.enabled).count(),
+                "solved in generation {}; the network is in winner.dot \
+                 (render with `dot -Tpng winner.dot -o winner.png`)",
+                report.generation
             );
             return Ok(());
         }
-        if generation.is_multiple_of(10) {
-            let best = fitness.iter().copied().fold(f64::MIN, f64::max);
+        if report.generation.is_multiple_of(10) {
             println!(
-                "generation {generation:4}: best fitness {best:6.3}, {} species",
-                run.info().num_species
+                "generation {:4}: best fitness {:6.3}, {} species",
+                report.generation, report.best_fitness, report.num_species
             );
         }
-        // Saves this generation (with its fitness), then breeds the next one.
-        run.evolve(&fitness)?;
     }
     println!(
         "not solved yet; continue with `cargo run --release -- resume {}`",
@@ -138,4 +125,10 @@ fn list(project: &Project) -> Result<(), TyrosineError> {
         }
     }
     Ok(())
+}
+
+/// Whether the network gets all four cases right.
+fn solves_xor(network: &Network) -> bool {
+    XOR.iter()
+        .all(|(inputs, target)| (network.activate(inputs)[0] > 0.5) == (*target > 0.5))
 }

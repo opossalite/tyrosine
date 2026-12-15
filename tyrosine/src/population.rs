@@ -191,7 +191,7 @@ impl Population {
         position: usize,
         inputs: &[f64],
     ) -> Result<Vec<f64>, TyrosineError> {
-        self.network(position)?.activate(inputs)
+        self.network(position)?.try_activate(inputs)
     }
 
     /// Evolve to the next generation, given one finite fitness value per individual in

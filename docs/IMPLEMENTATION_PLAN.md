@@ -638,6 +638,14 @@ numbers differ, so the connection counts are not exactly equal.)
   (`Project::default_root`), and the protocol gained project operations in place
   (version 1). Project names are checked, so clients still cannot reach paths outside
   the root.
+- **Simpler interface** (approved by the maintainer; [`INTERFACES.md`](INTERFACES.md)
+  §1.1): `RunConfig::new(2, 1).population(150).seed(1)`, `Run::new` (was
+  `create_in_memory`), `Run::finish` (was `finalize_generation`), `Project::named`,
+  `Network::activate` returning outputs directly (`try_activate` for the `Result`),
+  `CreateRun` on the server creating its project, `Run::evolve_with` (score each
+  network with a closure, get a `GenerationReport`), and `activate_all` /
+  `activate(position, …)` replacing `activate` / `activate_subset` (also on the
+  server). Results are unchanged.
 
 ### Future goals (after Phase 8)
 - **G1 Recurrent networks** (Q3, absorbs F6 and D15). An opt-in

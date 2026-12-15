@@ -94,44 +94,78 @@ it is slower.
 ### 2.2 A first run
 
 ```rust
-use tyrosine::{NeatConfig, Project, Run, RunConfig, TyrosineError};
+use tyrosine::{GenerationReport, Network, Project, Run, RunConfig, TyrosineError};
+
+const XOR: [([f64; 2], f64); 4] =
+    [([0.0, 0.0], 0.0), ([0.0, 1.0], 1.0), ([1.0, 0.0], 1.0), ([1.0, 1.0], 0.0)];
 
 fn main() -> Result<(), TyrosineError> {
     // The project: the folder where runs are saved (created if missing). See 2.4.
     let project: Project = Project::open_or_create("my-project")?;
 
-    // What this run is: the networks' shape, the population size and the seed.
-    let config: RunConfig = RunConfig {
-        num_inputs: 2,
-        num_outputs: 1,
-        population_size: 150,
-        seed: 1,
-        // How evolution behaves: the defaults are a good start (see 2.3).
-        neat: NeatConfig::default(),
-    };
+    // What to evolve: networks with 2 inputs and 1 output, 150 of them, from seed 1.
+    // Everything else keeps its default (see 2.3).
+    let config: RunConfig = RunConfig::new(2, 1).population(150).seed(1);
+
     // A new run in the project. Every generation is saved as soon as it is evolved.
     let mut run: Run = project.create_run(config)?;
     println!("run ID: {}", run.id()); // "000001": keep it to resume the run later
 
-    for _ in 0..100 {
-        // One row of inputs per individual, in position order.
-        let inputs: Vec<Vec<f64>> = vec![vec![1.0, 0.0]; 150];
-        let outputs: Vec<Vec<f64>> = run.activate(&inputs)?;
-        // One fitness per individual, in the same order. Here: "output close to 1".
-        let fitness: Vec<f64> = outputs.iter().map(|row: &Vec<f64>| row[0]).collect();
-        run.evolve(&fitness)?; // saves this generation and breeds the next
+    for _ in 0..300 {
+        // Score every network: how close it gets to XOR on the four cases (higher is
+        // better). Tyrosine saves the generation, then breeds the next one.
+        let report: GenerationReport = run.evolve_with(|network: &Network| {
+            let error: f64 = XOR
+                .iter()
+                .map(|(inputs, target)| (network.activate(inputs)[0] - target).abs())
+                .sum();
+            4.0 - error
+        })?;
+        println!("generation {}: best {:.3}", report.generation, report.best_fitness);
+
+        if report.best_fitness > 3.9 {
+            // report.best is a copy of the best network, to use or to draw.
+            std::fs::write("winner.dot", report.best.to_dot()).expect("can write winner.dot");
+            break;
+        }
     }
     Ok(())
 }
 ```
 
-Other ways to activate:
+`evolve_with` calls your function once per network, in order, then evolves with the
+values it returned. It returns a `GenerationReport` on the generation it scored:
+`generation`, `best_fitness`, `mean_fitness`, `num_species` and `best` (the network).
+The results are exactly the same as scoring the networks yourself (below).
 
-- `run.activate_flat(&inputs, &mut outputs)`: the same with flat, preallocated buffers
-  (`population_size × num_inputs` in, `population_size × num_outputs` out). The fastest.
-- `run.activate_subset(&positions, &inputs)`: only some individuals.
-- `run.network(position)?.clone()`: a standalone copy of one network, to keep or to use
-  from another thread. Activate it with `network.activate(&inputs)`.
+A `Network` is a standalone value: `network.activate(&inputs)` gives its outputs, and
+`network.to_dot()` draws it for [Graphviz](https://graphviz.org)
+(`dot -Tpng winner.dot -o winner.png`). `activate` panics if `inputs` has the wrong
+length, like indexing past the end of a slice; `network.try_activate(&inputs)` returns
+an error instead.
+
+**Scoring the networks yourself.** When networks can't be scored one at a time (they
+play against each other, or a simulation steps them all together), activate them
+yourself and hand Tyrosine the fitness values:
+
+- `run.activate_all(&inputs)`: every network at once, one row of inputs per network, in
+  position order (positions are `0..population_size`). With the `parallel` feature,
+  this runs on all cores.
+- `run.activate_all_flat(&inputs, &mut outputs)`: the same with flat, preallocated
+  buffers (`population_size × num_inputs` in, `population_size × num_outputs` out). The
+  fastest.
+- `run.activate(position, &inputs)`: one network.
+- `run.network(position)?`: a copy of one network, to keep or to use from another
+  thread.
+- `run.evolve(&fitness)?`: one fitness value per network, in position order. It saves
+  the generation and breeds the next.
+
+```rust
+let inputs: Vec<Vec<f64>> = vec![vec![1.0, 0.0]; 150];   // one row per network
+let outputs: Vec<Vec<f64>> = run.activate_all(&inputs)?;
+let fitness: Vec<f64> = outputs.iter().map(|row| row[0]).collect();
+run.evolve(&fitness)?;
+```
 
 ### 2.3 Settings
 
@@ -143,16 +177,23 @@ A run is described by two types:
   original.
 - **`NeatConfig`** (the `neat` field) is *how evolution behaves*: the algorithm's
   tuning, such as mutation rates, how species form and how stagnant species are culled.
-  The defaults follow the NEAT papers and are a good start; most programs use
-  `NeatConfig::default()`. Change only what you need:
+  The defaults follow the NEAT papers and are a good start.
+
+`RunConfig::new(num_inputs, num_outputs)` starts from the defaults: a population of
+150, seed 0 and the default `NeatConfig`. Chain what you want to change:
 
 ```rust
-let neat = NeatConfig {
-    add_node_rate: 0.05,
-    target_species: Some(10),
-    ..NeatConfig::default()
-};
+let config = RunConfig::new(2, 1)
+    .population(300)
+    .seed(7)
+    .neat(NeatConfig {
+        add_node_rate: 0.05,      // change only what you need...
+        target_species: Some(10),
+        ..NeatConfig::default()   // ...and keep the defaults for the rest
+    });
 ```
+
+`RunConfig` is also a plain struct with public fields, if you prefer to write it out.
 
 Every setting is documented on
 [`NeatConfig`](https://docs.rs/tyrosine/latest/tyrosine/struct.NeatConfig.html). The
@@ -193,20 +234,20 @@ settings, so changing the file or Tyrosine's defaults never affects an existing 
 
 A **project** is a folder of runs. You choose where it is, in one of two ways:
 
+- **A named project in Tyrosine's default location**: `Project::named("xor")?` opens
+  the folder `projects/xor` inside Tyrosine's data folder (the table in
+  [section 3.2](#32-start-it)), creating it if needed. This is where `tyrosine-server`
+  keeps its projects, so a project made this way can also be used through the server,
+  and the other way round. Names are 1 to 64 letters, digits, `-` or `_`.
 - **Any folder you name**: `Project::open_or_create("experiments/xor")?`. Relative paths
   are relative to where your program runs.
-- **A named project in Tyrosine's default location**: `Project::default_path("xor")?`
-  gives the folder `projects/xor` inside Tyrosine's data folder (the table in
-  [section 3.2](#32-start-it)). This is where `tyrosine-server` keeps its projects, so a
-  project made this way can also be used through the server, and vice versa. Names are
-  1 to 64 letters, digits, `-` or `_`.
 
 ```rust
-let path = Project::default_path("xor")?;           // or any folder: "experiments/xor"
-let project: Project = Project::open_or_create(path)?;
+let project: Project = Project::named("xor")?;   // or: Project::open_or_create("experiments/xor")?
 ```
 
-There are three ways to get a project, depending on what you expect to find:
+For a folder you name, there are three ways to get the project, depending on what you
+expect to find:
 
 | Call | If the project exists | If it does not |
 |---|---|---|
@@ -226,8 +267,10 @@ Inside a project:
   evaluating is lost (it is recomputed).
 - **Resume**: `project.open_run("000001")?` continues where the run stopped, from this
   program or any other.
-- **Finish cleanly**: `run.finalize_generation(&fitness)?` saves the last generation's
-  fitness without breeding another, and ends the session. The run can still be
+- **Finish cleanly**: `run.finish(&fitness)?`, in place of `evolve` for the last
+  generation, saves that generation's fitness without breeding another, and ends the
+  session. (Just dropping the run is safe too; it only loses the fitness of the
+  generation in progress.) The run can still be
   reopened and continued.
 - **Fork**: `project.fork_run("000001", 30)?` starts a new run from generation 30 of
   run 000001, for example to try a different fitness function from that point. The
@@ -236,8 +279,8 @@ Inside a project:
 - A run can be open in only one place at a time. Opening it twice (in one program or
   two) gives the error `RunBusy`.
 
-`Run::create_in_memory(config)` makes a run that belongs to no project and saves
-nothing: it is gone when your program ends. Use it for tests and quick experiments.
+`Run::new(config)` makes a run that belongs to no project and saves nothing: it is gone
+when your program ends. Use it for tests and quick experiments.
 
 ### 2.5 Looking at runs
 
@@ -325,7 +368,7 @@ the root is Tyrosine's default location, your system's folder for application da
 
 To keep them somewhere else, for example on a bigger disk, pass `--root`:
 `tyrosine-server --root ~/experiments/tyrosine`. Use the same folder every time to see
-the same projects. Rust programs that use the library with `Project::default_path` see
+the same projects. Rust programs that use the library with `Project::named` see
 the same projects as a server started without `--root`.
 
 | Option | Meaning |
@@ -374,24 +417,36 @@ pip install msgpack
 from tyrosine_client import Client
 
 with Client() as tyrosine:                    # connects on the default socket
-    project = tyrosine.open_or_create_project("my-project")
-    run_id = tyrosine.create_run(project, num_inputs=2, num_outputs=1,
-                                 population_size=150, seed=1,
-                                 neat={"add_node_rate": 0.05})  # optional settings
+    # The project is created with its first run. population_size (150), seed (0)
+    # and neat (NEAT settings by name, e.g. neat={"add_node_rate": 0.05}) are optional.
+    run_id = tyrosine.create_run("my-project", num_inputs=2, num_outputs=1, seed=1)
     print("run", run_id)                      # "000001": keep it to resume the run
-    for generation in range(100):
-        outputs = tyrosine.activate([[1.0, 0.0]] * 150)   # one row per individual
-        fitness = [out[0] for out in outputs]             # one value per individual
-        tyrosine.evolve(fitness)
+    cases = [([0, 0], 0), ([0, 1], 1), ([1, 0], 1), ([1, 1], 0)]   # XOR
+
+    def score(outputs):         # one network: outputs[k] is its answer to cases[k]
+        return 4 - sum(abs(out[0] - target) for out, (_, target) in zip(outputs, cases))
+
+    for generation in range(300):
+        report = tyrosine.evolve_with([inputs for inputs, _ in cases], score)
+        print(report["generation"], report["best_fitness"])
+        if report["best_fitness"] > 3.9:
+            break
 
 # Later, from any program: resume the run by its project and ID.
 with Client() as tyrosine:
     tyrosine.open_run("my-project", run_id)
 ```
 
+`evolve_with(inputs, score)` tries every network on each row of `inputs` (one server
+call per row, so it stays fast), calls `score` once per network with its outputs, and
+evolves. It returns a dict with `generation`, `best_fitness`, `mean_fitness`,
+`num_species`, `best_outputs` and `best_genome`. When every network needs different
+inputs, use `activate_all(rows)` (one row per network) or `activate(position, row)`
+(one network), then `evolve(fitness)`.
+
 The client has a method for every operation: `create_project`, `list_projects`,
-`create_run_in_memory`, `open_run`, `fork_run`, `close_run`, `activate_subset`,
-`finalize_generation`, `info`, `individuals`, `genome`, `species`, `list_runs`,
+`create_run_in_memory`, `open_run`, `fork_run`, `close_run`, `activate_all`,
+`activate`, `evolve`, `finish`, `info`, `individuals`, `genome`, `species`, `list_runs`,
 `list_generations`, `generation` and `lineage`. Failures raise `ServerError`, whose
 `code` names the problem (see [section 5.5](#55-errors)).
 
@@ -412,7 +467,7 @@ complete client.
 Each connection is a **session**:
 
 - A session has at most one open run. `CreateRun`, `CreateRunInMemory`, `OpenRun` and
-  `ForkRun` open one; `CloseRun` and `FinalizeGeneration` close it. Project operations
+  `ForkRun` open one; `CloseRun` and `Finish` close it. Project operations
   and reading saved runs work with or without an open run.
 - A run can be open in only one session at a time; others get `run_busy`. Saved history
   can be read by any session at any time.
@@ -460,7 +515,7 @@ opened with the other.
 - Files are [MessagePack](https://msgpack.org). To read them from your own code, use
   `Project` (Rust) or the server's operations for saved runs rather than parsing the files:
   their layout is internal and may gain fields.
-- `working.msgpack` disappears after `FinalizeGeneration`; that is normal.
+- `working.msgpack` disappears after `finish` (`Finish` on the server); that is normal.
 - Files named like `.working.msgpack.tmp-1234-5` are half-written files from an
   interrupted save. They are ignored, and removed the next time the run is opened.
 
@@ -538,17 +593,17 @@ After the handshake, send requests one at a time and wait for each response:
 
 | Operation | Fields | Reply | Needs an open run |
 |---|---|---|---|
-| `CreateProject` | `name` | `"Done"` | no |
+| `CreateProject` | `name` | `"Done"` (rarely needed: `CreateRun` creates its project) | no |
 | `ListProjects` | none | `{"Projects": [name, ...]}` | no |
 | `CreateRun` | `project`, `config` (see below) | `{"RunId": id}` | no; opens it |
 | `CreateRunInMemory` | `config` | `{"RunId": "memory"}` | no; opens it |
 | `OpenRun` | `project`, `id` | `"Done"` | no; opens it |
 | `ForkRun` | `project`, `run`, `generation` | `{"RunId": new id}` | no; opens the new run |
 | `CloseRun` | none | `"Done"` | no |
-| `Activate` | `inputs`: flat list, `population_size × num_inputs` | `{"Outputs": {"rows", "values"}}` | yes |
-| `ActivateSubset` | `positions`, `inputs`: `len(positions) × num_inputs` | `{"Outputs": {"rows", "values"}}` | yes |
+| `ActivateAll` | `inputs`: flat list, `population_size × num_inputs` | `{"Outputs": {"rows", "values"}}` | yes |
+| `Activate` | `position`, `inputs`: `num_inputs` values | `{"Outputs": {"rows": 1, "values"}}` | yes |
 | `Evolve` | `fitness`: one per individual | `"Done"` | yes |
-| `FinalizeGeneration` | `fitness` | `"Done"`; closes the run | yes |
+| `Finish` | `fitness` | `"Done"`; closes the run | yes |
 | `Info` | none | `{"Info": {...}}` | yes |
 | `Individuals` | none | `{"Individuals": [...]}` | yes |
 | `Individual` | `position` | `{"Individual": {...}}` | yes |
@@ -559,10 +614,11 @@ After the handshake, send requests one at a time and wait for each response:
 | `Generation` | `project`, `run`, `generation` | `{"Generation": {"summary", "individuals", "genomes", "species"}}` | no |
 | `Lineage` | `project`, `run`, `individual` (an ID) | `{"Lineage": {...}}` | no |
 
-A `project` is a project's name (1 to 64 ASCII letters, digits, `-` or `_`). Projects
-must be created with `CreateProject` before runs can be created in them.
+A `project` is a project's name (1 to 64 ASCII letters, digits, `-` or `_`).
+`CreateRun` creates its project if there is none; the other operations need an
+existing project (`project_not_found` otherwise).
 
-Inputs and outputs are flat and row-major: row `i` is individual `i` (or `positions[i]`).
+Inputs and outputs are flat and row-major: row `i` is the individual at position `i`.
 `Outputs.values` has `rows × num_outputs` numbers.
 
 The `config` of `CreateRun` and `CreateRunInMemory` is a map with `num_inputs`, `num_outputs`,
@@ -621,7 +677,7 @@ Match on `code`; `message` is for people.
 | `unsupported_format` | Application | A saved file is from a newer Tyrosine. |
 | `persistence` | Application | Saving or reading failed (disk full, permissions). See below. |
 
-For a `persistence` error on `Evolve` or `FinalizeGeneration`, `committed` says what
+For a `persistence` error on `Evolve` or `Finish`, `committed` says what
 happened. `true`: the generation **was** saved and the run moved on; do not send the
 same fitness again. `false`: nothing changed; you may retry.
 

@@ -19,7 +19,7 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
-use tyrosine::{NeatConfig, RunConfig};
+use tyrosine::RunConfig;
 use tyrosine_server::protocol::{
     ClientMessage, ErrorPayload, FrameError, Op, PROTOCOL_VERSION, Reply, ServerMessage, decode,
     encode, read_frame, write_frame,
@@ -118,21 +118,8 @@ impl<S: Read + Write> Client<S> {
 }
 
 fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError> {
-    let config = RunConfig {
-        num_inputs: 2,
-        num_outputs: 1,
-        population_size: POPULATION,
-        seed: 1,
-        neat: NeatConfig::default(),
-    };
-    // Runs live in projects. Create ours the first time; afterwards it already exists.
-    match client.call(Op::CreateProject {
-        name: PROJECT.into(),
-    }) {
-        Ok(_) => println!("created project {PROJECT}"),
-        Err(ClientError::Server(e)) if e.code == "project_exists" => {}
-        Err(e) => return Err(e),
-    }
+    let config = RunConfig::new(2, 1).population(POPULATION).seed(1);
+    // Runs live in projects; the server creates ours with its first run.
     let Reply::RunId(run_id) = client.call(Op::CreateRun {
         project: PROJECT.into(),
         config,
@@ -149,7 +136,8 @@ fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError
         for (inputs, target) in XOR {
             // One row per individual, flattened (row-major).
             let flat: Vec<f64> = inputs.repeat(POPULATION);
-            let Reply::Outputs { values, .. } = client.call(Op::Activate { inputs: flat })? else {
+            let Reply::Outputs { values, .. } = client.call(Op::ActivateAll { inputs: flat })?
+            else {
                 unreachable!("Activate answers with Outputs")
             };
             for (i, out) in values.iter().enumerate() {
@@ -163,7 +151,7 @@ fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError
         };
         if correct.contains(&true) {
             // Save this last generation and close the run; it can be reopened later.
-            client.call(Op::FinalizeGeneration { fitness })?;
+            client.call(Op::Finish { fitness })?;
             println!("XOR solved in generation {}", info.generation);
             show_history(client, &run_id)?;
             return Ok(true);

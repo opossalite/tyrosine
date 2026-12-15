@@ -40,7 +40,7 @@ fn config(seed: u64) -> RunConfig {
 
 fn fitness(run: &Run) -> Vec<f64> {
     let inputs: Vec<Vec<f64>> = (0..SIZE).map(|i| vec![i as f64 * 0.1, 0.5]).collect();
-    run.activate(&inputs)
+    run.activate_all(&inputs)
         .unwrap()
         .iter()
         .enumerate()

@@ -33,28 +33,21 @@ use crate::views::{GenerationSummary, GenomeView, IndividualView, SpeciesView};
 
 /// A folder that holds runs: where runs are created, resumed, forked and looked at.
 ///
-/// A project is any folder with a `runs/` subfolder. Choose its location yourself with
-/// [`Project::create`], [`Project::open`] or [`Project::open_or_create`], or keep it in
-/// Tyrosine's default location, shared with `tyrosine-server`, with
-/// [`Project::default_path`]:
+/// A project is any folder with a `runs/` subfolder. Keep it in Tyrosine's default
+/// location, shared with `tyrosine-server`, with [`Project::named`], or choose the
+/// folder yourself with [`Project::open_or_create`] ([`Project::create`] and
+/// [`Project::open`] are the strict forms):
 ///
 /// ```no_run
-/// use tyrosine::{NeatConfig, Project, Run, RunConfig};
+/// use tyrosine::{Project, Run, RunConfig};
 ///
 /// # fn main() -> Result<(), tyrosine::TyrosineError> {
-/// // A folder you choose...
-/// let project: Project = Project::open_or_create("experiments/xor")?;
-/// // ...or a named project in the default location, which the server sees too.
-/// let shared: Project = Project::open_or_create(Project::default_path("xor")?)?;
+/// // A named project in the default location, which the server sees too...
+/// let project: Project = Project::named("xor")?;
+/// // ...or a folder you choose.
+/// let mine: Project = Project::open_or_create("experiments/xor")?;
 ///
-/// let config = RunConfig {
-///     num_inputs: 2,
-///     num_outputs: 1,
-///     population_size: 150,
-///     seed: 1,
-///     neat: NeatConfig::default(),
-/// };
-/// let run: Run = project.create_run(config)?; // ID "000001"
+/// let run: Run = project.create_run(RunConfig::new(2, 1))?; // ID "000001"
 /// drop(run);
 /// let run: Run = project.open_run("000001")?; // resumed
 /// # Ok(())
@@ -114,6 +107,18 @@ pub struct Lineage {
 impl Project {
     // --- Finding a project -----------------------------------------------------------
 
+    /// Open the project called `name` in Tyrosine's default location, creating it first
+    /// if there is none. The default location is your system's folder for application
+    /// data (see [`Project::default_root`]); `tyrosine-server` keeps its projects there
+    /// too, so a project made here can also be used through the server, and the other
+    /// way round.
+    ///
+    /// `name` must be 1 to 64 ASCII letters, digits, `-` or `_`. To keep a project in a
+    /// folder of your choice instead, use [`Project::open_or_create`].
+    pub fn named(name: &str) -> Result<Project, TyrosineError> {
+        Project::open_or_create(Project::default_path(name)?)
+    }
+
     /// Create a new project in the folder `path`. The folder may already exist (and may
     /// hold other files), but must not already be a project.
     pub fn create(path: impl Into<PathBuf>) -> Result<Project, TyrosineError> {
@@ -147,70 +152,6 @@ impl Project {
             message: e.to_string(),
         })?;
         Ok(Project::at(path))
-    }
-
-    /// The folder of the project called `name` in Tyrosine's default location, for use
-    /// with [`Project::create`], [`Project::open`] or [`Project::open_or_create`]:
-    /// `<default root>/projects/<name>` (see [`Project::default_root`]). `tyrosine-server`
-    /// keeps its projects there too, unless it is started with another `--root`, so a
-    /// project made here can be used through the server and the other way round.
-    ///
-    /// `name` must be 1 to 64 ASCII letters, digits, `-` or `_`.
-    pub fn default_path(name: &str) -> Result<PathBuf, TyrosineError> {
-        let root = Project::default_root().ok_or_else(|| TyrosineError::Persistence {
-            committed: false,
-            path: String::new(),
-            message: "no home folder found for Tyrosine's default location".into(),
-        })?;
-        Project::path_in_root(root, name)
-    }
-
-    /// The folder of the project called `name` in the Tyrosine root `root`:
-    /// `root/projects/<name>`. A root is a folder of named projects, like the default
-    /// location or a server's `--root`.
-    ///
-    /// `name` must be 1 to 64 ASCII letters, digits, `-` or `_`, so a name can never
-    /// point outside the root.
-    pub fn path_in_root(root: impl AsRef<Path>, name: &str) -> Result<PathBuf, TyrosineError> {
-        if !is_plain_name(name) {
-            return Err(TyrosineError::InvalidProjectName {
-                name: name.to_owned(),
-            });
-        }
-        Ok(root.as_ref().join("projects").join(name))
-    }
-
-    /// The names of the projects in the Tyrosine root `root`, sorted. A root that does
-    /// not exist (yet) has none.
-    pub fn list_in_root(root: impl AsRef<Path>) -> Result<Vec<String>, TyrosineError> {
-        let dir = root.as_ref().join("projects");
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(TyrosineError::Persistence {
-                    committed: false,
-                    path: dir.display().to_string(),
-                    message: e.to_string(),
-                });
-            }
-        };
-        let mut names: Vec<String> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| is_plain_name(name) && is_project(&dir.join(name)))
-            .collect();
-        names.sort();
-        Ok(names)
-    }
-
-    /// Tyrosine's default location: the operating system's folder for application data,
-    /// plus `tyrosine`. That is `$XDG_DATA_HOME/tyrosine` or `~/.local/share/tyrosine` on
-    /// Linux and other Unix systems, `~/Library/Application Support/tyrosine` on macOS,
-    /// and `%LOCALAPPDATA%\tyrosine` on Windows. `None` if the system does not say where
-    /// the home folder is.
-    pub fn default_root() -> Option<PathBuf> {
-        default_root_from(|name| std::env::var_os(name))
     }
 
     fn at(path: PathBuf) -> Project {
@@ -441,6 +382,77 @@ impl Project {
             .collect();
         generations.sort_unstable();
         Ok(generations)
+    }
+}
+
+/// Named projects in a root folder.
+///
+/// A root is a folder of named projects, each in `projects/<name>/`: Tyrosine's default
+/// location, or a `tyrosine-server`'s `--root`. [`Project::named`] covers the common
+/// case; these are for tools that manage many projects.
+impl Project {
+    /// The folder of the project called `name` in Tyrosine's default location:
+    /// `<default root>/projects/<name>` (see [`Project::default_root`]). Most programs
+    /// use [`Project::named`], which opens it. `tyrosine-server`
+    /// keeps its projects there too, unless it is started with another `--root`, so a
+    /// project made here can be used through the server and the other way round.
+    ///
+    /// `name` must be 1 to 64 ASCII letters, digits, `-` or `_`.
+    pub fn default_path(name: &str) -> Result<PathBuf, TyrosineError> {
+        let root = Project::default_root().ok_or_else(|| TyrosineError::Persistence {
+            committed: false,
+            path: String::new(),
+            message: "no home folder found for Tyrosine's default location".into(),
+        })?;
+        Project::path_in_root(root, name)
+    }
+
+    /// The folder of the project called `name` in the Tyrosine root `root`:
+    /// `root/projects/<name>`. A root is a folder of named projects, like the default
+    /// location or a server's `--root`.
+    ///
+    /// `name` must be 1 to 64 ASCII letters, digits, `-` or `_`, so a name can never
+    /// point outside the root.
+    pub fn path_in_root(root: impl AsRef<Path>, name: &str) -> Result<PathBuf, TyrosineError> {
+        if !is_plain_name(name) {
+            return Err(TyrosineError::InvalidProjectName {
+                name: name.to_owned(),
+            });
+        }
+        Ok(root.as_ref().join("projects").join(name))
+    }
+
+    /// The names of the projects in the Tyrosine root `root`, sorted. A root that does
+    /// not exist (yet) has none.
+    pub fn list_in_root(root: impl AsRef<Path>) -> Result<Vec<String>, TyrosineError> {
+        let dir = root.as_ref().join("projects");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(TyrosineError::Persistence {
+                    committed: false,
+                    path: dir.display().to_string(),
+                    message: e.to_string(),
+                });
+            }
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| is_plain_name(name) && is_project(&dir.join(name)))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Tyrosine's default location: the operating system's folder for application data,
+    /// plus `tyrosine`. That is `$XDG_DATA_HOME/tyrosine` or `~/.local/share/tyrosine` on
+    /// Linux and other Unix systems, `~/Library/Application Support/tyrosine` on macOS,
+    /// and `%LOCALAPPDATA%\tyrosine` on Windows. `None` if the system does not say where
+    /// the home folder is.
+    pub fn default_root() -> Option<PathBuf> {
+        default_root_from(|name| std::env::var_os(name))
     }
 }
 

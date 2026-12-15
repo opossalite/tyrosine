@@ -136,17 +136,106 @@ impl Network {
         self.output_slots.len()
     }
 
+    /// The network as a [Graphviz](https://graphviz.org) `digraph`, for drawing with
+    /// `dot -Tsvg` (or `-Tpng`).
+    ///
+    /// Drawn like [`GenomeView::to_dot`](crate::GenomeView::to_dot), but from the
+    /// compiled network: only enabled connections are shown, and hidden nodes are
+    /// numbered in the order they are computed rather than by node ID. The text is the
+    /// same every time for the same network.
+    pub fn to_dot(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::from(
+            "digraph network {\n  rankdir=LR;\n  node [shape=circle, fontname=\"Helvetica\"];\n  edge [fontname=\"Helvetica\", fontsize=10];\n",
+        );
+        let _ = writeln!(out, "  n0 [label=\"bias\", shape=box];");
+        for i in 1..=self.num_inputs {
+            let _ = writeln!(out, "  n{i} [label=\"in {i}\", shape=box];");
+        }
+        let mut hidden = 0;
+        for step in &self.steps {
+            match self.output_slots.iter().position(|&s| s == step.slot) {
+                Some(o) => {
+                    let _ = writeln!(
+                        out,
+                        "  n{} [label=\"out {o}\", shape=doublecircle];",
+                        step.slot
+                    );
+                }
+                None => {
+                    hidden += 1;
+                    let _ = writeln!(out, "  n{} [label=\"h{hidden}\"];", step.slot);
+                }
+            }
+        }
+        let inputs: String = (1..=self.num_inputs).map(|i| format!(" n{i};")).collect();
+        if !inputs.is_empty() {
+            let _ = writeln!(out, "  {{ rank=min;{inputs} }}");
+        }
+        let outputs: String = self
+            .output_slots
+            .iter()
+            .map(|s| format!(" n{s};"))
+            .collect();
+        let _ = writeln!(out, "  {{ rank=max;{outputs} }}");
+        for step in &self.steps {
+            let links = &self.links[step.start as usize..(step.start + step.len) as usize];
+            for &(source, weight) in links {
+                let color = if weight < 0.0 { "#c04020" } else { "#2060c0" };
+                let _ = writeln!(
+                    out,
+                    "  n{source} -> n{} [label=\"{weight:.3}\", color=\"{color}\", fontcolor=\"{color}\"];",
+                    step.slot
+                );
+            }
+        }
+        out.push_str("}\n");
+        out
+    }
+
     /// Compute the outputs for one input vector.
-    pub fn activate(&self, inputs: &[f64]) -> Result<Vec<f64>, TyrosineError> {
+    ///
+    /// ```
+    /// # use tyrosine::{Run, RunConfig};
+    /// let run = Run::new(RunConfig::new(2, 1)).unwrap();
+    /// let network = run.network(0).unwrap();
+    /// let outputs: Vec<f64> = network.activate(&[1.0, 0.0]);
+    /// assert_eq!(outputs.len(), 1);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `inputs` does not have [`num_inputs`](Network::num_inputs) values, like indexing
+    /// a slice out of bounds. [`Network::try_activate`] returns an error instead.
+    pub fn activate(&self, inputs: &[f64]) -> Vec<f64> {
+        self.try_activate(inputs)
+            .unwrap_or_else(|e| panic!("Network::activate: {e}"))
+    }
+
+    /// Like [`Network::activate`], but a wrong number of inputs is an
+    /// [`InputLength`](TyrosineError::InputLength) error instead of a panic.
+    pub fn try_activate(&self, inputs: &[f64]) -> Result<Vec<f64>, TyrosineError> {
         let mut outputs = vec![0.0; self.num_outputs()];
         let mut scratch = Vec::new();
-        self.activate_into(inputs, &mut outputs, &mut scratch)?;
+        self.try_activate_into(inputs, &mut outputs, &mut scratch)?;
         Ok(outputs)
     }
 
     /// Like [`Network::activate`], but writes into `outputs` and reuses `scratch` for the
     /// node values, so repeated calls do not allocate.
-    pub fn activate_into(
+    ///
+    /// # Panics
+    ///
+    /// If `inputs` does not have [`num_inputs`](Network::num_inputs) values or `outputs`
+    /// does not have [`num_outputs`](Network::num_outputs) values.
+    pub fn activate_into(&self, inputs: &[f64], outputs: &mut [f64], scratch: &mut Vec<f64>) {
+        self.try_activate_into(inputs, outputs, scratch)
+            .unwrap_or_else(|e| panic!("Network::activate_into: {e}"));
+    }
+
+    /// The checked form of [`Network::activate_into`].
+    fn try_activate_into(
         &self,
         inputs: &[f64],
         outputs: &mut [f64],
@@ -205,16 +294,16 @@ mod tests {
             ],
         );
         let net = Network::from_genome(&g, Activation::Identity);
-        let out = net.activate(&[0.5, 2.0]).unwrap();
+        let out = net.activate(&[0.5, 2.0]);
         // hidden = 2*2 - 1 = 3; output = 0.5 + 3*3 = 9.5 (the disabled link is ignored)
         assert_eq!(out, vec![9.5]);
     }
 
     #[test]
-    fn wrong_input_length_is_an_error() {
+    fn wrong_input_length_is_an_error_with_try_activate() {
         let net = Network::from_genome(&Genome::empty(3, 1), Activation::SteepSigmoid);
         assert_eq!(
-            net.activate(&[1.0]),
+            net.try_activate(&[1.0]),
             Err(TyrosineError::InputLength {
                 expected: 3,
                 actual: 1,
@@ -224,11 +313,18 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "expected 3 input values")]
+    fn wrong_input_length_panics_with_activate() {
+        let net = Network::from_genome(&Genome::empty(3, 1), Activation::SteepSigmoid);
+        let _ = net.activate(&[1.0]);
+    }
+
+    #[test]
     fn wrong_output_buffer_is_an_error() {
         let net = Network::from_genome(&Genome::empty(2, 2), Activation::Identity);
         let mut out = [0.0; 3];
         assert_eq!(
-            net.activate_into(&[0.0, 0.0], &mut out, &mut Vec::new()),
+            net.try_activate_into(&[0.0, 0.0], &mut out, &mut Vec::new()),
             Err(TyrosineError::BatchLength {
                 expected: 2,
                 actual: 3
@@ -237,8 +333,42 @@ mod tests {
     }
 
     #[test]
+    fn draws_the_enabled_connections() {
+        // inputs 1, 2; output 3; hidden 4. 1→3, 2→4, 4→3 (negative), bias→4; 2→3 disabled.
+        let g = Genome::from_parts(
+            2,
+            1,
+            &[4],
+            &[
+                (0, 1, 3, 1.0, true),
+                (1, 2, 4, 2.0, true),
+                (2, 4, 3, -3.0, true),
+                (3, 0, 4, -1.0, true),
+                (4, 2, 3, 5.0, false),
+            ],
+        );
+        let dot = Network::from_genome(&g, Activation::Identity).to_dot();
+        // Slots: bias 0, inputs 1 and 2, then hidden 4 (slot 3), then the output (slot 4).
+        assert!(dot.contains("n3 [label=\"h1\"]"), "{dot}");
+        assert!(
+            dot.contains("n4 [label=\"out 0\", shape=doublecircle]"),
+            "{dot}"
+        );
+        assert!(
+            dot.contains("n3 -> n4 [label=\"-3.000\", color=\"#c04020\""),
+            "{dot}"
+        );
+        assert_eq!(
+            dot.matches("->").count(),
+            4,
+            "the disabled connection is left out"
+        );
+        assert_eq!(dot, Network::from_genome(&g, Activation::Identity).to_dot());
+    }
+
+    #[test]
     fn unconnected_output_is_activation_of_zero() {
         let net = Network::from_genome(&Genome::empty(2, 2), Activation::SteepSigmoid);
-        assert_eq!(net.activate(&[1.0, 1.0]).unwrap(), vec![0.5, 0.5]);
+        assert_eq!(net.activate(&[1.0, 1.0]), vec![0.5, 0.5]);
     }
 }

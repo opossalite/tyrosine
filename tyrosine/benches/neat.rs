@@ -31,7 +31,7 @@ fn grown_run(size: usize, generations: usize, neat: NeatConfig) -> Run {
         seed: 1,
         neat,
     };
-    let mut run = Run::create_in_memory(config).unwrap();
+    let mut run = Run::new(config).unwrap();
     for g in 0..generations {
         run.evolve(&fitness(size, g)).unwrap();
     }
@@ -98,7 +98,8 @@ fn activate(c: &mut Criterion) {
             let mut outputs = vec![0.0; size * OUTPUTS];
             group.bench_function(BenchmarkId::new(name, size), |b| {
                 b.iter(|| {
-                    run.activate_flat(black_box(&inputs), &mut outputs).unwrap();
+                    run.activate_all_flat(black_box(&inputs), &mut outputs)
+                        .unwrap();
                     black_box(&outputs);
                 });
             });
@@ -110,14 +111,8 @@ fn activate(c: &mut Criterion) {
 fn create(c: &mut Criterion) {
     c.bench_function("create run of 1000", |b| {
         b.iter_batched(
-            || RunConfig {
-                num_inputs: INPUTS,
-                num_outputs: OUTPUTS,
-                population_size: 1000,
-                seed: 1,
-                neat: NeatConfig::default(),
-            },
-            |config| Run::create_in_memory(config).unwrap(),
+            || RunConfig::new(INPUTS, OUTPUTS).population(1000).seed(1),
+            |config| Run::new(config).unwrap(),
             BatchSize::SmallInput,
         );
     });

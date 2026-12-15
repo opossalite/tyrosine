@@ -84,18 +84,10 @@ class Client:
     # --- Projects ---------------------------------------------------------------------
 
     def create_project(self, name):
-        """Create a project (a named folder of runs on the server). Raises ServerError
-        with code `project_exists` if there already is one."""
+        """Create an empty project (a named folder of runs on the server). Rarely
+        needed: `create_run` creates its project. Raises ServerError with code
+        `project_exists` if there already is one."""
         self.call({"CreateProject": {"name": name}})
-
-    def open_or_create_project(self, name):
-        """Make sure the project exists, creating it if needed. Returns `name`."""
-        try:
-            self.create_project(name)
-        except ServerError as e:
-            if e.code != "project_exists":
-                raise
-        return name
 
     def list_projects(self):
         """The names of all projects, sorted."""
@@ -103,14 +95,15 @@ class Client:
 
     # --- Runs -------------------------------------------------------------------------
 
-    def create_run(self, project, num_inputs, num_outputs, population_size, seed, neat=None):
+    def create_run(self, project, num_inputs, num_outputs, population_size=150, seed=0,
+                   neat=None):
         """Create a run in `project` and open it; returns its ID ("000001", ...). Keep
         the ID: it is how the run is resumed. Every evaluated generation is saved. `neat`
         holds NEAT settings by name (anything missing keeps its default)."""
         config = _config(num_inputs, num_outputs, population_size, seed, neat)
         return self.call({"CreateRun": {"project": project, "config": config}})["RunId"]
 
-    def create_run_in_memory(self, num_inputs, num_outputs, population_size, seed,
+    def create_run_in_memory(self, num_inputs, num_outputs, population_size=150, seed=0,
                              neat=None):
         """Create a run that is never saved and ends with this connection."""
         config = _config(num_inputs, num_outputs, population_size, seed, neat)
@@ -131,27 +124,59 @@ class Client:
 
     # --- The evolution loop -----------------------------------------------------------
 
-    def activate(self, rows):
-        """Activate every individual: `rows[i]` is the input of individual i. Returns one
-        list of outputs per individual."""
-        flat = [float(x) for row in rows for x in row]
-        return self._rows(self.call({"Activate": {"inputs": flat}}))
+    def evolve_with(self, inputs, score):
+        """Run one generation the easy way, when every network is tried on the same
+        inputs (a dataset, test cases).
 
-    def activate_subset(self, positions, rows):
-        """Activate some individuals: `rows[j]` goes to the individual at `positions[j]`."""
+        Every network is activated on each row of `inputs`. Then `score(outputs)` is
+        called once per network, where `outputs[k]` is that network's output list for
+        `inputs[k]`, and returns its fitness (higher is better). The fitness values are
+        sent with `evolve`. Returns a dict about the generation that was scored:
+        `generation`, `best_fitness`, `mean_fitness`, `num_species`, and for the best
+        network `best_outputs` (its outputs for `inputs`) and `best_genome`.
+
+        It takes one server call per input row, not one per network, so it stays fast.
+        """
+        info = self.info()
+        size = info["config"]["population_size"]
+        per_row = [self.activate_all([row] * size) for row in inputs]
+        fitness = [float(score([outputs[i] for outputs in per_row])) for i in range(size)]
+        best = max(range(size), key=lambda i: fitness[i])  # the first one, if several tie
+        total = 0.0
+        for f in fitness:  # in order, like the server, so the mean matches the saved one
+            total += f
+        report = {
+            "generation": info["generation"],
+            "best_fitness": fitness[best],
+            "mean_fitness": total / size,
+            "num_species": info["num_species"],
+            "best_outputs": [outputs[best] for outputs in per_row],
+            "best_genome": self.genome(best),
+        }
+        self.evolve(fitness)
+        return report
+
+    def activate_all(self, rows):
+        """Activate every network: `rows[i]` is the input of the network at position i.
+        Returns one list of outputs per network."""
         flat = [float(x) for row in rows for x in row]
-        reply = self.call({"ActivateSubset": {"positions": list(positions), "inputs": flat}})
-        return self._rows(reply)
+        return self._rows(self.call({"ActivateAll": {"inputs": flat}}))
+
+    def activate(self, position, row):
+        """Activate one network, the one at `position`. Returns its list of outputs."""
+        op = {"Activate": {"position": position, "inputs": [float(x) for x in row]}}
+        return self._rows(self.call(op))[0]
 
     def evolve(self, fitness):
         """Save the fitness of the current generation (one value per individual, higher
         is better) and breed the next generation."""
         self.call({"Evolve": {"fitness": [float(f) for f in fitness]}})
 
-    def finalize_generation(self, fitness):
+    def finish(self, fitness):
         """Save the fitness of the current generation without breeding, and close the run.
-        It can be opened and continued later."""
-        self.call({"FinalizeGeneration": {"fitness": [float(f) for f in fitness]}})
+        Use it instead of `evolve` for the last generation. The run can be opened and
+        continued later."""
+        self.call({"Finish": {"fitness": [float(f) for f in fitness]}})
 
     # --- Looking at the open run ------------------------------------------------------
 

@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::genome::{Genome, Innovation, NodeId, NodeKind};
+use crate::network::Network;
 use crate::population::{Individual, IndividualId, Parents};
 use crate::run::{ForkOrigin, RunConfig, RunId};
 use crate::species::{Species, SpeciesId};
@@ -118,6 +119,23 @@ pub struct GenerationSummary {
     pub mean_fitness: f64,
     /// The number of species in the evaluated generation.
     pub num_species: usize,
+}
+
+/// What [`Run::evolve_with`](crate::Run::evolve_with) reports about the generation it
+/// scored.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct GenerationReport {
+    /// The number of the generation that was scored. The run is now at the next one.
+    pub generation: u64,
+    /// The highest fitness.
+    pub best_fitness: f64,
+    /// The mean fitness.
+    pub mean_fitness: f64,
+    /// The number of species in the scored generation.
+    pub num_species: usize,
+    /// A copy of the network with the highest fitness (the first one, if several tie).
+    pub best: Network,
 }
 
 impl IndividualView {

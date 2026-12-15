@@ -134,7 +134,7 @@ pub(crate) mod v1 {
         pub id: String,
         /// The newest recorded generation, if any.
         pub latest_generation: Option<u64>,
-        /// Whether the last session ended with `finalize_generation` and the run has not
+        /// Whether the last session ended with `finish` and the run has not
         /// been opened again since.
         pub finalized: bool,
     }

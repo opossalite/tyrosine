@@ -3,42 +3,63 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Tyrosine: a deterministic Rust implementation of NEAT (NeuroEvolution of Augmenting
-//! Topologies).
+//! Topologies). It evolves neural networks: you score them, it breeds better ones.
 //!
-//! The application evaluates the networks itself. The loop is:
+//! # Start here
 //!
-//! 1. [`Run::activate`] every individual on its inputs,
-//! 2. compute one fitness value per individual (higher is better, any finite number),
-//! 3. pass the fitness array to [`Run::evolve`], and repeat.
+//! Five types are all most programs need:
+//!
+//! - [`RunConfig`]: what to evolve. `RunConfig::new(inputs, outputs)`, then chain
+//!   `.population(n)`, `.seed(s)` or `.neat(settings)` to change the defaults.
+//! - [`Run`]: one evolution experiment. Activate its networks, score them, evolve.
+//! - [`Project`]: a folder where runs are saved, so they can be resumed later.
+//! - [`Network`]: one evolved network, to keep and use on its own.
+//! - [`TyrosineError`]: what can go wrong.
+//!
+//! Each generation, you score every network: one fitness value each, higher is better.
+//! [`Run::evolve_with`] does the rest: it hands you the networks one by one, then
+//! breeds the next generation from the best.
 //!
 //! ```
-//! use tyrosine::{NeatConfig, Run, RunConfig};
+//! use tyrosine::{Run, RunConfig};
 //!
-//! let config = RunConfig {
-//!     num_inputs: 2,
-//!     num_outputs: 1,
-//!     population_size: 50,
-//!     seed: 42,
-//!     neat: NeatConfig::default(),
-//! };
-//! // To save every generation, create the run in a `Project` instead (see `Project`).
-//! let mut run = Run::create_in_memory(config).unwrap();
+//! // Networks with 2 inputs and 1 output, a population of 50.
+//! let mut run = Run::new(RunConfig::new(2, 1).population(50)).unwrap();
 //!
 //! for _ in 0..3 {
-//!     let inputs = vec![vec![1.0, 0.0]; 50]; // one input row per individual
-//!     let outputs = run.activate(&inputs).unwrap();
-//!     let fitness: Vec<f64> = outputs.iter().map(|row| row[0]).collect();
-//!     run.evolve(&fitness).unwrap();
+//!     let report = run
+//!         .evolve_with(|network| {
+//!             let outputs = network.activate(&[1.0, 0.0]);
+//!             outputs[0] // the fitness: here, the closer the output is to 1, the better
+//!         })
+//!         .unwrap();
+//!     println!("generation {}: best {:.3}", report.generation, report.best_fitness);
 //! }
 //! assert_eq!(run.generation(), 3);
 //! ```
 //!
-//! Everything is deterministic: the same seed, configuration and fitness values always
-//! give the same populations, on every operating system.
+//! When networks can't be scored one at a time (they compete, or a simulation steps
+//! them all together), run them yourself with [`Run::activate_all`], or one at a time
+//! with [`Run::activate`], and pass the fitness values to [`Run::evolve`].
 //!
-//! The population, genomes and species are internal. Use the read-only views
-//! ([`Run::individuals`], [`Run::genome`], [`Run::species`], [`Run::info`]) to inspect a
-//! run.
+//! `Run::new` keeps the run in memory only. To save every generation and resume later,
+//! create it in a project: `Project::named("xor")?.create_run(config)?`.
+//!
+//! Everything is deterministic: the same seed, configuration and fitness values always
+//! give the same networks, on every operating system.
+//!
+//! # Settings
+//!
+//! [`NeatConfig`] holds how evolution behaves (mutation rates, species, ...). Its
+//! defaults are a good start; [`Activation`] and [`InitialConnectivity`] are two of
+//! its settings.
+//!
+//! # Looking at runs
+//!
+//! While a run is open: [`Run::individuals`], [`Run::genome`], [`Run::species`] and
+//! [`Run::info`], which return [`IndividualView`], [`GenomeView`], [`SpeciesView`] and
+//! [`RunInfo`]. Saved runs: [`Project::runs`], [`Project::generation`] and
+//! [`Project::lineage`]. The other exported types are the pieces of these views.
 //!
 //! ```compile_fail
 //! // The population type is not part of the public API.
@@ -72,5 +93,6 @@ pub use project::{GenerationRecord, Lineage, Project, RunSummary};
 pub use run::{ForkOrigin, Run, RunConfig, RunId};
 pub use species::SpeciesId;
 pub use views::{
-    ConnectionView, GenerationSummary, GenomeView, IndividualView, NodeView, RunInfo, SpeciesView,
+    ConnectionView, GenerationReport, GenerationSummary, GenomeView, IndividualView, NodeView,
+    RunInfo, SpeciesView,
 };

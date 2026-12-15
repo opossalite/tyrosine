@@ -12,7 +12,9 @@ cargo run --release -- resume 000001  # continue a saved run
   editing the file only affects new runs.
 - Runs are saved in the project folder `xor-project/`, each in `runs/<run id>/`. You can
   stop the program at any time and resume later. To use Tyrosine's default location
-  instead (shared with `tyrosine-server`), change `PROJECT` as its comment says. See the [user guide](../../docs/USER_GUIDE.md#4-where-your-runs-are-saved-and-managing-them)
+  instead (shared with `tyrosine-server`), use `Project::named` as the comment on
+  `PROJECT` says. See the
+  [user guide](../../docs/USER_GUIDE.md#4-where-your-runs-are-saved-and-managing-them)
   for what is in there and how to manage it.
 - When XOR is solved, the winning network is written to `winner.dot`. With
   [Graphviz](https://graphviz.org) installed, `dot -Tpng winner.dot -o winner.png`

@@ -20,7 +20,7 @@ fn evaluate(run: &Run) -> (Vec<f64>, bool) {
     let mut error = [0.0; POPULATION];
     let mut correct = [true; POPULATION];
     for (input, target) in CASES {
-        let outputs = run.activate(&vec![input.to_vec(); POPULATION]).unwrap();
+        let outputs = run.activate_all(&vec![input.to_vec(); POPULATION]).unwrap();
         for (i, output) in outputs.iter().enumerate() {
             error[i] += (output[0] - target).abs();
             correct[i] &= (output[0] > 0.5) == (target > 0.5);
@@ -39,7 +39,7 @@ fn solve(seed: u64, limit: u64) -> Option<u64> {
         seed,
         neat: NeatConfig::default(),
     };
-    let mut run = Run::create_in_memory(config).unwrap();
+    let mut run = Run::new(config).unwrap();
     while run.generation() <= limit {
         let (fitness, solved) = evaluate(&run);
         if solved {

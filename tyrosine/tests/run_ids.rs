@@ -82,3 +82,19 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
+
+#[test]
+fn a_folder_with_the_largest_number_is_an_error_not_a_panic() {
+    let root = std::env::temp_dir().join(format!("tyrosine-ids-max-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let project = Project::open_or_create(root.clone()).unwrap();
+    std::fs::create_dir_all(root.join("runs").join(u64::MAX.to_string())).unwrap();
+    assert!(matches!(
+        project.create_run(RunConfig::new(2, 1).population(10)),
+        Err(TyrosineError::Persistence {
+            committed: false,
+            ..
+        })
+    ));
+    std::fs::remove_dir_all(&root).unwrap();
+}

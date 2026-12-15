@@ -30,37 +30,33 @@ def solve_xor(client, seed, max_generations, persistent):
         neat={"compatibility_threshold": 3.0},  # any setting left out keeps its default
     )
     if persistent:
-        # Runs live in projects; this one is created the first time.
-        project = client.open_or_create_project("xor-example")
+        # Runs live in projects; the server creates this one with its first run.
+        project = "xor-example"
         run_id = client.create_run(project, **settings)
         print(f"run {run_id} in project {project} on tyrosine-server {client.server_version}")
     else:
         run_id = client.create_run_in_memory(**settings)
         print(f"in-memory run on tyrosine-server {client.server_version}")
 
-    for _ in range(max_generations):
-        error = [0.0] * POPULATION  # each individual's total error over the four cases
-        correct = [True] * POPULATION
-        for inputs, target in CASES:
-            # Every individual gets the same input, so send one row per individual.
-            outputs = client.activate([inputs] * POPULATION)
-            for i, (out,) in enumerate(outputs):
-                error[i] += abs(out - target)
-                correct[i] = correct[i] and ((out > 0.5) == (target > 0.5))
-        fitness = [(4.0 - e) ** 2 for e in error]
+    inputs = [case for case, _ in CASES]
 
-        generation = client.info()["generation"]
-        if any(correct):
-            winner = correct.index(True)
-            genome = client.genome(winner)
-            # Save this last generation's fitness and close the run; it stays resumable.
-            client.finalize_generation(fitness)
-            enabled = sum(1 for c in genome["connections"] if c["enabled"])
+    def score(outputs):
+        """One network's fitness. outputs[k] is its output list for CASES[k]."""
+        error = sum(abs(out[0] - target) for out, (_, target) in zip(outputs, CASES))
+        return (4.0 - error) ** 2
+
+    for _ in range(max_generations):
+        # Try every network on the four cases, score them, and breed the next generation.
+        report = client.evolve_with(inputs, score)
+
+        generation = report["generation"]
+        answers = zip(report["best_outputs"], CASES)
+        if all((out[0] > 0.5) == (target > 0.5) for out, (_, target) in answers):
+            enabled = sum(1 for c in report["best_genome"]["connections"] if c["enabled"])
             print(f"XOR solved in generation {generation} ({enabled} connections)")
             return True
         if generation % 10 == 0:
-            print(f"generation {generation:4}: best fitness {max(fitness):6.3f}")
-        client.evolve(fitness)
+            print(f"generation {generation:4}: best fitness {report['best_fitness']:6.3f}")
 
     print(f"XOR was not solved within {max_generations} generations")
     return False

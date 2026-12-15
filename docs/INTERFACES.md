@@ -22,7 +22,7 @@ After Phase 5, the crate's public items are exactly:
 `IndividualId`, `SpeciesId`, `Parents`, the view types in §1.3, and `History` (Phase 6;
 now `Project`, see below).
 
-`Population` becomes `pub(crate)`: applications use `Run` (with `Run::create_in_memory`
+`Population` becomes `pub(crate)`: applications use `Run` (with `Run::new`
 when they want no files).
 
 **Changed after Phase 8 (approved by the maintainer):** the `Persistence` enum is gone,
@@ -53,9 +53,37 @@ impl Project {
 }
 ```
 
-`Run::create_in_memory(config: RunConfig)` creates a run that is never saved and belongs
-to no project. New error codes: `project_not_found`, `project_exists`,
-`invalid_project_name`. Remove `Run::population()`. Update `examples/xor.rs`,
+`Run::new(config: RunConfig)` creates a run that is never saved and belongs to no
+project. New error codes: `project_not_found`, `project_exists`,
+`invalid_project_name`.
+
+**Simplified after Phase 8 (approved by the maintainer),** to make the common case
+short. Results, files and the commit protocol are unchanged.
+
+- `Run::create_in_memory` is renamed `Run::new`, and `Run::finalize_generation` is
+  renamed `Run::finish` (`Op::FinalizeGeneration` is now `Op::Finish`). The `finalized`
+  field of `RunInfo` and the `run_finalized` error code keep their names.
+- `RunConfig::new(num_inputs, num_outputs)` gives population 150, seed 0 and the
+  default `NeatConfig`; `.population(n)`, `.seed(s)` and `.neat(n)` change them by
+  chaining. The struct keeps its public fields.
+- `Network::activate(&self, &[f64]) -> Vec<f64>` and `Network::activate_into(...)` panic
+  on wrong lengths, like slice indexing; `Network::try_activate` returns the
+  `InputLength` error instead. `Run`'s batch calls still return errors.
+- `Project::named(name)` opens or creates a named project in the default location.
+  `default_path`, `default_root`, `path_in_root` and `list_in_root` stay, documented as
+  a separate group for tools.
+- `Run::population_size()` and `Run::num_species()` were added.
+- Server: `CreateRun` creates its project if there is none.
+- Activation (a second round, also approved): `Run::activate` (the whole population)
+  is renamed `Run::activate_all`, and `activate_flat` is `activate_all_flat`.
+  `Run::activate(position, inputs)` now activates one network. `activate_subset` is
+  removed. On the server, `Activate` (whole population) became `ActivateAll`, the new
+  `Activate { position, inputs }` runs one network, and `ActivateSubset` is removed.
+- `Run::evolve_with(score)` scores every network with a closure and evolves, returning
+  a `GenerationReport` (`generation`, `best_fitness`, `mean_fitness`, `num_species`,
+  `best: Network`). Its best and mean are computed exactly as in the saved summary.
+  `Network::to_dot()` draws a network. The Python client has a matching
+  `evolve_with(inputs, score)` built from `ActivateAll` and `Evolve`. Remove `Run::population()`. Update `examples/xor.rs`,
 `examples/xor_sweep.rs`, `tests/xor.rs` and the crate-level doc example to use `Run` only.
 
 ### 1.2 New methods on `Run`
@@ -65,17 +93,20 @@ impl Run {
     /// Activate every individual once: `inputs[i]` goes to the individual at position i.
     /// `inputs.len()` must equal the population size, and every row must have
     /// `num_inputs` values. Returns one output row per individual, in the same order.
-    pub fn activate(&self, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, TyrosineError>;
+    pub fn activate_all(&self, inputs: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, TyrosineError>;
 
     /// The same, with flat row-major buffers (used by the server and by
     /// performance-sensitive callers). `inputs.len() == size * num_inputs`,
     /// `outputs.len() == size * num_outputs`.
-    pub fn activate_flat(&self, inputs: &[f64], outputs: &mut [f64]) -> Result<(), TyrosineError>;
+    pub fn activate_all_flat(&self, inputs: &[f64], outputs: &mut [f64]) -> Result<(), TyrosineError>;
 
-    /// Activate only the given positions: `inputs[j]` goes to `positions[j]`. Positions
-    /// may repeat. Returns one row per entry of `positions`.
-    pub fn activate_subset(&self, positions: &[usize], inputs: &[Vec<f64>])
-        -> Result<Vec<Vec<f64>>, TyrosineError>;
+    /// Activate one network, the individual at `position`.
+    pub fn activate(&self, position: usize, inputs: &[f64]) -> Result<Vec<f64>, TyrosineError>;
+
+    /// Score every network with `score` (called in position order), then `evolve` with
+    /// the scores. Reports on the generation that was scored.
+    pub fn evolve_with(&mut self, score: impl FnMut(&Network) -> f64)
+        -> Result<GenerationReport, TyrosineError>;
 
     /// Summary of the run.
     pub fn info(&self) -> RunInfo;
@@ -296,17 +327,17 @@ pub enum Op {
     ListProjects,                                       // → Reply::Projects (sorted names)
 
     // Session
-    CreateRun { project: String, config: RunConfig },   // → Reply::RunId
+    CreateRun { project: String, config: RunConfig },   // → Reply::RunId; creates the project if needed
     CreateRunInMemory { config: RunConfig },            // → Reply::RunId ("memory")
     OpenRun { project: String, id: String },            // → Reply::Done
     ForkRun { project: String, run: String, generation: u64 }, // → Reply::RunId; opens the fork
     CloseRun,                                           // → Reply::Done (does not finalize)
 
     // Primary workflow (needs an open run)
-    Activate { inputs: Vec<f64> },                      // flat, row-major → Reply::Outputs
-    ActivateSubset { positions: Vec<u64>, inputs: Vec<f64> }, // → Reply::Outputs
+    ActivateAll { inputs: Vec<f64> },                   // flat, row-major → Reply::Outputs
+    Activate { position: u64, inputs: Vec<f64> },       // one network → Reply::Outputs (1 row)
     Evolve { fitness: Vec<f64> },                       // → Reply::Done
-    FinalizeGeneration { fitness: Vec<f64> },           // → Reply::Done; the run is then closed
+    Finish { fitness: Vec<f64> },                       // → Reply::Done; the run is then closed
 
     // Live inspection (needs an open run)
     Info,                                               // → Reply::Info
