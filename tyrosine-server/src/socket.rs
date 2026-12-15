@@ -12,7 +12,7 @@ use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(windows)]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use interprocess::local_socket::{Listener, ListenerOptions, Name, Stream};
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use interprocess::os::unix::local_socket::ListenerOptionsExt;
 
 /// The socket the server listens on, and clients connect to, unless told otherwise.
@@ -53,17 +53,27 @@ pub fn connect(socket: &str) -> io::Result<Stream> {
 
 /// Start listening.
 ///
-/// On Unix the socket file is created readable and writable by its owner only, so other
-/// users on the machine cannot control the server. A socket file left behind by a
-/// server that crashed is replaced; one that belongs to a running server is not.
+/// On Unix the socket file is made readable and writable by its owner only, so other
+/// users on the machine cannot control the server. On Linux it is created that way; other
+/// Unix systems (macOS, the BSDs) cannot set a socket's mode while creating it, so it is
+/// set right after, and until then the directory's permissions are what protect it (the
+/// default directories, `$XDG_RUNTIME_DIR` and macOS's per-user temporary directory, are
+/// private to their owner). A socket file left behind by a server that crashed is
+/// replaced; one that belongs to a running server is not.
 pub fn bind(socket: &str) -> io::Result<Listener> {
     let create = |overwrite: bool| -> io::Result<Listener> {
         let options = ListenerOptions::new()
             .name(name(socket)?)
             .try_overwrite(overwrite);
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let options = options.mode(0o600);
-        options.create_sync()
+        let listener = options.create_sync()?;
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(listener)
     };
     match create(false) {
         Err(e) if cfg!(unix) && e.kind() == io::ErrorKind::AddrInUse => {

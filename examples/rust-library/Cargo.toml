@@ -1,0 +1,12 @@
+[package]
+name = "tyrosine-example-library"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Evolve XOR with Tyrosine used as a Rust library."
+license = "MPL-2.0"
+
+[dependencies]
+# In your own project, write just `tyrosine = "0.10"`. The `path` makes this example use
+# the copy of Tyrosine in this repository instead of the published one.
+tyrosine = { version = "0.10", path = "../../tyrosine" }

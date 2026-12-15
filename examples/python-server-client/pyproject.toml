@@ -1,0 +1,14 @@
+[project]
+name = "tyrosine-example-python"
+version = "0.1.0"
+description = "Evolve XOR with Tyrosine from Python, through tyrosine-server."
+license = "MPL-2.0"
+requires-python = ">=3.9"
+dependencies = ["msgpack>=1.0"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["tyrosine_client", "xor"]

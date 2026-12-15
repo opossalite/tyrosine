@@ -7,7 +7,8 @@
 //! The server listens on a local socket (a Unix domain socket, or a named pipe on
 //! Windows), speaks length-prefixed MessagePack, and calls the `tyrosine` library. It has
 //! no NEAT logic of its own. See [`protocol`] for the messages, and
-//! `examples/python_client.py` for a complete client.
+//! `examples/python-server-client/` and `examples/rust-server-client/` in the repository
+//! for complete clients. The user guide (`docs/USER_GUIDE.md`) describes the protocol.
 
 #![warn(missing_docs)]
 

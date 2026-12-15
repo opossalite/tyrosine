@@ -13,8 +13,19 @@ weights in addition to an optimal neural network structure.
 Link to original paper <a href="https://nn.cs.utexas.edu/downloads/papers/stanley.cec02.pdf" target="_blank">here</a>.
 
 ## Usage
-**From Rust**, add the `tyrosine` crate. You activate the networks and compute their
-fitness yourself; Tyrosine evolves the next generation:
+Tyrosine can be used two ways:
+
+- **From Rust**, as a library: `cargo add tyrosine`.
+- **From any other language** (Python, …), through `tyrosine-server`, a program that
+  runs on your machine and does the evolution for you: `cargo install tyrosine-server`,
+  then `tyrosine-server --root ~/tyrosine-data`.
+
+The **[user guide](https://github.com/opossalite/tyrosine/blob/master/docs/USER_GUIDE.md)** explains both from the start: installing,
+the evolution loop, settings, saving and resuming runs, where the files are kept and how
+to manage them, and the server protocol for writing a client.
+
+A taste of the Rust library. You activate the networks and score them; Tyrosine breeds
+the next generation:
 
 ```rust
 use tyrosine::{NeatConfig, Persistence, Run, RunConfig};
@@ -35,9 +46,10 @@ let fitness: Vec<f64> = outputs.iter().map(|row| row[0]).collect();
 run.evolve(&fitness).unwrap();
 ```
 
-**From any other language**, run `tyrosine-server --root <directory>` and talk to it over
-a local socket with length-prefixed MessagePack. `tyrosine-server/examples/python_client.py`
-evolves XOR from Python and documents the protocol.
+**Example projects** ([`examples/`](https://github.com/opossalite/tyrosine/blob/master/examples)), each a complete program to copy:
+[Rust using the library](https://github.com/opossalite/tyrosine/blob/master/examples/rust-library),
+[Python through the server](https://github.com/opossalite/tyrosine/blob/master/examples/python-server-client) and
+[Rust through the server](https://github.com/opossalite/tyrosine/blob/master/examples/rust-server-client).
 
 ## Implementation Specifics
 There are several instances where specific features are up to the implementer's choice.

@@ -11,6 +11,10 @@ keywords = ["NEAT", "machine", "learning", "neural", "evolution"]
 license = "MPL-2.0"
 readme = "../README.md"
 
+[package.metadata.docs.rs]
+# Document everything, including what the optional features add.
+all-features = true
+
 [dependencies]
 # The `rand*` versions are pinned exactly: a change in their random streams changes every
 # evolution result (a determinism break, see docs/IMPLEMENTATION_PLAN.md §2.5).

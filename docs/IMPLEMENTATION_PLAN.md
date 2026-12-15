@@ -511,7 +511,7 @@ Implemented as in [`INTERFACES.md`](INTERFACES.md) §3, as the workspace member
 `tyrosine-server` (library with `protocol`, `server` and `socket` modules, plus the binary).
 Tests: `tyrosine-server/tests/server.rs` (real sockets; one test per `Op`, each compared
 with the same calls made directly on the library), the protocol unit tests, and
-`examples/python_client.py`, which CI runs on Linux and macOS (XOR through the server is
+`examples/python-server-client/` (first `tyrosine-server/examples/python_client.py`), which CI runs on Linux and macOS (XOR through the server is
 solved in the same generation as through the library: results are identical).
 
 Choices made while implementing, none of which change a public interface:
@@ -535,7 +535,7 @@ Choices made while implementing, none of which change a public interface:
   closes the connection.
 - **Windows is not verified yet.** Named pipes go through `interprocess`, and the server
   integration tests are written to run over them in CI's Windows job, but this has only
-  been run on Linux so far. The pipe path in `python_client.py` is untested and is not
+  been run on Linux so far. The pipe path of the Python client is untested and is not
   part of CI.
 
 **`ErrorPayload.committed`** (added after Phase 7, approved by the maintainer): an
@@ -614,6 +614,20 @@ configuration, `large genomes` has add-node 0.3 and add-connection 0.5):
 With stock settings, genomes stay small and S2 changes little; it matters when genomes
 grow. (The large-genomes runs also grow different genomes after S2 because the random
 numbers differ, so the connection counts are not exactly equal.)
+
+### Release preparation (after Phase 8) — done
+- **User documentation**: `docs/USER_GUIDE.md` (library, server, where runs are saved and
+  how to manage them, the full protocol and error codes). The README links to it.
+- **Example projects** in `examples/` (outside the workspace): `rust-library`,
+  `python-server-client` (replaces `tyrosine-server/examples/python_client.py`, with a
+  reusable `tyrosine_client.py`) and `rust-server-client`. All three solve XOR with seed
+  1 in generation 53. CI's `examples` job runs them on Linux, macOS and Windows (the
+  Python client on Windows may fail without failing the build until it has passed once).
+- **macOS fix**: macOS cannot set a socket's mode through its file descriptor, so the
+  server failed to start there. The mode is now set on the path right after binding
+  (Linux still sets it atomically); a test checks it is 0600 on every Unix.
+- **crates.io**: both crates pass `cargo publish --workspace --dry-run`, with docs.rs
+  building all features.
 
 ### Future goals (after Phase 8)
 - **G1 Recurrent networks** (Q3, absorbs F6 and D15). An opt-in

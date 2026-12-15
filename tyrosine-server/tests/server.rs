@@ -693,3 +693,18 @@ fn sessions_run_independently_and_at_the_same_time() {
         handle.join().unwrap();
     }
 }
+
+/// Only the owner may connect: the socket file is mode 0600 on every Unix system (set
+/// differently on Linux and on macOS, so CI checks both).
+#[cfg(unix)]
+#[test]
+fn the_socket_belongs_to_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = TestServer::start();
+    let mode = std::fs::metadata(&server.socket)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+    Client::connect(&server.socket); // and the owner can still connect
+}

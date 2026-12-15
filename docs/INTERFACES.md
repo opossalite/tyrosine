@@ -322,5 +322,5 @@ Because of the run lock (§2.2), a second session that opens the same run gets `
 - Handshake, version mismatch, oversized frame, an operation without `Hello`, and
   `run_busy`.
 - A client that drops mid-run leaves a run that `OpenRun` continues correctly.
-- `examples/python_client.py` (using the `msgpack` package) runs XOR end to end through
+- `examples/python-server-client/` (moved there from `tyrosine-server/examples/python_client.py`; using the `msgpack` package) runs XOR end to end through
   the server.

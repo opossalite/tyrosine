@@ -11,6 +11,10 @@ keywords = ["NEAT", "neuroevolution", "ipc", "server"]
 license = "MPL-2.0"
 readme = "../README.md"
 
+[package.metadata.docs.rs]
+# Document everything, including what the optional features add.
+all-features = true
+
 [dependencies]
 tyrosine = { path = "../tyrosine", version = "0.10.0" }
 serde = { version = "1", features = ["derive"] }

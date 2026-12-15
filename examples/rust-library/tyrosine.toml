@@ -1,0 +1,12 @@
+# The configuration of a new run. Every run stores its own copy, so editing this file
+# never changes a run that already exists.
+
+num_inputs = 2       # not counting the bias input, which Tyrosine adds itself
+num_outputs = 1
+population_size = 150
+seed = 1             # same seed + same configuration + same fitness = same results
+
+# NEAT settings. Anything left out keeps its default; an unknown name is an error.
+[neat]
+compatibility_threshold = 3.0
+# target_species = 10    # uncomment to steer the number of species automatically

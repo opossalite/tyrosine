@@ -1,0 +1,228 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""A small client for tyrosine-server. Copy this file into your project.
+
+Its only dependency is the `msgpack` package. It is also the reference for writing a
+client in another language; the protocol, in short:
+
+* A frame is a 4-byte big-endian length followed by that many bytes of MessagePack.
+* Structs are maps with field names. An enum variant with data is a map with one entry,
+  {"Request": {...}}; a variant without data is just its name, "Info".
+* The client sends {"Hello": ...} first, then {"Request": {"id": n, "op": ...}}, one at a
+  time. Each is answered by {"Response": {"id": n, "result": {"Ok": reply} | {"Err": error}}}.
+
+The full list of operations is in docs/USER_GUIDE.md.
+"""
+
+import contextlib
+import os
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+import msgpack
+
+PROTOCOL_VERSION = 1
+
+
+def default_socket():
+    """Where the server listens unless told otherwise (the same rule as the server)."""
+    if os.name == "nt":
+        return "tyrosine"  # the named pipe \\.\pipe\tyrosine
+    directory = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    return os.path.join(directory, "tyrosine.sock")
+
+
+class ServerError(Exception):
+    """A request failed.
+
+    `layer` is "Protocol" (the request was out of place, e.g. `no_open_run`) or
+    "Application" (Tyrosine itself refused, e.g. `fitness_length`). `code` is stable:
+    match on it, not on the message. For `persistence` errors, `committed` says whether
+    the operation took effect anyway (True: do not resubmit; False: safe to retry); it is
+    None for every other error.
+    """
+
+    def __init__(self, error):
+        super().__init__(f"{error['layer']}/{error['code']}: {error['message']}")
+        self.layer = error["layer"]
+        self.code = error["code"]
+        self.committed = error.get("committed")
+
+
+class Client:
+    """One connection to the server. A connection has at most one open run at a time."""
+
+    def __init__(self, socket_name=None, client_name="python"):
+        socket_name = socket_name or default_socket()
+        if os.name == "nt":
+            self._stream = open(rf"\\.\pipe\{socket_name}", "r+b", buffering=0)
+        else:
+            sock = socket.socket(socket.AF_UNIX)
+            sock.connect(socket_name)
+            self._stream = sock.makefile("rwb", buffering=0)
+        self._next_id = 1
+        self._send({"Hello": {"protocol_version": PROTOCOL_VERSION, "client_name": client_name}})
+        welcome = self._receive()
+        if "Welcome" not in welcome:
+            raise ServerError(welcome["Response"]["result"]["Err"])
+        self.server_version = welcome["Welcome"]["server_version"]
+
+    def close(self):
+        self._stream.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    # --- Runs -------------------------------------------------------------------------
+
+    def create_run(self, num_inputs, num_outputs, population_size, seed, neat=None,
+                   persistent=True):
+        """Create a run and open it; returns its ID. `neat` holds NEAT settings by name
+        (anything missing keeps its default). A persistent run is saved under the
+        server's root; otherwise it lasts only as long as this connection."""
+        config = {
+            "num_inputs": num_inputs,
+            "num_outputs": num_outputs,
+            "population_size": population_size,
+            "seed": seed,
+            "neat": neat or {},
+        }
+        return self.call({"CreateRun": {"config": config, "persistent": persistent}})["RunId"]
+
+    def open_run(self, run_id):
+        """Open a saved run to continue it."""
+        self.call({"OpenRun": {"id": run_id}})
+
+    def fork_run(self, run_id, generation):
+        """Start a new run from a saved generation of another; returns the new ID."""
+        return self.call({"ForkRun": {"run": run_id, "generation": generation}})["RunId"]
+
+    def close_run(self):
+        """Close the open run (it stays saved and can be opened again)."""
+        self.call("CloseRun")
+
+    # --- The evolution loop -----------------------------------------------------------
+
+    def activate(self, rows):
+        """Activate every individual: `rows[i]` is the input of individual i. Returns one
+        list of outputs per individual."""
+        flat = [float(x) for row in rows for x in row]
+        return self._rows(self.call({"Activate": {"inputs": flat}}))
+
+    def activate_subset(self, positions, rows):
+        """Activate some individuals: `rows[j]` goes to the individual at `positions[j]`."""
+        flat = [float(x) for row in rows for x in row]
+        reply = self.call({"ActivateSubset": {"positions": list(positions), "inputs": flat}})
+        return self._rows(reply)
+
+    def evolve(self, fitness):
+        """Save the fitness of the current generation (one value per individual, higher
+        is better) and breed the next generation."""
+        self.call({"Evolve": {"fitness": [float(f) for f in fitness]}})
+
+    def finalize_generation(self, fitness):
+        """Save the fitness of the current generation without breeding, and close the run.
+        It can be opened and continued later."""
+        self.call({"FinalizeGeneration": {"fitness": [float(f) for f in fitness]}})
+
+    # --- Looking at the open run ------------------------------------------------------
+
+    def info(self):
+        return self.call("Info")["Info"]
+
+    def individuals(self):
+        return self.call("Individuals")["Individuals"]
+
+    def genome(self, position):
+        return self.call({"Genome": {"position": position}})["Genome"]
+
+    def species(self):
+        return self.call("Species")["Species"]
+
+    # --- Saved history (no open run needed) -------------------------------------------
+
+    def history_runs(self):
+        return self.call("HistoryRuns")["Runs"]
+
+    def history_generations(self, run_id):
+        return self.call({"HistoryGenerations": {"run": run_id}})["Generations"]
+
+    def history_generation(self, run_id, generation):
+        reply = self.call({"HistoryGeneration": {"run": run_id, "generation": generation}})
+        return reply["Generation"]
+
+    def lineage(self, run_id, individual_id):
+        reply = self.call({"Lineage": {"run": run_id, "individual": individual_id}})
+        return reply["Lineage"]
+
+    # --- The wire -----------------------------------------------------------------------
+
+    def call(self, op):
+        """Send one operation and return its reply, or raise ServerError."""
+        request_id = self._next_id
+        self._next_id += 1
+        self._send({"Request": {"id": request_id, "op": op}})
+        response = self._receive()["Response"]
+        if "Err" in response["result"]:
+            raise ServerError(response["result"]["Err"])
+        assert response["id"] == request_id
+        return response["result"]["Ok"]
+
+    @staticmethod
+    def _rows(reply):
+        outputs = reply["Outputs"]
+        rows, values = outputs["rows"], outputs["values"]
+        width = len(values) // rows if rows else 0
+        return [values[i * width:(i + 1) * width] for i in range(rows)]
+
+    def _send(self, message):
+        payload = msgpack.packb(message, use_bin_type=True)
+        self._stream.write(struct.pack(">I", len(payload)) + payload)
+
+    def _receive(self):
+        (length,) = struct.unpack(">I", self._read_exactly(4))
+        return msgpack.unpackb(self._read_exactly(length), raw=False)
+
+    def _read_exactly(self, count):
+        data = b""
+        while len(data) < count:
+            chunk = self._stream.read(count - len(data))
+            if not chunk:
+                raise ConnectionError("the server closed the connection")
+            data += chunk
+        return data
+
+
+@contextlib.contextmanager
+def spawned_server(binary="tyrosine-server", root=None):
+    """Start a private server for the duration of a `with` block, and yield its socket
+    name. Without `root`, runs are kept in a temporary directory that is deleted
+    afterwards. Handy for scripts and tests; for real work, run the server yourself."""
+    with tempfile.TemporaryDirectory() as scratch:
+        name = (f"tyrosine-{os.getpid()}" if os.name == "nt"
+                else os.path.join(scratch, "tyrosine.sock"))
+        root = root or os.path.join(scratch, "data")
+        server = subprocess.Popen([binary, "--root", root, "--socket", name])
+        try:
+            for _ in range(200):
+                if server.poll() is not None:
+                    raise RuntimeError(f"{binary} exited early with status {server.returncode}")
+                try:
+                    Client(name, client_name="probe").close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError(f"could not connect to {binary}")
+            yield name
+        finally:
+            server.terminate()
+            server.wait()

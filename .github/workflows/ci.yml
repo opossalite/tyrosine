@@ -21,6 +21,11 @@ jobs:
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+      # The example projects are separate Cargo projects, outside the workspace.
+      - run: cargo fmt --check --manifest-path examples/rust-library/Cargo.toml
+      - run: cargo fmt --check --manifest-path examples/rust-server-client/Cargo.toml
+      - run: cargo clippy --manifest-path examples/rust-library/Cargo.toml -- -D warnings
+      - run: cargo clippy --manifest-path examples/rust-server-client/Cargo.toml -- -D warnings
 
   test:
     # The golden determinism fixture must pass on every operating system (plan §2.5, Q4).
@@ -35,19 +40,48 @@ jobs:
       - run: cargo test --workspace --release
       - run: cargo test --workspace --release --all-features
 
-  python-client:
-    # The server must work end to end for a client in another language (plan, Phase 7).
+  examples:
+    # The example projects in examples/ must work as a user would run them: the library
+    # directly, and the server from Rust and from Python.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # One build directory for the workspace and the examples.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
-      - run: pip install msgpack
       - run: cargo build --release -p tyrosine-server
-      - run: python3 tyrosine-server/examples/python_client.py --server target/release/tyrosine-server
+      - name: Rust, using the library
+        working-directory: examples/rust-library
+        run: |
+          cargo run --release -- new
+          cargo run --release -- list
+          cargo run --release -- resume 000001
+      - name: Rust, through the server
+        run: |
+          cargo build --release --manifest-path examples/rust-server-client/Cargo.toml
+          # A pipe name on Windows, a socket file elsewhere.
+          if [ "$RUNNER_OS" = Windows ]; then SOCKET=tyrosine-ci; else SOCKET="$RUNNER_TEMP/tyrosine.sock"; fi
+          target/release/tyrosine-server --root "$RUNNER_TEMP/data" --socket "$SOCKET" &
+          SERVER=$!
+          sleep 3
+          target/release/tyrosine-example-server-client --socket "$SOCKET"
+          kill "$SERVER"
+      - name: Python, through the server
+        # The Python client's Windows named-pipe path has never been run; until it has
+        # passed here, a failure on Windows does not fail the build.
+        continue-on-error: ${{ matrix.os == 'windows-latest' }}
+        working-directory: examples/python-server-client
+        run: |
+          pip install .
+          python xor.py --server "$CARGO_TARGET_DIR/release/tyrosine-server"

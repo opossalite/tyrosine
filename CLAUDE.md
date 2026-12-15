@@ -27,6 +27,12 @@ IPC server planned so other languages can use it.
   cargo test --workspace --release
   cargo test --workspace --release --all-features
   ```
+  The example projects in `examples/` are separate Cargo projects (outside the
+  workspace); if you touch them or the public API, also run `cargo fmt --check` and
+  `cargo clippy -- -D warnings` with `--manifest-path examples/<name>/Cargo.toml`. CI's
+  `examples` job runs all three end to end.
+- The user-facing documentation is `docs/USER_GUIDE.md`. Keep it in step with any
+  change users can see (API, settings, server options, protocol, files on disk).
 - Work directly on `master`. Commit only when the maintainer asks.
 - Every new Rust file starts with the MPL-2.0 notice (copy it from any existing file).
 
