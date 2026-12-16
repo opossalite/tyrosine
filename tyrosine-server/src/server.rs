@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The server: one session per connection, each with at most one open run.
+//! The server: one session per connection, each with at most one open lineage.
 //!
 //! The server holds no NEAT logic. It decodes requests, calls the `tyrosine` library, and
 //! encodes the results. Clients never choose paths: everything lives under the server's
-//! root, and run IDs are validated by the library.
+//! root, and lineage IDs are validated by the library.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,11 +14,11 @@ use std::sync::Arc;
 
 use interprocess::local_socket::Listener;
 use interprocess::local_socket::traits::Listener as _;
-use tyrosine::{Project, Run, TyrosineError};
+use tyrosine::{Generation, Lineage, LineageHistory, Project, TyrosineError};
 
 use crate::protocol::{
-    ClientMessage, ErrorPayload, FrameError, MAX_FRAME_BYTES, Op, PROTOCOL_VERSION, Reply,
-    ServerMessage, decode, encode, read_frame, write_frame,
+    ClientMessage, ErrorPayload, FrameError, GenerationInfo, LineageRef, MAX_FRAME_BYTES, Op,
+    PROTOCOL_VERSION, Reply, ServerMessage, SummaryInfo, decode, encode, read_frame, write_frame,
 };
 
 /// A server for one Tyrosine root: a folder of named projects, `root/projects/<name>`.
@@ -31,17 +31,27 @@ impl Server {
     pub fn new(root: impl Into<PathBuf>) -> Result<Server, TyrosineError> {
         let root = root.into();
         std::fs::create_dir_all(&root).map_err(|e| TyrosineError::Persistence {
-            committed: false,
             path: root.display().to_string(),
             message: e.to_string(),
         })?;
         Ok(Server { root })
     }
 
-    /// The existing project called `name`. Names are checked, so clients cannot reach
-    /// anything outside the root.
+    /// The project called `name`, created if missing. Names are checked, so clients
+    /// cannot reach anything outside the root.
     fn project(&self, name: &str) -> Result<Project, TyrosineError> {
         Project::open(Project::path_in_root(&self.root, name)?)
+    }
+
+    /// The existing project called `name`: for reading, which never creates anything.
+    fn existing_project(&self, name: &str) -> Result<Project, TyrosineError> {
+        let path = Project::path_in_root(&self.root, name)?;
+        if !Project::list_in_root(&self.root)?.iter().any(|p| p == name) {
+            return Err(TyrosineError::ProjectNotFound {
+                path: path.display().to_string(),
+            });
+        }
+        Project::open(path)
     }
 
     /// The root folder.
@@ -67,7 +77,7 @@ impl Server {
     }
 
     /// Run one session on a connection until it ends. When this returns the session's
-    /// run, if any, has been closed (not finalized) and released.
+    /// lineage, if any, has been closed and released, and its temporary project deleted.
     pub fn serve_connection<S: Read + Write>(&self, mut stream: S) {
         // A failed write only means the client is gone, which ends the session anyway.
         let _ = self.session(&mut stream);
@@ -116,7 +126,8 @@ impl Server {
         // --- Requests, one at a time ---
         let mut session = Session {
             server: self,
-            run: None,
+            lineage: None,
+            temporary: None,
         };
         loop {
             match read_message(stream)? {
@@ -213,140 +224,202 @@ fn respond<W: Write>(
 /// The state of one connection.
 struct Session<'a> {
     server: &'a Server,
-    /// Dropping the run closes it without finalizing, and releases its lock.
-    run: Option<Run>,
+    /// Dropping the lineage closes it and releases its lock.
+    lineage: Option<Lineage>,
+    /// The session's temporary project, made by the first `CreateTemporaryLineage`.
+    /// Deleted when the session ends and no lineage of it is open.
+    temporary: Option<Project>,
+}
+
+/// A lineage to read: the open one, or a saved one read without locking it.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per request, used at once; boxing would only add an allocation"
+)]
+enum Source<'s> {
+    Open(&'s Lineage),
+    Saved(LineageHistory),
+}
+
+/// Call the same read method on either kind of source.
+macro_rules! read {
+    ($source:expr, $method:ident($($arg:expr),*)) => {
+        match $source {
+            Source::Open(lineage) => lineage.$method($($arg),*),
+            Source::Saved(history) => history.$method($($arg),*),
+        }
+    };
 }
 
 impl Session<'_> {
     fn handle(&mut self, op: Op) -> Result<Reply, ErrorPayload> {
         match op {
             // --- Projects ---
-            Op::CreateProject { name } => {
-                Project::create(Project::path_in_root(&self.server.root, &name)?)?;
-                Ok(Reply::Done)
-            }
             Op::ListProjects => Ok(Reply::Projects(Project::list_in_root(&self.server.root)?)),
+            Op::ListLineages { project } => Ok(Reply::Lineages(
+                self.server.existing_project(&project)?.lineages()?,
+            )),
 
             // --- Session ---
-            Op::CreateRun { project, config } => {
-                self.require_no_run()?;
-                let path = Project::path_in_root(&self.server.root, &project)?;
-                let run = Project::open_or_create(path)?.create_run(config)?;
-                let id = run.id().to_owned();
-                self.run = Some(run);
-                Ok(Reply::RunId(id))
+            Op::CreateLineage { project, config } => {
+                self.lineage = None;
+                let lineage = self.server.project(&project)?.create_lineage(config)?;
+                Ok(self.open(lineage))
             }
-            Op::CreateRunInMemory { config } => {
-                self.require_no_run()?;
-                let run = Run::new(config)?;
-                let id = run.id().to_owned();
-                self.run = Some(run);
-                Ok(Reply::RunId(id))
+            Op::CreateTemporaryLineage { config } => {
+                self.lineage = None;
+                let project = match self.temporary.take() {
+                    Some(project) => project,
+                    None => Project::temporary()?,
+                };
+                let lineage = project.create_lineage(config);
+                // A project made for a request that failed, and so still empty, is
+                // deleted here rather than kept for the rest of the session.
+                if lineage.is_ok() || !project.lineages()?.is_empty() {
+                    self.temporary = Some(project);
+                }
+                Ok(self.open(lineage?))
             }
-            Op::OpenRun { project, id } => {
-                self.require_no_run()?;
-                self.run = Some(self.server.project(&project)?.open_run(&id)?);
+            Op::OpenLineage { project, lineage } => {
+                self.lineage = None;
+                self.lineage = Some(self.server.project(&project)?.lineage(&lineage)?);
                 Ok(Reply::Done)
             }
-            Op::ForkRun {
-                project,
-                run,
-                generation,
-            } => {
-                self.require_no_run()?;
-                let fork = self.server.project(&project)?.fork_run(&run, generation)?;
-                let id = fork.id().to_owned();
-                self.run = Some(fork);
-                Ok(Reply::RunId(id))
+            Op::ForkLineage { source, generation } => {
+                let fork = read!(self.source(&source)?, fork_from(generation))?;
+                Ok(self.open(fork))
             }
-            Op::CloseRun => {
-                self.run = None;
+            Op::CloseLineage => {
+                self.lineage = None;
                 Ok(Reply::Done)
             }
 
-            // --- Primary workflow ---
-            Op::ActivateAll { inputs } => {
-                let run = self.run()?;
-                let config = run.info().config;
-                let mut values = vec![0.0; config.population_size * config.num_outputs];
-                run.activate_all_flat(&inputs, &mut values)?;
-                Ok(Reply::Outputs {
-                    rows: config.population_size as u64,
-                    values,
-                })
-            }
+            // --- The open lineage ---
+            Op::Current => Ok(Reply::Generation(
+                self.open_lineage()?.current().info().into(),
+            )),
             Op::Activate {
                 position: p,
                 inputs,
-            } => Ok(Reply::Outputs {
-                rows: 1,
-                values: self.run()?.activate(position(p), &inputs)?,
-            }),
+            } => {
+                let current = self.open_lineage()?.current();
+                let network = network_at(current, p)?;
+                Ok(Reply::Outputs {
+                    rows: 1,
+                    values: network.try_activate(&inputs)?,
+                })
+            }
+            Op::ActivateAll { inputs } => {
+                let lineage = self.open_lineage()?;
+                let size = lineage.population_size();
+                let mut values = vec![0.0; size * lineage.num_outputs()];
+                lineage.activate_all_flat(&inputs, &mut values)?;
+                Ok(Reply::Outputs {
+                    rows: size as u64,
+                    values,
+                })
+            }
             Op::Evolve { fitness } => {
-                self.run_mut()?.evolve(&fitness)?;
-                Ok(Reply::Done)
-            }
-            Op::Finish { fitness } => {
-                let run = self.run_mut()?;
-                let result = run.finish(&fitness);
-                // Even if only a trailing write failed, the generation is recorded and
-                // the session is over: the run is closed either way.
-                if run.info().finalized {
-                    self.run = None;
-                }
-                result?;
-                Ok(Reply::Done)
+                let lineage = self
+                    .lineage
+                    .as_mut()
+                    .ok_or_else(ErrorPayload::no_open_lineage)?;
+                Ok(Reply::Summary(SummaryInfo::from(
+                    &lineage.evolve(&fitness)?,
+                )))
             }
 
-            // --- Live inspection ---
-            Op::Info => Ok(Reply::Info(self.run()?.info())),
-            Op::Individuals => Ok(Reply::Individuals(self.run()?.individuals())),
-            Op::Individual { position: p } => {
-                Ok(Reply::Individual(self.run()?.individual(position(p))?))
-            }
-            Op::Genome { position: p } => Ok(Reply::Genome(self.run()?.genome(position(p))?)),
-            Op::Species => Ok(Reply::Species(self.run()?.species())),
-
-            // --- Saved runs ---
-            Op::ListRuns { project } => Ok(Reply::Runs(self.server.project(&project)?.runs()?)),
-            Op::ListGenerations { project, run } => Ok(Reply::Generations(
-                self.server.project(&project)?.generations(&run)?,
-            )),
+            // --- Reading ---
+            Op::Info { lineage } => Ok(Reply::Lineage(read!(self.source(&lineage)?, summary())?)),
             Op::Generation {
-                project,
-                run,
+                lineage,
                 generation,
-            } => Ok(Reply::Generation(
-                self.server
-                    .project(&project)?
-                    .generation(&run, generation)?,
-            )),
-            Op::Lineage {
-                project,
-                run,
+            } => {
+                let generation = read!(self.source(&lineage)?, generation(generation))?;
+                Ok(Reply::Generation(GenerationInfo::from(generation.info())))
+            }
+            Op::Genome {
+                lineage,
+                generation,
+                position: p,
+            } => {
+                let source = self.source(&lineage)?;
+                let genome = match source {
+                    Source::Open(open) if open.current().number() == generation => {
+                        individual_genome(open.current(), p)?
+                    }
+                    _ => individual_genome(&read!(source, generation(generation))?, p)?,
+                };
+                Ok(Reply::Genome(genome))
+            }
+            Op::Ancestry {
+                lineage,
                 individual,
-            } => Ok(Reply::Lineage(
-                self.server.project(&project)?.lineage(&run, individual)?,
-            )),
+                generations_back,
+            } => {
+                let source = self.source(&lineage)?;
+                let ancestry = match generations_back {
+                    None => read!(source, ancestry(individual))?,
+                    Some(back) => read!(source, ancestry_within(individual, back))?,
+                };
+                Ok(Reply::Ancestry(ancestry))
+            }
+            Op::Descendants {
+                lineage,
+                individual,
+            } => Ok(Reply::Descendants(read!(
+                self.source(&lineage)?,
+                descendants(individual)
+            )?)),
         }
     }
 
-    fn require_no_run(&self) -> Result<(), ErrorPayload> {
-        match &self.run {
-            None => Ok(()),
-            Some(run) => Err(ErrorPayload::protocol(
-                "run_already_open",
-                format!("run {} is open; close it first", run.id()),
-            )),
-        }
+    /// Make `lineage` the open one, and reply with its ID.
+    fn open(&mut self, lineage: Lineage) -> Reply {
+        let id = lineage.id().clone();
+        self.lineage = Some(lineage);
+        Reply::LineageId(id)
     }
 
-    fn run(&self) -> Result<&Run, ErrorPayload> {
-        self.run.as_ref().ok_or_else(ErrorPayload::no_open_run)
+    fn open_lineage(&self) -> Result<&Lineage, ErrorPayload> {
+        self.lineage
+            .as_ref()
+            .ok_or_else(ErrorPayload::no_open_lineage)
     }
 
-    fn run_mut(&mut self) -> Result<&mut Run, ErrorPayload> {
-        self.run.as_mut().ok_or_else(ErrorPayload::no_open_run)
+    fn source(&self, lineage: &LineageRef) -> Result<Source<'_>, ErrorPayload> {
+        Ok(match lineage {
+            LineageRef::Open => Source::Open(self.open_lineage()?),
+            LineageRef::Saved { project, lineage } => Source::Saved(
+                self.server
+                    .existing_project(project)?
+                    .inspect_lineage(lineage)?,
+            ),
+        })
+    }
+}
+
+/// The network at a position from the wire.
+fn network_at(generation: &Generation, p: u64) -> Result<&tyrosine::Network, TyrosineError> {
+    generation
+        .network(position(p))
+        .ok_or_else(|| out_of_range(generation, p))
+}
+
+fn individual_genome(
+    generation: &Generation,
+    p: u64,
+) -> Result<tyrosine::GenomeView, TyrosineError> {
+    generation
+        .individual(position(p))
+        .map(|i| i.genome())
+        .ok_or_else(|| out_of_range(generation, p))
+}
+
+fn out_of_range(generation: &Generation, p: u64) -> TyrosineError {
+    TyrosineError::PositionOutOfRange {
+        position: position(p),
+        size: generation.len(),
     }
 }
 

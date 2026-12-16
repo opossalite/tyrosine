@@ -3,8 +3,9 @@
 Evolves a network that computes XOR from Python, with `tyrosine-server` doing the
 evolution.
 
-- [`tyrosine_client.py`](tyrosine_client.py): a small client with one method per server
-  operation. Copy it into your own project. Its only dependency is `msgpack`.
+- [`tyrosine_client.py`](tyrosine_client.py): a small client shaped like the Rust
+  library (`Project`, `Lineage`, `LineageHistory`, `Generation`). Copy it into your own
+  project. Its only dependency is `msgpack`.
 - [`xor.py`](xor.py): the XOR program that uses it.
 
 ## Run it
@@ -26,7 +27,8 @@ evolution.
    python xor.py --server tyrosine-server
    ```
 
-Runs are saved in the server's project `xor-example`, created the first time: the
+Lineages are saved in the server's project `xor-example`, created the first time: the
 folder `projects/xor-example/` in the server's root (by default your system's
-application-data folder; see the guide). Use `--in-memory` to not save them. The [user guide](../../docs/USER_GUIDE.md) covers the server, where runs
-are kept, and the protocol.
+application-data folder; see the guide). Use `--temporary` to not keep them. The
+[user guide](../../docs/USER_GUIDE.md) covers the server, where lineages are kept, and
+the protocol.

@@ -22,41 +22,41 @@ Tyrosine can be used two ways:
   or wherever `--root <dir>` says.
 
 The **[user guide](https://github.com/opossalite/tyrosine/blob/master/docs/USER_GUIDE.md)** explains both from the start: installing,
-the evolution loop, settings, projects and saving and resuming runs, where the files are kept and how
+the evolution loop, settings, projects and lineages (saving, resuming, forking, ancestry), where the files are kept and how
 to manage them, and the server protocol for writing a client.
 
 A taste of the Rust library. You score the networks; Tyrosine breeds the next
 generation:
 
 ```rust
-use tyrosine::{GenerationReport, Network, Project, Run, RunConfig, TyrosineError};
+use tyrosine::{GenerationSummary, Lineage, LineageConfig, Network, Project, TyrosineError};
 
 fn main() -> Result<(), TyrosineError> {
-    // A project is the folder where your runs are saved (created if missing).
-    let project: Project = Project::open_or_create("my-project")?;
+    // A project is the folder where your lineages are saved (created if missing).
+    let project: Project = Project::open("my-project")?;
 
     // What to evolve: networks with 2 inputs and 1 output, 150 of them, from seed 42.
-    let config: RunConfig = RunConfig::new(2, 1).population(150).seed(42);
+    let config: LineageConfig = LineageConfig::new(2, 1).population(150).seed(42);
 
-    // Create a new run. Tyrosine gives it an ID ("000001" for the first run);
-    // keep the ID, because it is how you resume the run later.
-    let mut run: Run = project.create_run(config)?;
-    let id: String = run.id().to_owned();
+    // Create a new lineage. Tyrosine gives it an ID ("000001" for the first one);
+    // keep the ID, because it is how you continue the lineage later.
+    let mut lineage: Lineage = project.create_lineage(config)?;
+    let id: String = lineage.id().clone();
 
     for _ in 0..10 {
         // Score every network (higher is better). Tyrosine saves the generation,
         // then breeds the next one from the best networks.
-        let report: GenerationReport = run.evolve_with(|network: &Network| {
+        let summary: GenerationSummary = lineage.evolve_with(|network: &Network| {
             let outputs: Vec<f64> = network.activate(&[1.0, 0.0]);
             outputs[0] // here: the closer the output is to 1, the better
         })?;
-        println!("generation {}: best {:.3}", report.generation, report.best_fitness);
+        println!("generation {}: best {:.3}", summary.generation, summary.best_fitness);
     }
-    drop(run); // done for now (or the program ends, or even crashes)
+    drop(lineage); // done for now (or the program ends, or even crashes)
 
-    // Later, even from another program: resume the run from the same project, by its ID.
-    let run: Run = project.open_run(&id)?;
-    println!("run {id} continues at generation {}", run.generation()); // generation 10
+    // Later, even from another program: continue it from the same project, by its ID.
+    let lineage: Lineage = project.lineage(&id)?;
+    println!("lineage {id} continues at generation {}", lineage.current().number()); // 10
     Ok(())
 }
 ```

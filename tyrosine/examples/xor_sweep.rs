@@ -9,7 +9,7 @@
 //! Reference at the time of writing (seeds 200..400, limit 100): 97% solved, median
 //! generation about 44; all solved within 300 generations.
 
-use tyrosine::{Run, RunConfig};
+use tyrosine::{Lineage, LineageConfig, Project};
 
 const CASES: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
@@ -20,11 +20,13 @@ const CASES: [([f64; 2], f64); 4] = [
 const POPULATION: usize = 150;
 
 /// Fitness `(4 - Σ|error|)²` for every individual, and whether any individual is correct.
-fn evaluate(run: &Run) -> (Vec<f64>, bool) {
+fn evaluate(lineage: &Lineage) -> (Vec<f64>, bool) {
     let mut error = [0.0; POPULATION];
     let mut correct = [true; POPULATION];
     for (input, target) in CASES {
-        let outputs = run.activate_all(&vec![input.to_vec(); POPULATION]).unwrap();
+        let outputs = lineage
+            .activate_all(&vec![input.to_vec(); POPULATION])
+            .unwrap();
         for (i, output) in outputs.iter().enumerate() {
             error[i] += (output[0] - target).abs();
             correct[i] &= (output[0] > 0.5) == (target > 0.5);
@@ -34,15 +36,15 @@ fn evaluate(run: &Run) -> (Vec<f64>, bool) {
     (fitness, correct.contains(&true))
 }
 
-fn solve(seed: u64, limit: u64) -> Option<u64> {
-    let config = RunConfig::new(2, 1).population(POPULATION).seed(seed);
-    let mut run = Run::new(config).unwrap();
-    while run.generation() <= limit {
-        let (fitness, solved) = evaluate(&run);
+fn solve(project: &Project, seed: u64, limit: u64) -> Option<u64> {
+    let config = LineageConfig::new(2, 1).population(POPULATION).seed(seed);
+    let mut lineage = project.create_lineage(config).unwrap();
+    while lineage.num_evaluated().unwrap() <= limit {
+        let (fitness, solved) = evaluate(&lineage);
         if solved {
-            return Some(run.generation());
+            return lineage.num_evaluated().ok();
         }
-        run.evolve(&fitness).unwrap();
+        lineage.evolve(&fitness).unwrap();
     }
     None
 }
@@ -56,8 +58,9 @@ fn main() {
     };
     let (first, count, limit) = (arg(1, 200), arg(2, 200), arg(3, 100));
 
+    let project = Project::temporary().unwrap();
     let mut solved: Vec<u64> = (first..first + count)
-        .filter_map(|seed| solve(seed, limit))
+        .filter_map(|seed| solve(&project, seed, limit))
         .collect();
     solved.sort_unstable();
     let rate = 100.0 * solved.len() as f64 / count as f64;

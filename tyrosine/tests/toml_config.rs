@@ -4,7 +4,7 @@
 
 //! Tests of the TOML configuration readers.
 
-use tyrosine::{Activation, InitialConnectivity, NeatConfig, RunConfig, TyrosineError};
+use tyrosine::{Activation, InitialConnectivity, LineageConfig, NeatConfig, TyrosineError};
 
 fn invalid(result: Result<impl std::fmt::Debug, TyrosineError>) -> String {
     match result {
@@ -117,11 +117,11 @@ fn bad_input_is_an_error_that_says_what_is_wrong() {
     ));
 }
 
-const RUN: &str = "num_inputs = 3\nnum_outputs = 2\npopulation_size = 100\nseed = 99\n";
+const LINEAGE: &str = "num_inputs = 3\nnum_outputs = 2\npopulation_size = 100\nseed = 99\n";
 
 #[test]
-fn run_config_from_toml() {
-    let config = RunConfig::from_toml_str(RUN).unwrap();
+fn lineage_config_from_toml() {
+    let config = LineageConfig::from_toml_str(LINEAGE).unwrap();
     assert_eq!(
         (
             config.num_inputs,
@@ -133,8 +133,8 @@ fn run_config_from_toml() {
     );
     assert_eq!(config.neat, NeatConfig::default());
 
-    let with_neat = RunConfig::from_toml_str(&format!(
-        "{RUN}\n[neat]\nactivation = \"Tanh\"\nadd_connection_rate = 0.3\n"
+    let with_neat = LineageConfig::from_toml_str(&format!(
+        "{LINEAGE}\n[neat]\nactivation = \"Tanh\"\nadd_connection_rate = 0.3\n"
     ))
     .unwrap();
     assert_eq!(with_neat.neat.activation, Activation::Tanh);
@@ -146,49 +146,51 @@ fn run_config_from_toml() {
 }
 
 #[test]
-fn run_config_errors() {
+fn lineage_config_errors() {
     // Required settings.
     for missing in ["num_inputs", "num_outputs", "population_size", "seed"] {
-        let text: String = RUN
+        let text: String = LINEAGE
             .lines()
             .filter(|l| !l.starts_with(missing))
             .collect::<Vec<_>>()
             .join("\n");
-        let message = invalid(RunConfig::from_toml_str(&text));
+        let message = invalid(LineageConfig::from_toml_str(&text));
         assert!(message.contains(missing), "{missing}: {message}");
     }
     // Unknown names, at either level.
-    let message = invalid(RunConfig::from_toml_str(&format!("{RUN}popluation = 5")));
+    let message = invalid(LineageConfig::from_toml_str(&format!(
+        "{LINEAGE}popluation = 5"
+    )));
     assert!(message.contains("popluation"), "{message}");
-    let message = invalid(RunConfig::from_toml_str(&format!(
-        "{RUN}[neat]\nadd_nod_rate = 0.1"
+    let message = invalid(LineageConfig::from_toml_str(&format!(
+        "{LINEAGE}[neat]\nadd_nod_rate = 0.1"
     )));
     assert!(message.contains("add_nod_rate"), "{message}");
     // `neat` must be a table; values in it are validated.
-    invalid(RunConfig::from_toml_str(&format!("neat = 5\n{RUN}")));
-    invalid(RunConfig::from_toml_str(&format!(
-        "{RUN}[neat]\nsurvival_threshold = 0.0"
+    invalid(LineageConfig::from_toml_str(&format!(
+        "neat = 5\n{LINEAGE}"
+    )));
+    invalid(LineageConfig::from_toml_str(&format!(
+        "{LINEAGE}[neat]\nsurvival_threshold = 0.0"
     )));
     // Negative numbers are not valid sizes or seeds.
-    invalid(RunConfig::from_toml_str(&RUN.replace("100", "-100")));
-    invalid(RunConfig::from_toml_str(&RUN.replace("99", "-1")));
+    invalid(LineageConfig::from_toml_str(
+        &LINEAGE.replace("100", "-100"),
+    ));
+    invalid(LineageConfig::from_toml_str(&LINEAGE.replace("99", "-1")));
 }
 
 #[test]
-fn run_config_from_file() {
+fn lineage_config_from_file() {
     let dir = std::env::temp_dir().join(format!("tyrosine-toml-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("run.toml");
-    std::fs::write(&path, RUN).unwrap();
-    assert_eq!(RunConfig::from_toml_file(&path).unwrap().seed, 99);
+    let path = dir.join("lineage.toml");
+    std::fs::write(&path, LINEAGE).unwrap();
+    assert_eq!(LineageConfig::from_toml_file(&path).unwrap().seed, 99);
 
-    match RunConfig::from_toml_file(dir.join("missing.toml")) {
-        Err(TyrosineError::Persistence {
-            committed: false,
-            path,
-            ..
-        }) => {
+    match LineageConfig::from_toml_file(dir.join("missing.toml")) {
+        Err(TyrosineError::Persistence { path, .. }) => {
             assert!(path.ends_with("missing.toml"), "{path}");
         }
         other => panic!("expected a Persistence error, got {other:?}"),

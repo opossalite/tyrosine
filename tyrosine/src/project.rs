@@ -2,110 +2,136 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Projects: folders that hold runs.
+//! Projects: folders that hold lineages.
 //!
-//! A [`Project`] is a folder on disk holding any number of runs, each in
-//! `runs/<run id>/`. It is how runs are created, resumed, forked and looked at.
+//! A [`Project`] is a folder holding any number of lineages, each in
+//! `lineages/<lineage id>/`. It is how lineages are created, continued and looked at.
 //!
-//! Reading (listing runs, generations and lineages) never writes and never takes a lock,
-//! so it can be done while runs are active, in this or another process. Every file is
-//! replaced atomically, so it always sees complete files; a generation that is being
-//! recorded right now is either there or not yet. It always reads what is actually on
-//! disk: the manifest (a cache, see `manifest.rs`) is not used, so a stale manifest can
-//! never show up here.
+//! Listing and inspecting never write and never take a lock, so they work while
+//! lineages are being evolved, in this or another process. Every file is replaced
+//! atomically, so readers always see complete files; a generation that is being saved
+//! right now is either there or not yet.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Once};
+use std::time::{Duration, SystemTime};
 
 use crate::error::TyrosineError;
-use crate::persist;
-use crate::population::{IndividualId, Parents};
-use crate::run::{
-    ForkOrigin, LoadedGeneration, Run, RunConfig, RunId, is_plain_name, load_generation,
-    read_run_file, run_config,
+use crate::lineage::{
+    Lineage, LineageConfig, LineageHistory, is_plain_name, lineage_summary, read_lineage_file,
 };
+use crate::manifest;
 use crate::storage::{DirStorage, Storage};
-use crate::views::{GenerationSummary, GenomeView, IndividualView, SpeciesView};
+use crate::views::LineageSummary;
 
-/// A folder that holds runs: where runs are created, resumed, forked and looked at.
+/// A folder that holds lineages: where lineages are created, continued and looked at.
 ///
-/// A project is any folder with a `runs/` subfolder. Keep it in Tyrosine's default
-/// location, shared with `tyrosine-server`, with [`Project::named`], or choose the
-/// folder yourself with [`Project::open_or_create`] ([`Project::create`] and
-/// [`Project::open`] are the strict forms):
+/// Keep it in Tyrosine's default location, shared with `tyrosine-server`, with
+/// [`Project::named`], choose the folder yourself with [`Project::open`], or use a
+/// [`Project::temporary`] one that is deleted when you are done:
 ///
 /// ```no_run
-/// use tyrosine::{Project, Run, RunConfig};
+/// use tyrosine::{Lineage, LineageConfig, Project};
 ///
 /// # fn main() -> Result<(), tyrosine::TyrosineError> {
 /// // A named project in the default location, which the server sees too...
 /// let project: Project = Project::named("xor")?;
 /// // ...or a folder you choose.
-/// let mine: Project = Project::open_or_create("experiments/xor")?;
+/// let mine: Project = Project::open("experiments/xor")?;
 ///
-/// let run: Run = project.create_run(RunConfig::new(2, 1))?; // ID "000001"
-/// drop(run);
-/// let run: Run = project.open_run("000001")?; // resumed
+/// let lineage: Lineage = project.create_lineage(LineageConfig::new(2, 1))?; // "000001"
+/// drop(lineage);
+/// let lineage: Lineage = project.lineage("000001")?; // continued
 /// # Ok(())
 /// # }
 /// ```
 ///
 /// A `Project` is only a handle: any number of them may refer to the same folder, in
-/// any number of processes. Each run inside can be open in only one place at a time.
+/// any number of processes. Each lineage inside can be open for evolving in only one
+/// place at a time.
 pub struct Project {
     storage: Arc<dyn Storage>,
     path: PathBuf,
+    /// Set for a temporary project: deletes the folder when the last handle goes.
+    temp: Option<Arc<TempDir>>,
 }
 
-/// A run found in a project.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct RunSummary {
-    /// The run's ID.
-    pub id: RunId,
-    /// The configuration the run was created with.
-    pub config: RunConfig,
-    /// The newest recorded generation, if any.
-    pub latest_generation: Option<u64>,
-    /// Where the run was forked from, if it is a fork.
-    pub forked_from: Option<ForkOrigin>,
+/// The folder names of temporary projects: `tyrosine-temp-<pid>-<n>`.
+const TEMP_PREFIX: &str = "tyrosine-temp-";
+/// The file in a temporary project's folder that its owner keeps locked.
+const TEMP_LOCK: &str = "temporary.lock";
+/// Leftover temporary projects younger than this are never deleted, so a sweep cannot
+/// catch another process between creating a folder and locking it.
+const TEMP_MIN_AGE: Duration = Duration::from_secs(60);
+
+/// A temporary project's folder, deleted when dropped.
+///
+/// Its owner holds an operating-system lock on `temporary.lock` inside it while it
+/// exists. A process that is killed releases its locks, so its folders can be told apart
+/// from ones in use and deleted later ([`sweep_temporary`]).
+pub(crate) struct TempDir {
+    path: PathBuf,
+    lock: Option<File>,
 }
 
-/// One recorded generation: the population as it was when its fitness was submitted.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct GenerationRecord {
-    /// Best and mean fitness, and the number of species.
-    pub summary: GenerationSummary,
-    /// In population order, with `fitness` set.
-    pub individuals: Vec<IndividualView>,
-    /// `genomes[i]` belongs to `individuals[i]`.
-    pub genomes: Vec<GenomeView>,
-    /// The species of this generation. Their `best_fitness` includes this generation's
-    /// fitness.
-    pub species: Vec<SpeciesView>,
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Release the lock first: on Windows, an open file cannot be deleted.
+        drop(self.lock.take());
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
-/// The ancestry and descendants of an individual, within the recorded generations.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct Lineage {
-    /// The individual this is about.
-    pub individual: IndividualId,
-    /// The generations in which this individual exists (more than one for elites).
-    pub generations: Vec<u64>,
-    /// Every ancestor, each with its parents, nearest first.
-    pub ancestors: Vec<(IndividualId, Parents)>,
-    /// Every individual descending from this one, in order of first appearance.
-    pub descendants: Vec<IndividualId>,
+/// Delete the temporary projects in `base` that nobody uses any more: left behind by a
+/// process that was killed, so its folders were never deleted. A folder is deleted when
+/// its lock is free and it is at least `min_age` old; anything that cannot be read or
+/// deleted is left alone.
+fn sweep_temporary(base: &Path, min_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let old_enough = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= min_age)
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) || !path.is_dir() {
+            continue;
+        }
+        let lock_path = path.join(TEMP_LOCK);
+        let unused = match File::open(&lock_path) {
+            // The lock is free: its owner is gone. (Released at once, before deleting.)
+            Ok(file) => old_enough(&lock_path) && file.try_lock().is_ok(),
+            // No lock file: the owner was killed between creating the folder and its
+            // lock file.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => old_enough(&path),
+            Err(_) => false,
+        };
+        if unused {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 impl Project {
-    // --- Finding a project -----------------------------------------------------------
+    /// Open the project in the folder `path`, creating it (and any missing parent
+    /// folders) if it does not exist yet. The folder may hold other files.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Project, TyrosineError> {
+        let path = path.into();
+        create_lineages_folder(&path)?;
+        Ok(Project {
+            storage: Arc::new(DirStorage::new(path.clone())),
+            path,
+            temp: None,
+        })
+    }
 
     /// Open the project called `name` in Tyrosine's default location, creating it first
     /// if there is none. The default location is your system's folder for application
@@ -113,51 +139,46 @@ impl Project {
     /// too, so a project made here can also be used through the server, and the other
     /// way round.
     ///
-    /// `name` must be 1 to 64 ASCII letters, digits, `-` or `_`. To keep a project in a
-    /// folder of your choice instead, use [`Project::open_or_create`].
+    /// `name` must be 1 to 64 ASCII letters, digits, `-` or `_`.
     pub fn named(name: &str) -> Result<Project, TyrosineError> {
-        Project::open_or_create(Project::default_path(name)?)
+        Project::open(Project::default_path(name)?)
     }
 
-    /// Create a new project in the folder `path`. The folder may already exist (and may
-    /// hold other files), but must not already be a project.
-    pub fn create(path: impl Into<PathBuf>) -> Result<Project, TyrosineError> {
-        let path = path.into();
-        if is_project(&path) {
-            return Err(TyrosineError::ProjectExists {
-                path: path.display().to_string(),
+    /// A project in a new folder in the system's temporary folder, deleted once this
+    /// `Project` and every [`Lineage`] and [`LineageHistory`] opened from it are gone.
+    /// For tests and experiments you do not want to keep.
+    ///
+    /// The first call in a process also deletes the temporary projects of programs that
+    /// were killed before they could delete their own.
+    pub fn temporary() -> Result<Project, TyrosineError> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        static SWEEP: Once = Once::new();
+        let base = std::env::temp_dir();
+        SWEEP.call_once(|| sweep_temporary(&base, TEMP_MIN_AGE));
+        loop {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("{TEMP_PREFIX}{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(fs_error(&path, e)),
+            }
+            let mut temp = TempDir {
+                path: path.clone(),
+                lock: None,
+            };
+            let lock_path = path.join(TEMP_LOCK);
+            let lock = File::create(&lock_path).map_err(|e| fs_error(&lock_path, e))?;
+            lock.try_lock()
+                .map_err(|e| fs_error(&lock_path, std::io::Error::other(e.to_string())))?;
+            temp.lock = Some(lock);
+            let temp = Arc::new(temp);
+            create_lineages_folder(&path)?;
+            return Ok(Project {
+                storage: Arc::new(DirStorage::temporary(path.clone())),
+                path,
+                temp: Some(temp),
             });
-        }
-        Project::open_or_create(path)
-    }
-
-    /// Open the existing project in the folder `path`.
-    pub fn open(path: impl Into<PathBuf>) -> Result<Project, TyrosineError> {
-        let path = path.into();
-        if !is_project(&path) {
-            return Err(TyrosineError::ProjectNotFound {
-                path: path.display().to_string(),
-            });
-        }
-        Ok(Project::at(path))
-    }
-
-    /// Open the project in the folder `path`, creating it first if there is none.
-    pub fn open_or_create(path: impl Into<PathBuf>) -> Result<Project, TyrosineError> {
-        let path = path.into();
-        let runs = path.join("runs");
-        std::fs::create_dir_all(&runs).map_err(|e| TyrosineError::Persistence {
-            committed: false,
-            path: runs.display().to_string(),
-            message: e.to_string(),
-        })?;
-        Ok(Project::at(path))
-    }
-
-    fn at(path: PathBuf) -> Project {
-        Project {
-            storage: Arc::new(DirStorage::new(path.clone())),
-            path,
         }
     }
 
@@ -166,6 +187,7 @@ impl Project {
         Project {
             storage,
             path: PathBuf::from("(memory)"),
+            temp: None,
         }
     }
 
@@ -174,214 +196,63 @@ impl Project {
         &self.path
     }
 
-    // --- Runs ------------------------------------------------------------------------
-
-    /// Create a new run and its generation 0.
+    /// Every lineage in the project, sorted by ID.
     ///
-    /// The run gets the next free ID (`000001`, `000002`, …) and lives in
-    /// `runs/<id>/`. From then on every evaluated generation is saved as soon as it is
-    /// submitted, so the run can be resumed with [`Project::open_run`] (keep its
-    /// [`Run::id`]), forked with [`Project::fork_run`] and looked at with the methods
-    /// below.
-    pub fn create_run(&self, config: RunConfig) -> Result<Run, TyrosineError> {
-        Run::create_in(self.storage.clone(), config)
-    }
-
-    /// Open the run `id` to continue it, repairing anything an interrupted operation
-    /// left behind.
-    ///
-    /// A run can be open in only one `Run` at a time, in this or any other process.
-    /// Opening it again returns [`TyrosineError::RunBusy`] until the first one is dropped.
-    pub fn open_run(&self, id: &str) -> Result<Run, TyrosineError> {
-        Run::open_in(self.storage.clone(), id)
-    }
-
-    /// Start a new run from generation `generation` of the run `source`.
-    ///
-    /// The new run gets its own ID. Its current generation is the source's generation
-    /// `generation` exactly as it was before that generation was evaluated, so the next
-    /// fitness submission decides how the fork continues: submitting the same fitness as
-    /// the source did reproduces the source's next generation exactly, and different
-    /// fitness gives a new, equally deterministic branch. Recorded generations
-    /// `0..generation` are copied, so the new run's history is complete on its own.
-    /// The source run is not changed.
-    pub fn fork_run(&self, source: &str, generation: u64) -> Result<Run, TyrosineError> {
-        Run::fork_in(self.storage.clone(), source, generation)
-    }
-
-    // --- Looking at runs (read-only) -------------------------------------------------
-
-    /// Every run in the project, by ID.
-    ///
-    /// Folders without a `run.msgpack` are skipped: they are left over from a crash
-    /// while creating a run. A run whose `run.msgpack` exists but cannot be read is an
-    /// error, so damage is never hidden.
-    pub fn runs(&self) -> Result<Vec<RunSummary>, TyrosineError> {
-        let mut runs = Vec::new();
-        for id in self.list("runs")? {
-            let file = match read_run_file(self.storage.as_ref(), &id) {
-                Ok(file) => file,
-                Err(TyrosineError::RunNotFound { .. }) => continue,
+    /// Folders without a `lineage.msgpack` are skipped: they are left over from a crash
+    /// while creating a lineage. A lineage whose `lineage.msgpack` exists but cannot be
+    /// read is an error, so damage is never hidden. Always what is on disk: the
+    /// manifest's cached best fitness is used only when it agrees with the generation
+    /// files.
+    pub fn lineages(&self) -> Result<Vec<LineageSummary>, TyrosineError> {
+        let cache = manifest::read(self.storage.as_ref()).unwrap_or_default();
+        let ids = self
+            .storage
+            .list("lineages")
+            .map_err(|e| crate::lineage::io_error("lineages", e))?;
+        let mut lineages = Vec::new();
+        for id in ids {
+            match read_lineage_file(self.storage.as_ref(), &id) {
+                Ok(_) => {}
+                Err(TyrosineError::LineageNotFound { .. }) => continue,
                 Err(e) => return Err(e),
-            };
-            runs.push(RunSummary {
-                latest_generation: self.recorded_generations(&id)?.last().copied(),
-                config: run_config(&file),
-                forked_from: file.forked_from.as_ref().map(|f| ForkOrigin {
-                    run: f.run.clone(),
-                    generation: f.generation,
-                }),
-                id,
-            });
+            }
+            let cached = cache.lineages.iter().find(|e| e.id == id);
+            lineages.push(lineage_summary(&self.storage, &id, cached)?);
         }
-        Ok(runs)
+        Ok(lineages)
     }
 
-    /// The recorded (evaluated) generation numbers of a run, ascending.
-    pub fn generations(&self, run: &str) -> Result<Vec<u64>, TyrosineError> {
-        read_run_file(self.storage.as_ref(), run)?;
-        self.recorded_generations(run)
+    /// Create a lineage with the next free ID (`000001`, `000002`, …) and open it.
+    /// Its current generation is generation 0, made from the seed.
+    pub fn create_lineage(&self, config: LineageConfig) -> Result<Lineage, TyrosineError> {
+        Lineage::create_in(self.storage.clone(), config, self.temp.clone())
     }
 
-    /// One recorded generation.
-    pub fn generation(
-        &self,
-        run: &str,
-        generation: u64,
-    ) -> Result<GenerationRecord, TyrosineError> {
-        let LoadedGeneration {
-            record, population, ..
-        } = load_generation(self.storage.as_ref(), run, generation)?;
-
-        let individuals: Vec<_> = population
-            .individuals()
-            .iter()
-            .zip(&record.fitness)
-            .enumerate()
-            .map(|(position, (i, &f))| IndividualView::new(position, i, Some(f)))
-            .collect();
-        let genomes = population
-            .individuals()
-            .iter()
-            .map(|i| GenomeView::from_genome(&i.genome))
-            .collect();
-
-        // The stored species were last updated before this generation was evaluated;
-        // bring in this generation's fitness the way `evolve` does.
-        let species = population
-            .species()
-            .iter()
-            .map(|s| {
-                let mut s = s.clone();
-                let best = s
-                    .members
-                    .iter()
-                    .map(|&m| record.fitness[m])
-                    .fold(f64::NEG_INFINITY, f64::max);
-                s.record_fitness(best, generation);
-                SpeciesView::from_species(&s)
-            })
-            .collect();
-
-        Ok(GenerationRecord {
-            summary: GenerationSummary {
-                generation,
-                best_fitness: record.summary.best_fitness,
-                mean_fitness: record.summary.mean_fitness,
-                num_species: record.summary.num_species as usize,
-            },
-            individuals,
-            genomes,
-            species,
-        })
-    }
-
-    /// The ancestry and descendants of an individual.
+    /// Open the lineage `id` to continue evolving it.
     ///
-    /// Only recorded generations are searched, so an individual of the current,
-    /// not yet evaluated generation is not found, and the last recorded generation's
-    /// individuals have no descendants yet. This reads every recorded generation of the
-    /// run, which is fine for now; an index can come later.
-    pub fn lineage(&self, run: &str, individual: IndividualId) -> Result<Lineage, TyrosineError> {
-        let generations = self.generations(run)?;
-
-        // What each individual descended from (an ID always has the same parents), and
-        // the generations of the one we are asked about, in order of first appearance.
-        let mut parents: BTreeMap<IndividualId, Parents> = BTreeMap::new();
-        let mut appears_in = Vec::new();
-        let mut descendants = Vec::new();
-        let mut descendant_set = BTreeSet::new();
-        for &g in &generations {
-            let loaded = load_generation(self.storage.as_ref(), run, g)?;
-            let mut present = false;
-            for ind in loaded.population.individuals() {
-                present |= ind.id == individual;
-                if parents.insert(ind.id, ind.parents).is_some() {
-                    continue; // an elite carried over from an earlier generation
-                }
-                let derives = parent_ids(ind.parents)
-                    .iter()
-                    .any(|p| *p == individual || descendant_set.contains(p));
-                if derives {
-                    descendant_set.insert(ind.id);
-                    descendants.push(ind.id);
-                }
-            }
-            if present {
-                appears_in.push(g);
-            }
-        }
-        if appears_in.is_empty() {
-            return Err(TyrosineError::IndividualNotFound {
-                run: run.to_owned(),
-                individual,
-            });
-        }
-
-        // Ancestors, breadth first, so the nearest come first.
-        let mut ancestors = Vec::new();
-        let mut seen = BTreeSet::from([individual]);
-        let mut queue: VecDeque<IndividualId> = parent_ids(parents[&individual]).into();
-        while let Some(id) = queue.pop_front() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some(&p) = parents.get(&id) else {
-                return Err(TyrosineError::Corrupt {
-                    path: format!("runs/{run}/generations"),
-                    message: format!("individual {id} is a parent but is not recorded anywhere"),
-                });
-            };
-            ancestors.push((id, p));
-            queue.extend(parent_ids(p));
-        }
-
-        Ok(Lineage {
-            individual,
-            generations: appears_in,
-            ancestors,
-            descendants,
-        })
+    /// A lineage can be open in only one `Lineage` at a time, in this or any other
+    /// process: opening it again is [`TyrosineError::LineageBusy`] until the first one
+    /// is dropped. To only read it, use [`Project::inspect_lineage`].
+    pub fn lineage(&self, id: impl AsRef<str>) -> Result<Lineage, TyrosineError> {
+        Lineage::open_in(self.storage.clone(), id.as_ref(), self.temp.clone())
     }
 
-    fn list(&self, dir: &str) -> Result<Vec<String>, TyrosineError> {
-        self.storage
-            .list(dir)
-            .map_err(|e| TyrosineError::Persistence {
-                committed: false,
-                path: dir.to_owned(),
-                message: e.to_string(),
-            })
+    /// Open the lineage `id` read-only. Never locks, so it works while the lineage is
+    /// being evolved elsewhere.
+    pub fn inspect_lineage(&self, id: impl AsRef<str>) -> Result<LineageHistory, TyrosineError> {
+        LineageHistory::open_in(self.storage.clone(), id.as_ref(), self.temp.clone())
     }
+}
 
-    fn recorded_generations(&self, run: &str) -> Result<Vec<u64>, TyrosineError> {
-        let mut generations: Vec<u64> = self
-            .list(&format!("runs/{run}/generations"))?
-            .iter()
-            .filter_map(|n| persist::parse_generation_file_name(n))
-            .collect();
-        generations.sort_unstable();
-        Ok(generations)
+fn create_lineages_folder(path: &Path) -> Result<(), TyrosineError> {
+    let lineages = path.join("lineages");
+    std::fs::create_dir_all(&lineages).map_err(|e| fs_error(&lineages, e))
+}
+
+fn fs_error(path: &Path, e: std::io::Error) -> TyrosineError {
+    TyrosineError::Persistence {
+        path: path.display().to_string(),
+        message: e.to_string(),
     }
 }
 
@@ -400,7 +271,6 @@ impl Project {
     /// `name` must be 1 to 64 ASCII letters, digits, `-` or `_`.
     pub fn default_path(name: &str) -> Result<PathBuf, TyrosineError> {
         let root = Project::default_root().ok_or_else(|| TyrosineError::Persistence {
-            committed: false,
             path: String::new(),
             message: "no home folder found for Tyrosine's default location".into(),
         })?;
@@ -429,13 +299,7 @@ impl Project {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                return Err(TyrosineError::Persistence {
-                    committed: false,
-                    path: dir.display().to_string(),
-                    message: e.to_string(),
-                });
-            }
+            Err(e) => return Err(fs_error(&dir, e)),
         };
         let mut names: Vec<String> = entries
             .filter_map(Result::ok)
@@ -456,9 +320,9 @@ impl Project {
     }
 }
 
-/// A folder is a project if it has a `runs/` folder.
+/// A folder is a project if it has a `lineages/` folder.
 fn is_project(path: &Path) -> bool {
-    path.join("runs").is_dir()
+    path.join("lineages").is_dir()
 }
 
 /// [`Project::default_root`], with the environment as a parameter so the rules can be
@@ -476,71 +340,64 @@ fn default_root_from(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> 
     Some(base.join("tyrosine"))
 }
 
-fn parent_ids(parents: Parents) -> Vec<IndividualId> {
-    match parents {
-        Parents::None => vec![],
-        Parents::One(a) => vec![a],
-        Parents::Two(a, b) => vec![a, b],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::NeatConfig;
-    use crate::run::{Run, memory_storage};
+    use crate::storage::MemStorage;
 
-    fn config() -> RunConfig {
-        RunConfig {
-            num_inputs: 2,
-            num_outputs: 1,
-            population_size: 20,
-            seed: 11,
-            neat: NeatConfig::default(),
-        }
+    fn config() -> LineageConfig {
+        LineageConfig::new(2, 1).population(20).seed(11)
     }
 
     #[test]
-    fn works_on_in_memory_storage_and_never_writes() {
-        let storage = memory_storage();
-        let mut run = Run::create_in(storage.clone(), config()).unwrap();
+    fn listing_and_inspecting_never_write() {
+        let storage = Arc::new(MemStorage::new());
+        let project = Project::with_storage(storage.clone());
+        let mut lineage = project.create_lineage(config()).unwrap();
         for _ in 0..4 {
             let fitness: Vec<f64> = (0..20).map(|i| f64::from(i % 7)).collect();
-            run.evolve(&fitness).unwrap();
+            lineage.evolve(&fitness).unwrap();
         }
-        let id = run.id().to_owned();
+        let id = lineage.id().clone();
 
         // From here on any write would fail and mark the storage as crashed.
         storage.crash_after(0);
-        let history = Project::with_storage(storage.clone());
-        let runs = history.runs().unwrap();
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].latest_generation, Some(3));
-        assert_eq!(history.generations(&id).unwrap(), vec![0, 1, 2, 3]);
-        let record = history.generation(&id, 2).unwrap();
-        assert_eq!(record.individuals.len(), 20);
-        assert_eq!(record.summary.best_fitness, 6.0);
-        let some = record.individuals[0].id;
-        history.lineage(&id, some).unwrap();
+        let listed = project.lineages().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].num_evaluated, 4);
+        assert_eq!(listed[0].best_fitness, Some(6.0));
+        let history = project.inspect_lineage(&id).unwrap();
+        assert_eq!(history.num_evaluated().unwrap(), 4);
+        let generation = history.generation(2).unwrap();
+        assert_eq!(generation.len(), 20);
+        assert_eq!(generation.summary().unwrap().best_fitness, 6.0);
+        let some = generation.individual(0).unwrap().id();
+        history.ancestry(some).unwrap();
+        history.descendants(some).unwrap();
         assert!(!storage.crashed(), "reading must not write");
     }
 
     #[test]
     fn a_missing_or_future_generation_is_not_found() {
-        let storage = memory_storage();
-        let run = Run::create_in(storage.clone(), config()).unwrap();
-        let history = Project::with_storage(storage);
-        assert_eq!(history.generations(run.id()).unwrap(), Vec::<u64>::new());
-        assert_eq!(
-            history.generation(run.id(), 0),
-            Err(TyrosineError::GenerationNotFound {
-                run: run.id().to_owned(),
-                generation: 0
-            })
-        );
+        let project = Project::with_storage(Arc::new(MemStorage::new()));
+        let lineage = project.create_lineage(config()).unwrap();
+        let history = project.inspect_lineage(lineage.id()).unwrap();
+        assert_eq!(history.num_evaluated().unwrap(), 0);
         assert!(matches!(
-            history.lineage(run.id(), 0),
+            history.generation(0),
+            Err(TyrosineError::GenerationNotFound { generation: 0, .. })
+        ));
+        assert!(matches!(
+            history.ancestry(0),
             Err(TyrosineError::IndividualNotFound { .. })
+        ));
+        assert!(matches!(
+            project.inspect_lineage("000009"),
+            Err(TyrosineError::LineageNotFound { .. })
+        ));
+        assert!(matches!(
+            project.inspect_lineage("../x"),
+            Err(TyrosineError::LineageNotFound { .. })
         ));
     }
 
@@ -553,50 +410,109 @@ mod tests {
     }
 
     #[test]
-    fn create_open_and_open_or_create_agree_on_what_a_project_is() {
-        let path = scratch("modes");
-        // Nothing there yet: open refuses, create and open_or_create work.
-        assert!(matches!(
-            Project::open(&path),
-            Err(TyrosineError::ProjectNotFound { .. })
-        ));
-        let project = Project::create(&path).unwrap();
+    fn open_creates_and_reopens() {
+        let path = scratch("open");
+        let project = Project::open(&path).unwrap();
         assert_eq!(project.path(), path);
-        assert!(path.join("runs").is_dir());
-        assert!(project.runs().unwrap().is_empty());
-        // Now it exists: create refuses, the others open it.
-        assert!(matches!(
-            Project::create(&path),
-            Err(TyrosineError::ProjectExists { .. })
-        ));
-        Project::open(&path).unwrap();
-        Project::open_or_create(&path).unwrap();
+        assert!(path.join("lineages").is_dir());
+        assert!(project.lineages().unwrap().is_empty());
 
-        // A run made through one handle is seen, resumed and forked through another.
-        let mut run = project.create_run(config()).unwrap();
-        let id = run.id().to_owned();
-        assert_eq!(id, "000001");
-        run.evolve(&[1.0; 20]).unwrap();
-        drop(run);
+        // A lineage made through one handle is seen, continued and forked through another.
+        let mut lineage = project.create_lineage(config()).unwrap();
+        assert_eq!(lineage.id(), "000001");
+        lineage.evolve(&[1.0; 20]).unwrap();
+        drop(lineage);
         let other = Project::open(&path).unwrap();
-        assert_eq!(other.runs().unwrap()[0].id, id);
-        assert_eq!(other.open_run(&id).unwrap().generation(), 1);
-        let fork = other.fork_run(&id, 0).unwrap();
+        assert_eq!(other.lineages().unwrap()[0].id, "000001");
+        assert_eq!(other.lineage("000001").unwrap().num_evaluated().unwrap(), 1);
+        let fork = other
+            .inspect_lineage("000001")
+            .unwrap()
+            .fork_from(0)
+            .unwrap();
         assert_eq!(fork.id(), "000002");
         drop(fork);
-        assert_eq!(project.runs().unwrap().len(), 2);
+        assert_eq!(project.lineages().unwrap().len(), 2);
         std::fs::remove_dir_all(&path).unwrap();
 
         // A folder with other files becomes a project without disturbing them.
         let path = scratch("existing");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("notes.txt"), "mine").unwrap();
-        Project::create(&path).unwrap();
+        Project::open(&path).unwrap();
         assert_eq!(
             std::fs::read_to_string(path.join("notes.txt")).unwrap(),
             "mine"
         );
         std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn a_temporary_project_is_deleted_after_its_last_handle() {
+        let project = Project::temporary().unwrap();
+        let path = project.path().to_owned();
+        assert!(path.join("lineages").is_dir());
+        let other = Project::temporary().unwrap();
+        assert_ne!(
+            other.path(),
+            path,
+            "each temporary project has its own folder"
+        );
+
+        let mut lineage = project.create_lineage(config()).unwrap();
+        lineage.evolve(&[1.0; 20]).unwrap();
+        let history = project.inspect_lineage(lineage.id()).unwrap();
+        drop(project);
+        assert!(path.is_dir(), "the lineages keep it alive");
+        let fork = history.fork_from(0).unwrap();
+        drop(lineage);
+        drop(history);
+        assert!(path.is_dir());
+        drop(fork);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_sweep_deletes_only_unused_temporary_projects() {
+        let base = scratch("sweep");
+        let made = |name: &str, with_lock: bool| {
+            let path = base.join(name);
+            std::fs::create_dir_all(path.join("lineages")).unwrap();
+            if with_lock {
+                File::create(path.join(TEMP_LOCK)).unwrap();
+            }
+            path
+        };
+        let in_use = made("tyrosine-temp-1-0", true);
+        let held = File::open(in_use.join(TEMP_LOCK)).unwrap();
+        held.try_lock().unwrap();
+        let abandoned = made("tyrosine-temp-2-0", true);
+        let half_made = made("tyrosine-temp-3-0", false);
+        let not_ours = made("something-else", false);
+
+        // Too young: nothing is deleted.
+        sweep_temporary(&base, Duration::from_secs(3600));
+        for path in [&in_use, &abandoned, &half_made, &not_ours] {
+            assert!(path.exists(), "{}", path.display());
+        }
+        // Old enough: only the folders without a live owner go.
+        sweep_temporary(&base, Duration::ZERO);
+        assert!(in_use.exists() && not_ours.exists());
+        assert!(!abandoned.exists() && !half_made.exists());
+        drop(held);
+        sweep_temporary(&base, Duration::ZERO);
+        assert!(!in_use.exists(), "free once its owner is gone");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_temporary_project_is_locked_while_in_use() {
+        let project = Project::temporary().unwrap();
+        let lock = File::open(project.path().join(TEMP_LOCK)).unwrap();
+        assert!(lock.try_lock().is_err(), "held by its owner");
+        let path = project.path().to_owned();
+        drop(project);
+        assert!(!path.exists());
     }
 
     #[test]
@@ -607,12 +523,12 @@ mod tests {
             "a missing root has none"
         );
         for name in ["b", "a-1"] {
-            Project::create(Project::path_in_root(&root, name).unwrap()).unwrap();
+            Project::open(Project::path_in_root(&root, name).unwrap()).unwrap();
         }
-        // Not projects: a stray file, a folder without runs/, an unusable name.
+        // Not projects: a stray file, a folder without lineages/, an unusable name.
         std::fs::write(root.join("projects").join("file"), "").unwrap();
         std::fs::create_dir_all(root.join("projects").join("empty")).unwrap();
-        std::fs::create_dir_all(root.join("projects").join("bad name").join("runs")).unwrap();
+        std::fs::create_dir_all(root.join("projects").join("bad name").join("lineages")).unwrap();
         assert_eq!(Project::list_in_root(&root).unwrap(), ["a-1", "b"]);
         assert!(matches!(
             Project::path_in_root(&root, ".."),

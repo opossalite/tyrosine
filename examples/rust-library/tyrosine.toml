@@ -1,5 +1,5 @@
-# The configuration of a new run. Every run stores its own copy, so editing this file
-# never changes a run that already exists.
+# The configuration of a new lineage. Every lineage stores its own copy, so editing this
+# file never changes a lineage that already exists.
 
 num_inputs = 2       # not counting the bias input, which Tyrosine adds itself
 num_outputs = 1

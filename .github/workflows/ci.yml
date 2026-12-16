@@ -67,6 +67,7 @@ jobs:
           cargo run --release -- new
           cargo run --release -- list
           cargo run --release -- resume 000001
+          cargo run --release -- fork 000001 5
       - name: Rust, through the server
         run: |
           cargo build --release --manifest-path examples/rust-server-client/Cargo.toml

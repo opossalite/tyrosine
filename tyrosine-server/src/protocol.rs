@@ -23,20 +23,20 @@
 //! 2. The client sends `Request`s one at a time; each gets exactly one `Response` with
 //!    the same `id`. Messages that cannot be understood get a response with `id` 0.
 //!
-//! Each connection is a session with at most one open run. When the connection drops,
-//! the run is closed, not finalized.
+//! Each connection is a session with at most one open lineage. When the connection
+//! drops, the lineage is closed, and the session's temporary project, if any, is deleted.
 
 use std::io::{self, Read, Write};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tyrosine::{
-    GenerationRecord, GenomeView, IndividualView, Lineage, RunConfig, RunInfo, RunSummary,
-    SpeciesView, TyrosineError,
+    Ancestry, GenerationSummary, GenomeView, IndividualId, IndividualView, LineageConfig,
+    LineageSummary, SpeciesView, TyrosineError,
 };
 
 /// The protocol version. The server only talks to clients that send the same number.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The largest frame, in bytes, that either side accepts.
 pub const MAX_FRAME_BYTES: u32 = 256 * 1024 * 1024;
@@ -87,129 +87,130 @@ pub enum ServerMessage {
     },
 }
 
+/// Which lineage a read operation is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineageRef {
+    /// The lineage open in this session (`no_open_lineage` if there is none).
+    Open,
+    /// Any saved lineage, read without locking it, like a
+    /// [`LineageHistory`](tyrosine::LineageHistory).
+    Saved {
+        /// The project's name.
+        project: String,
+        /// The lineage's ID.
+        lineage: String,
+    },
+}
+
 /// What a client can ask for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
-    // --- Projects (no open run needed) ---
-    /// Create a project: a named folder of runs in the server's root. Fails with
-    /// `project_exists` if there already is one. → `Reply::Done`
-    CreateProject {
-        /// 1 to 64 ASCII letters, digits, `-` or `_`.
-        name: String,
-    },
+    // --- Projects ---
     /// The names of all projects, sorted. → `Reply::Projects`
     ListProjects,
+    /// The lineages of a project. → `Reply::Lineages`
+    ListLineages {
+        /// The project's name.
+        project: String,
+    },
 
-    // --- Session ---
-    /// Create a run in a project, and open it. The project is created if there is none.
-    /// Every evaluated generation is saved. → `Reply::RunId`
-    CreateRun {
+    // --- Session: at most one open lineage; opening one closes the previous one ---
+    /// Create a lineage in a project, and open it. The project is created if there is
+    /// none. → `Reply::LineageId`
+    CreateLineage {
         /// The project's name: 1 to 64 ASCII letters, digits, `-` or `_`.
         project: String,
-        /// The configuration of the run.
-        config: RunConfig,
+        /// The configuration of the lineage.
+        config: LineageConfig,
     },
-    /// Create a run that is never saved, and open it. It ends with the session; its ID is
-    /// `memory`. → `Reply::RunId`
-    CreateRunInMemory {
-        /// The configuration of the run.
-        config: RunConfig,
+    /// Create a lineage in this session's temporary project, and open it. The project
+    /// is deleted when the connection closes. → `Reply::LineageId`
+    CreateTemporaryLineage {
+        /// The configuration of the lineage.
+        config: LineageConfig,
     },
-    /// Open a saved run to continue it. → `Reply::Done`
-    OpenRun {
+    /// Open a saved lineage to continue it. → `Reply::Done`
+    OpenLineage {
         /// The project's name.
         project: String,
-        /// The run's ID.
-        id: String,
+        /// The lineage's ID.
+        lineage: String,
     },
-    /// Start a new run in the same project from a saved generation of a run, and open
-    /// it. → `Reply::RunId`
-    ForkRun {
-        /// The project's name.
-        project: String,
-        /// The run to fork.
-        run: String,
-        /// The generation to start from.
+    /// Start a new lineage from an evaluated generation of another, and open it. The
+    /// fork is made in the source's project. → `Reply::LineageId`
+    ForkLineage {
+        /// The lineage to fork.
+        source: LineageRef,
+        /// The last generation to copy; the fork's current generation is the next one.
         generation: u64,
     },
-    /// Close the open run without finalizing it. Does nothing if no run is open.
-    /// → `Reply::Done`
-    CloseRun,
+    /// Close the open lineage. Does nothing if none is open. → `Reply::Done`
+    CloseLineage,
 
-    // --- Primary workflow (needs an open run) ---
-    /// Activate every network once. `inputs` is row-major, one row of `num_inputs`
-    /// values per individual. → `Reply::Outputs` with `population_size` rows
-    ActivateAll {
-        /// `population_size × num_inputs` values.
-        inputs: Vec<f64>,
-    },
-    /// Activate one network. → `Reply::Outputs` with one row
+    // --- The open lineage ---
+    /// The current generation, not yet evaluated. → `Reply::Generation`
+    Current,
+    /// Activate one network of the current generation. → `Reply::Outputs` with one row
     Activate {
         /// The individual's position in the population.
         position: u64,
         /// `num_inputs` values.
         inputs: Vec<f64>,
     },
-    /// Record the fitness of the current generation and evolve the next. → `Reply::Done`
+    /// Activate every network of the current generation once. `inputs` is row-major,
+    /// one row of `num_inputs` values per individual. → `Reply::Outputs` with
+    /// `population_size` rows
+    ActivateAll {
+        /// `population_size × num_inputs` values.
+        inputs: Vec<f64>,
+    },
+    /// Save the fitness of the current generation and evolve the next. → `Reply::Summary`
     Evolve {
         /// One finite value per individual.
         fitness: Vec<f64>,
     },
-    /// Record the fitness of the current generation without evolving, and close the
-    /// run. It can be opened again later. → `Reply::Done`
-    Finish {
-        /// One finite value per individual.
-        fitness: Vec<f64>,
-    },
 
-    // --- Live inspection (needs an open run) ---
-    /// → `Reply::Info`
-    Info,
-    /// → `Reply::Individuals`
-    Individuals,
-    /// → `Reply::Individual`
-    Individual {
-        /// The population position.
-        position: u64,
+    // --- Reading the open lineage or a saved one ---
+    /// → `Reply::Lineage`
+    Info {
+        /// Which lineage.
+        lineage: LineageRef,
     },
-    /// → `Reply::Genome`
-    Genome {
-        /// The population position.
-        position: u64,
-    },
-    /// → `Reply::Species`
-    Species,
-
-    // --- Saved runs (no open run needed) ---
-    /// The runs of a project. → `Reply::Runs`
-    ListRuns {
-        /// The project's name.
-        project: String,
-    },
-    /// The saved generation numbers of a run. → `Reply::Generations`
-    ListGenerations {
-        /// The project's name.
-        project: String,
-        /// The run's ID.
-        run: String,
-    },
-    /// Everything saved about one generation of a run. → `Reply::Generation`
+    /// An evaluated generation. → `Reply::Generation`
     Generation {
-        /// The project's name.
-        project: String,
-        /// The run's ID.
-        run: String,
+        /// Which lineage.
+        lineage: LineageRef,
         /// The generation number.
         generation: u64,
     },
-    /// The ancestors and descendants of an individual. → `Reply::Lineage`
-    Lineage {
-        /// The project's name.
-        project: String,
-        /// The run's ID.
-        run: String,
+    /// One genome of an evaluated generation, or of the current generation of the open
+    /// lineage. → `Reply::Genome`
+    Genome {
+        /// Which lineage.
+        lineage: LineageRef,
+        /// The generation number.
+        generation: u64,
+        /// The population position.
+        position: u64,
+    },
+    /// The ancestors of an individual. → `Reply::Ancestry`
+    Ancestry {
+        /// Which lineage.
+        lineage: LineageRef,
         /// The individual's ID.
-        individual: u64,
+        individual: IndividualId,
+        /// Only ancestors alive in this many generations before the individual's first;
+        /// all of them if absent.
+        #[serde(default)]
+        generations_back: Option<u64>,
+    },
+    /// The descendants of an individual, in order of first appearance.
+    /// → `Reply::Descendants`
+    Descendants {
+        /// Which lineage.
+        lineage: LineageRef,
+        /// The individual's ID.
+        individual: IndividualId,
     },
 }
 
@@ -222,8 +223,14 @@ pub enum Op {
 pub enum Reply {
     /// The operation succeeded and has nothing to return.
     Done,
-    /// The ID of a run.
-    RunId(String),
+    /// The ID of a lineage.
+    LineageId(String),
+    /// The names of the projects.
+    Projects(Vec<String>),
+    /// The lineages of a project.
+    Lineages(Vec<LineageSummary>),
+    /// One lineage.
+    Lineage(LineageSummary),
     /// Activation results, flat and row-major.
     Outputs {
         /// The number of rows.
@@ -231,26 +238,74 @@ pub enum Reply {
         /// `rows × num_outputs` values.
         values: Vec<f64>,
     },
-    /// A summary of the open run.
-    Info(RunInfo),
-    /// Every individual of the current generation.
-    Individuals(Vec<IndividualView>),
-    /// One individual.
-    Individual(IndividualView),
+    /// One generation.
+    Generation(GenerationInfo),
+    /// What evaluating a generation showed.
+    Summary(SummaryInfo),
     /// One genome.
     Genome(GenomeView),
-    /// The species of the current generation.
-    Species(Vec<SpeciesView>),
-    /// The names of the projects.
-    Projects(Vec<String>),
-    /// The runs of a project.
-    Runs(Vec<RunSummary>),
-    /// The recorded generation numbers of a run.
-    Generations(Vec<u64>),
-    /// One recorded generation.
-    Generation(GenerationRecord),
     /// The ancestry of an individual.
-    Lineage(Lineage),
+    Ancestry(Ancestry),
+    /// The descendants of an individual.
+    Descendants(Vec<IndividualId>),
+}
+
+/// A [`GenerationSummary`] without the network: no network is ever sent, and a client
+/// that wants the best genome asks for it with `Genome`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SummaryInfo {
+    /// The generation number.
+    pub generation: u64,
+    /// The highest fitness.
+    pub best_fitness: f64,
+    /// The mean fitness.
+    pub mean_fitness: f64,
+    /// The number of species.
+    pub num_species: u64,
+    /// The species with the highest share; on a tie, the oldest.
+    pub best_species: u64,
+    /// The individual with the highest fitness; on a tie, the one at the lowest position.
+    pub best_id: IndividualId,
+    /// Its position.
+    pub best_position: u64,
+}
+
+impl From<&GenerationSummary> for SummaryInfo {
+    fn from(s: &GenerationSummary) -> SummaryInfo {
+        SummaryInfo {
+            generation: s.generation,
+            best_fitness: s.best_fitness,
+            mean_fitness: s.mean_fitness,
+            num_species: s.num_species as u64,
+            best_species: s.best_species,
+            best_id: s.best_id,
+            best_position: s.best_position as u64,
+        }
+    }
+}
+
+/// The wire form of [`tyrosine::GenerationInfo`]: the summary is a [`SummaryInfo`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GenerationInfo {
+    /// The generation number.
+    pub number: u64,
+    /// `None` for the current generation.
+    pub summary: Option<SummaryInfo>,
+    /// In position order.
+    pub individuals: Vec<IndividualView>,
+    /// Oldest first.
+    pub species: Vec<SpeciesView>,
+}
+
+impl From<tyrosine::GenerationInfo> for GenerationInfo {
+    fn from(info: tyrosine::GenerationInfo) -> GenerationInfo {
+        GenerationInfo {
+            number: info.number,
+            summary: info.summary.as_ref().map(SummaryInfo::from),
+            individuals: info.individuals,
+            species: info.species,
+        }
+    }
 }
 
 /// Where an error came from.
@@ -259,7 +314,7 @@ pub enum ErrorLayer {
     /// The connection or framing failed.
     Transport,
     /// The message was invalid or out of place: a bad frame, no `Hello`, an unknown
-    /// protocol version, or an operation that needs an open run when none is open.
+    /// protocol version, or an operation that needs an open lineage when none is open.
     Protocol,
     /// The library returned an error ([`TyrosineError`]).
     Application,
@@ -270,20 +325,11 @@ pub enum ErrorLayer {
 pub struct ErrorPayload {
     /// Where the error came from.
     pub layer: ErrorLayer,
-    /// A stable `snake_case` code, such as `fitness_length`, `run_busy` or
-    /// `no_open_run`. Match on this, not on the message.
+    /// A stable `snake_case` code, such as `fitness_length`, `lineage_busy` or
+    /// `no_open_lineage`. Match on this, not on the message.
     pub code: String,
     /// A description for people.
     pub message: String,
-    /// Only for `persistence` errors: whether the operation took effect anyway.
-    ///
-    /// `Some(true)` means the operation completed (for `Evolve`, the new generation is
-    /// saved and current), and only a later, non-essential write failed: do **not**
-    /// resubmit. `Some(false)` means nothing changed and the request may be retried.
-    /// Absent (`None`) for every other error. Not sent when absent, and a payload without
-    /// it decodes as `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub committed: Option<bool>,
 }
 
 impl ErrorPayload {
@@ -292,26 +338,20 @@ impl ErrorPayload {
             layer: ErrorLayer::Protocol,
             code: code.to_owned(),
             message: message.into(),
-            committed: None,
         }
     }
 
-    pub(crate) fn no_open_run() -> ErrorPayload {
-        ErrorPayload::protocol("no_open_run", "this operation needs an open run")
+    pub(crate) fn no_open_lineage() -> ErrorPayload {
+        ErrorPayload::protocol("no_open_lineage", "this operation needs an open lineage")
     }
 }
 
 impl From<TyrosineError> for ErrorPayload {
     fn from(error: TyrosineError) -> ErrorPayload {
-        let committed = match &error {
-            TyrosineError::Persistence { committed, .. } => Some(*committed),
-            _ => None,
-        };
         ErrorPayload {
             layer: ErrorLayer::Application,
             code: error.code().to_owned(),
             message: error.to_string(),
-            committed,
         }
     }
 }
@@ -391,42 +431,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persistence_errors_say_whether_they_committed() {
-        for committed in [true, false] {
-            let payload = ErrorPayload::from(TyrosineError::Persistence {
-                committed,
-                path: "runs/a/working.msgpack".into(),
-                message: "disk full".into(),
-            });
-            assert_eq!(payload.code, "persistence");
-            assert_eq!(payload.committed, Some(committed));
-            let back: ErrorPayload = decode(&encode(&payload).unwrap()).unwrap();
-            assert_eq!(back, payload);
-        }
+    fn library_errors_keep_their_code() {
+        let payload = ErrorPayload::from(TyrosineError::LineageBusy { id: "a".into() });
+        assert_eq!(payload.layer, ErrorLayer::Application);
+        assert_eq!(payload.code, "lineage_busy");
+        let back: ErrorPayload = decode(&encode(&payload).unwrap()).unwrap();
+        assert_eq!(back, payload);
+        assert_eq!(ErrorPayload::no_open_lineage().code, "no_open_lineage");
+    }
 
-        // Other errors carry no flag, and send no key for it.
-        let payload = ErrorPayload::from(TyrosineError::RunBusy { id: "a".into() });
-        assert_eq!(payload.committed, None);
-        assert_eq!(ErrorPayload::no_open_run().committed, None);
-        let bytes = encode(&payload).unwrap();
-        let as_map: std::collections::BTreeMap<String, rmp_serde::Raw> =
-            rmp_serde::from_slice(&bytes).unwrap();
-        assert!(!as_map.contains_key("committed"));
-
-        // A payload from before the field existed still decodes.
-        #[derive(Serialize)]
-        struct Old {
-            layer: ErrorLayer,
-            code: String,
-            message: String,
-        }
-        let old = Old {
-            layer: ErrorLayer::Application,
-            code: "run_busy".into(),
-            message: "busy".into(),
-        };
-        let back: ErrorPayload = decode(&rmp_serde::to_vec_named(&old).unwrap()).unwrap();
-        assert_eq!(back.committed, None);
+    #[test]
+    fn generations_go_on_the_wire_without_networks() {
+        let project = tyrosine::Project::temporary().unwrap();
+        let mut lineage = project
+            .create_lineage(LineageConfig::new(2, 1).population(10))
+            .unwrap();
+        let summary = lineage.evolve(&[1.0; 10]).unwrap();
+        let info = GenerationInfo::from(lineage.generation(0).unwrap().info());
+        assert_eq!(info.summary, Some(SummaryInfo::from(&summary)));
+        assert_eq!(info.individuals.len(), 10);
+        let current = GenerationInfo::from(lineage.current().info());
+        assert_eq!((current.number, current.summary), (1, None));
     }
 
     #[test]
@@ -469,11 +494,20 @@ mod tests {
     fn messages_use_named_fields() {
         let message = ClientMessage::Request {
             id: 7,
-            op: Op::Individual { position: 3 },
+            op: Op::Genome {
+                lineage: LineageRef::Saved {
+                    project: "xor".into(),
+                    lineage: "000001".into(),
+                },
+                generation: 2,
+                position: 3,
+            },
         };
         let bytes = encode(&message).unwrap();
         // The field names are in the bytes, so other languages can read the map.
-        for name in ["Request", "id", "op", "Individual", "position"] {
+        for name in [
+            "Request", "id", "op", "Genome", "Saved", "lineage", "position",
+        ] {
             assert!(
                 bytes.windows(name.len()).any(|w| w == name.as_bytes()),
                 "{name} missing"

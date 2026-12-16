@@ -12,22 +12,22 @@
 //! ```
 //!
 //! Why talk to a server from Rust, when the library is right there? When the program
-//! that evaluates the networks is not the one that should own the runs: several
-//! evaluators sharing one machine's run store, an evaluator embedded in a game engine
-//! or another process, or a run that must outlive the program that drives it.
+//! that evaluates the networks is not the one that should own the lineages: several
+//! evaluators sharing one machine's store of lineages, an evaluator embedded in a game
+//! engine or another process, or a lineage that must outlive the program that drives it.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
-use tyrosine::RunConfig;
+use tyrosine::LineageConfig;
 use tyrosine_server::protocol::{
-    ClientMessage, ErrorPayload, FrameError, Op, PROTOCOL_VERSION, Reply, ServerMessage, decode,
-    encode, read_frame, write_frame,
+    ClientMessage, ErrorPayload, FrameError, LineageRef, Op, PROTOCOL_VERSION, Reply,
+    ServerMessage, decode, encode, read_frame, write_frame,
 };
 use tyrosine_server::socket;
 
 const POPULATION: usize = 150;
-/// The project (a named folder of runs on the server) this example keeps its runs in.
+/// The project (a named folder of lineages on the server) this example keeps its lineages in.
 const PROJECT: &str = "xor-example";
 const XOR: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
@@ -41,8 +41,7 @@ const XOR: [([f64; 2], f64); 4] = [
 enum ClientError {
     /// The connection failed or the server sent something unreadable.
     Connection(String),
-    /// The server refused the request. `code` is stable; `committed` is set for
-    /// persistence errors (see the user guide).
+    /// The server refused the request. `code` is stable: match on it.
     Server(ErrorPayload),
 }
 
@@ -118,17 +117,17 @@ impl<S: Read + Write> Client<S> {
 }
 
 fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError> {
-    let config = RunConfig::new(2, 1).population(POPULATION).seed(1);
-    // Runs live in projects; the server creates ours with its first run.
-    let Reply::RunId(run_id) = client.call(Op::CreateRun {
+    let config = LineageConfig::new(2, 1).population(POPULATION).seed(1);
+    // Lineages live in projects; the server creates ours with its first lineage.
+    let Reply::LineageId(id) = client.call(Op::CreateLineage {
         project: PROJECT.into(),
         config,
     })?
     else {
-        unreachable!("CreateRun answers with RunId")
+        unreachable!("CreateLineage answers with LineageId")
     };
-    // The ID is how this run is resumed later: `Op::OpenRun { project, id }`.
-    println!("created run {run_id} in project {PROJECT}");
+    // The ID is how this lineage is continued later: `Op::OpenLineage { project, lineage }`.
+    println!("created lineage {id} in project {PROJECT}");
 
     for _ in 0..300 {
         let mut error = vec![0.0; POPULATION];
@@ -138,7 +137,7 @@ fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError
             let flat: Vec<f64> = inputs.repeat(POPULATION);
             let Reply::Outputs { values, .. } = client.call(Op::ActivateAll { inputs: flat })?
             else {
-                unreachable!("Activate answers with Outputs")
+                unreachable!("ActivateAll answers with Outputs")
             };
             for (i, out) in values.iter().enumerate() {
                 error[i] += (out - target).abs();
@@ -146,47 +145,56 @@ fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError
             }
         }
         let fitness: Vec<f64> = error.iter().map(|e| (4.0 - e) * (4.0 - e)).collect();
-        let Reply::Info(info) = client.call(Op::Info)? else {
-            unreachable!("Info answers with Info")
+        // Evolve saves this generation with its fitness, and summarizes it.
+        let Reply::Summary(summary) = client.call(Op::Evolve { fitness })? else {
+            unreachable!("Evolve answers with Summary")
         };
-        if correct.contains(&true) {
-            // Save this last generation and close the run; it can be reopened later.
-            client.call(Op::Finish { fitness })?;
-            println!("XOR solved in generation {}", info.generation);
-            show_history(client, &run_id)?;
+        if let Some(winner) = correct.iter().position(|&c| c) {
+            println!(
+                "XOR solved in generation {} by the individual at position {winner}",
+                summary.generation
+            );
+            client.call(Op::CloseLineage)?;
+            show_history(client, &id, summary.generation)?;
             return Ok(true);
         }
-        client.call(Op::Evolve { fitness })?;
     }
     println!("XOR was not solved within 300 generations");
     Ok(false)
 }
 
-/// The saved history is available to any client, even without an open run.
-fn show_history(client: &mut Client<impl Read + Write>, run_id: &str) -> Result<(), ClientError> {
-    let Reply::Generations(generations) = client.call(Op::ListGenerations {
+/// Saved lineages can be read by any client, without opening them.
+fn show_history(
+    client: &mut Client<impl Read + Write>,
+    id: &str,
+    last: u64,
+) -> Result<(), ClientError> {
+    let lineage = LineageRef::Saved {
         project: PROJECT.into(),
-        run: run_id.to_owned(),
+        lineage: id.to_owned(),
+    };
+    let Reply::Lineage(summary) = client.call(Op::Info {
+        lineage: lineage.clone(),
     })?
     else {
-        unreachable!("ListGenerations answers with Generations")
+        unreachable!("Info answers with Lineage")
     };
     println!(
         "{} generations saved; best fitness every 10:",
-        generations.len()
+        summary.num_evaluated
     );
-    for &generation in generations.iter().step_by(10) {
-        let Reply::Generation(record) = client.call(Op::Generation {
-            project: PROJECT.into(),
-            run: run_id.to_owned(),
+    for generation in (0..=last).step_by(10) {
+        let Reply::Generation(info) = client.call(Op::Generation {
+            lineage: lineage.clone(),
             generation,
         })?
         else {
             unreachable!("Generation answers with Generation")
         };
+        let s = info.summary.expect("evaluated generations have a summary");
         println!(
             "  generation {generation:3}: best {:6.3}, mean {:6.3}, {} species",
-            record.summary.best_fitness, record.summary.mean_fitness, record.summary.num_species
+            s.best_fitness, s.mean_fitness, s.num_species
         );
     }
     Ok(())

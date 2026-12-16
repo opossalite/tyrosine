@@ -9,7 +9,7 @@ There are two ways to use it:
 | | Use it when |
 |---|---|
 | **The Rust library** (`tyrosine`) | your program is written in Rust. |
-| **The server** (`tyrosine-server`) | your program is in Python or any other language, or several programs should share one store of runs. The server runs on the same machine and does the evolution; your program talks to it over a local socket. |
+| **The server** (`tyrosine-server`) | your program is in Python or any other language, or several programs should share one store of lineages. The server runs on the same machine and does the evolution; your program talks to it over a local socket. |
 
 Both give the same results: the same seed, settings and fitness values produce the same
 networks, on every operating system.
@@ -24,7 +24,7 @@ Contents:
 1. [How evolution works in Tyrosine](#1-how-evolution-works-in-tyrosine)
 2. [Using the Rust library](#2-using-the-rust-library)
 3. [Using the server](#3-using-the-server)
-4. [Where your runs are saved, and managing them](#4-where-your-runs-are-saved-and-managing-them)
+4. [Where your lineages are saved, and managing them](#4-where-your-lineages-are-saved-and-managing-them)
 5. [The server protocol, for writing a client](#5-the-server-protocol-for-writing-a-client)
 6. [Troubleshooting](#6-troubleshooting)
 
@@ -32,32 +32,35 @@ Contents:
 
 ## 1. How evolution works in Tyrosine
 
-A **run** is one evolution experiment: a population of networks plus its history. Runs
-are kept in **projects**: a project is a folder that holds any number of runs, for
-example every attempt at one task. Each round of a run is a **generation**, and every
-generation follows the same loop:
+A **lineage** is one evolving population and its whole history: every generation it
+has been through. Lineages are kept in **projects**: a project is a folder that holds any
+number of lineages, for example every attempt at one task. Each round of a lineage is a
+**generation**, and every generation follows the same loop:
 
 1. **Activate**: feed inputs to the networks and read their outputs. You decide what the
    inputs are: a dataset, a game state, a simulation step.
 2. **Score**: compute one **fitness** value per network. Higher is better. Any finite
    number works, including negatives; only the order matters.
-3. **Evolve**: hand the fitness values to Tyrosine. It saves the generation, then breeds
-   the next one from the best networks.
+3. **Evolve**: hand the fitness values to Tyrosine. It saves the generation with its
+   fitness (it is now **evaluated**), then breeds the next one from the best networks:
+   the new **current generation**.
 
 Repeat until a network is good enough. Tyrosine never runs your task itself: it only
 activates networks when you ask, and evolves when you hand it fitness values.
 
 Some terms:
 
-- **Position**: an individual's index in the current generation, `0..population_size`.
-  Inputs, outputs and fitness values are always in position order. Positions are only
-  valid for one generation.
-- **Individual ID**: a number that names an individual for good. A network that survives
-  unchanged into the next generation (an elite) keeps its ID.
+- **Generation numbers**: the first generation is 0. A lineage that has evaluated `n`
+  generations (`0..n`) has generation `n` as its current one.
+- **Position**: an individual's index in its generation, `0..population_size`. Inputs,
+  outputs and fitness values are always in position order. Positions are only valid
+  for one generation.
+- **Individual ID**: a number that names an individual for good, within its lineage. A
+  network that survives unchanged into the next generation (an elite) keeps its ID.
 - **Species**: groups of similar networks. NEAT protects new structures by letting
   networks compete mostly within their species.
 - **Seed**: the starting point of the random choices. The same seed, settings and
-  fitness values always give the same run.
+  fitness values always give the same lineage.
 - **Inputs and outputs**: every network has `num_inputs` inputs plus one extra *bias*
   input that is always 1 (Tyrosine adds it; don't include it yourself), and
   `num_outputs` outputs. With the default activation function, outputs are between 0
@@ -91,41 +94,41 @@ Optional: the `parallel` feature activates large populations on all CPU cores
 results. It helps from a few hundred individuals or larger networks on; for small ones
 it is slower.
 
-### 2.2 A first run
+### 2.2 A first lineage
 
 ```rust
-use tyrosine::{GenerationReport, Network, Project, Run, RunConfig, TyrosineError};
+use tyrosine::{GenerationSummary, Lineage, LineageConfig, Network, Project, TyrosineError};
 
 const XOR: [([f64; 2], f64); 4] =
     [([0.0, 0.0], 0.0), ([0.0, 1.0], 1.0), ([1.0, 0.0], 1.0), ([1.0, 1.0], 0.0)];
 
 fn main() -> Result<(), TyrosineError> {
-    // The project: the folder where runs are saved (created if missing). See 2.4.
-    let project: Project = Project::open_or_create("my-project")?;
+    // The project: the folder where lineages are saved (created if missing). See 2.4.
+    let project: Project = Project::open("my-project")?;
 
     // What to evolve: networks with 2 inputs and 1 output, 150 of them, from seed 1.
     // Everything else keeps its default (see 2.3).
-    let config: RunConfig = RunConfig::new(2, 1).population(150).seed(1);
+    let config: LineageConfig = LineageConfig::new(2, 1).population(150).seed(1);
 
-    // A new run in the project. Every generation is saved as soon as it is evolved.
-    let mut run: Run = project.create_run(config)?;
-    println!("run ID: {}", run.id()); // "000001": keep it to resume the run later
+    // A new lineage in the project. Every generation is saved as soon as it is evolved.
+    let mut lineage: Lineage = project.create_lineage(config)?;
+    println!("lineage ID: {}", lineage.id()); // "000001": keep it to continue later
 
     for _ in 0..300 {
         // Score every network: how close it gets to XOR on the four cases (higher is
         // better). Tyrosine saves the generation, then breeds the next one.
-        let report: GenerationReport = run.evolve_with(|network: &Network| {
+        let summary: GenerationSummary = lineage.evolve_with(|network: &Network| {
             let error: f64 = XOR
                 .iter()
                 .map(|(inputs, target)| (network.activate(inputs)[0] - target).abs())
                 .sum();
             4.0 - error
         })?;
-        println!("generation {}: best {:.3}", report.generation, report.best_fitness);
+        println!("generation {}: best {:.3}", summary.generation, summary.best_fitness);
 
-        if report.best_fitness > 3.9 {
-            // report.best is a copy of the best network, to use or to draw.
-            std::fs::write("winner.dot", report.best.to_dot()).expect("can write winner.dot");
+        if summary.best_fitness > 3.9 {
+            // summary.best is a copy of the best network, to use or to draw.
+            std::fs::write("winner.dot", summary.best.to_dot()).expect("can write winner.dot");
             break;
         }
     }
@@ -134,56 +137,74 @@ fn main() -> Result<(), TyrosineError> {
 ```
 
 `evolve_with` calls your function once per network, in order, then evolves with the
-values it returned. It returns a `GenerationReport` on the generation it scored:
-`generation`, `best_fitness`, `mean_fitness`, `num_species` and `best` (the network).
+values it returned. It returns the `GenerationSummary` of the generation it scored:
+
+| Field | Meaning |
+|---|---|
+| `generation` | The generation's number. |
+| `best_fitness`, `mean_fitness` | The highest and the mean fitness. |
+| `num_species` | The number of species. |
+| `best_species` | The species doing best overall: the one fitness sharing rewards most (its `share`, see 2.5). On a tie, the oldest. |
+| `best_id`, `best_position` | The individual with the highest fitness (on a tie, the lowest position). |
+| `best` | A copy of its network. |
+
 The results are exactly the same as scoring the networks yourself (below).
 
 A `Network` is a standalone value: `network.activate(&inputs)` gives its outputs, and
 `network.to_dot()` draws it for [Graphviz](https://graphviz.org)
 (`dot -Tpng winner.dot -o winner.png`). `activate` panics if `inputs` has the wrong
 length, like indexing past the end of a slice; `network.try_activate(&inputs)` returns
-an error instead.
+an error instead. `network.activate_into(&inputs, &mut outputs)` writes into a buffer
+you keep, so a loop over many activations allocates nothing.
 
 **Scoring the networks yourself.** When networks can't be scored one at a time (they
 play against each other, or a simulation steps them all together), activate them
 yourself and hand Tyrosine the fitness values:
 
-- `run.activate_all(&inputs)`: every network at once, one row of inputs per network, in
-  position order (positions are `0..population_size`). With the `parallel` feature,
-  this runs on all cores.
-- `run.activate_all_flat(&inputs, &mut outputs)`: the same with flat, preallocated
+- `lineage.current()` is the current generation. Index it for a network
+  (`&lineage.current()[position]`, which panics past the end like a slice;
+  `.network(position)` returns an `Option`), or iterate it for every network in
+  position order.
+- `lineage.activate_all(&inputs)`: every network at once, one row of inputs per
+  network, in position order. With the `parallel` feature, this runs on all cores.
+- `lineage.activate_all_flat(&inputs, &mut outputs)`: the same with flat, preallocated
   buffers (`population_size × num_inputs` in, `population_size × num_outputs` out). The
   fastest.
-- `run.activate(position, &inputs)`: one network.
-- `run.network(position)?`: a copy of one network, to keep or to use from another
-  thread.
-- `run.evolve(&fitness)?`: one fitness value per network, in position order. It saves
-  the generation and breeds the next.
+- `lineage.evolve(&fitness)?`: one fitness value per network, in position order. It
+  saves the generation, breeds the next, and returns the `GenerationSummary`.
 
 ```rust
 let inputs: Vec<Vec<f64>> = vec![vec![1.0, 0.0]; 150];   // one row per network
-let outputs: Vec<Vec<f64>> = run.activate_all(&inputs)?;
+let outputs: Vec<Vec<f64>> = lineage.activate_all(&inputs)?;
 let fitness: Vec<f64> = outputs.iter().map(|row| row[0]).collect();
-run.evolve(&fitness)?;
+lineage.evolve(&fitness)?;
+
+// Or network by network:
+let fitness: Vec<f64> = lineage.current().into_iter()
+    .map(|network| network.activate(&[1.0, 0.0])[0])
+    .collect();
 ```
+
+A network borrowed from `current()` can't outlive the next `evolve`; `.clone()` it to
+keep it, or to send it to another thread.
 
 ### 2.3 Settings
 
-A run is described by two types:
+A lineage is described by two types:
 
-- **`RunConfig`** is *what the run is*: `num_inputs` and `num_outputs` (the shape of
-  every network, given by your task), `population_size`, `seed`, and `neat`. A run
-  stores its `RunConfig` and keeps it for good: reopening or forking it always uses the
-  original.
+- **`LineageConfig`** is *what the lineage is*: `num_inputs` and `num_outputs` (the
+  shape of every network, given by your task), `population_size`, `seed`, and `neat`. A
+  lineage stores its `LineageConfig` and keeps it for good: reopening or forking it
+  always uses the original.
 - **`NeatConfig`** (the `neat` field) is *how evolution behaves*: the algorithm's
   tuning, such as mutation rates, how species form and how stagnant species are culled.
   The defaults follow the NEAT papers and are a good start.
 
-`RunConfig::new(num_inputs, num_outputs)` starts from the defaults: a population of
+`LineageConfig::new(num_inputs, num_outputs)` starts from the defaults: a population of
 150, seed 0 and the default `NeatConfig`. Chain what you want to change:
 
 ```rust
-let config = RunConfig::new(2, 1)
+let config = LineageConfig::new(2, 1)
     .population(300)
     .seed(7)
     .neat(NeatConfig {
@@ -193,7 +214,7 @@ let config = RunConfig::new(2, 1)
     });
 ```
 
-`RunConfig` is also a plain struct with public fields, if you prefer to write it out.
+`LineageConfig` is also a plain struct with public fields, if you prefer to write it out.
 
 Every setting is documented on
 [`NeatConfig`](https://docs.rs/tyrosine/latest/tyrosine/struct.NeatConfig.html). The
@@ -224,87 +245,107 @@ target_species = 10
 ```
 
 ```rust
-let config = RunConfig::from_toml_file("tyrosine.toml")?;
+let config = LineageConfig::from_toml_file("tyrosine.toml")?;
 ```
 
-A misspelled setting is an error, not silently ignored. A run stores its own copy of its
-settings, so changing the file or Tyrosine's defaults never affects an existing run.
+A misspelled setting is an error, not silently ignored. A lineage stores its own copy of
+its settings, so changing the file or Tyrosine's defaults never affects an existing
+lineage.
 
-### 2.4 Projects: saving, resuming and forking runs
+### 2.4 Projects: saving, continuing and forking lineages
 
-A **project** is a folder of runs. You choose where it is, in one of two ways:
+A **project** is a folder of lineages. You choose where it is, in one of three ways:
 
-- **A named project in Tyrosine's default location**: `Project::named("xor")?` opens
-  the folder `projects/xor` inside Tyrosine's data folder (the table in
-  [section 3.2](#32-start-it)), creating it if needed. This is where `tyrosine-server`
-  keeps its projects, so a project made this way can also be used through the server,
-  and the other way round. Names are 1 to 64 letters, digits, `-` or `_`.
-- **Any folder you name**: `Project::open_or_create("experiments/xor")?`. Relative paths
-  are relative to where your program runs.
-
-```rust
-let project: Project = Project::named("xor")?;   // or: Project::open_or_create("experiments/xor")?
-```
-
-For a folder you name, there are three ways to get the project, depending on what you
-expect to find:
-
-| Call | If the project exists | If it does not |
-|---|---|---|
-| `Project::open_or_create(path)` | opens it | creates it |
-| `Project::create(path)` | error `ProjectExists` | creates it |
-| `Project::open(path)` | opens it | error `ProjectNotFound` |
+| Call | Where |
+|---|---|
+| `Project::open("experiments/xor")?` | Any folder you name. Relative paths are relative to where your program runs. Created if missing. |
+| `Project::named("xor")?` | The folder `projects/xor` inside Tyrosine's default location (the table in [section 3.2](#32-start-it)), created if missing. This is where `tyrosine-server` keeps its projects, so a project made this way can also be used through the server, and the other way round. Names are 1 to 64 letters, digits, `-` or `_`. |
+| `Project::temporary()?` | A new folder in the system's temporary folder, deleted when the `Project` and every lineage opened from it are gone. For tests and experiments you don't want to keep. If your program is killed first, the folder is deleted by the next program that makes a temporary project (once it is a minute old). |
 
 A folder that already holds other files can become a project: Tyrosine only adds its own
-`runs/` folder and `manifest.msgpack` file.
+`lineages/` folder and `manifest.msgpack` file.
 
 Inside a project:
 
-- **New run**: `project.create_run(config)?`. Runs are numbered in order, `000001`,
-  `000002`, ...; `run.id()` gives the ID. Keep it: it is how you resume the run.
+- **New lineage**: `project.create_lineage(config)?`. Lineages are numbered in order,
+  `000001`, `000002`, ...; `lineage.id()` gives the ID. Keep it: it is how you continue
+  the lineage.
 - **Stop at any time.** Every generation is saved as soon as you call `evolve`. Even if
-  your program crashes or is killed, the run is intact. At most the generation you were
-  evaluating is lost (it is recomputed).
-- **Resume**: `project.open_run("000001")?` continues where the run stopped, from this
+  your program crashes or is killed, the lineage is intact. At most the scores of the
+  generation you were evaluating are lost; the generation itself is recomputed,
+  identically.
+- **Continue**: `project.lineage("000001")?` opens it where it stopped, from this
   program or any other.
-- **Finish cleanly**: `run.finish(&fitness)?`, in place of `evolve` for the last
-  generation, saves that generation's fitness without breeding another, and ends the
-  session. (Just dropping the run is safe too; it only loses the fitness of the
-  generation in progress.) The run can still be
-  reopened and continued.
-- **Fork**: `project.fork_run("000001", 30)?` starts a new run from generation 30 of
-  run 000001, for example to try a different fitness function from that point. The
-  original is not changed. Submitting the same fitness values as the original
-  reproduces it exactly.
-- A run can be open in only one place at a time. Opening it twice (in one program or
-  two) gives the error `RunBusy`.
+- **Fork**: `lineage.fork_from(30)?` starts a new lineage whose history is a copy of
+  generations 0 to 30; it continues from generation 31, for example to try a different
+  fitness function from that point. The original is not changed. Submitting the same
+  fitness values as the original reproduces it exactly. The fork is opened and
+  returned; `fork.forked_from()` says where it came from.
+- A lineage can be open in only one place at a time. Opening it twice (in one program
+  or two) gives the error `LineageBusy`. Reading it does not open it (below).
 
-`Run::new(config)` makes a run that belongs to no project and saves nothing: it is gone
-when your program ends. Use it for tests and quick experiments.
+### 2.5 Looking at lineages
 
-### 2.5 Looking at runs
-
-While a run is open:
-
-- `run.info()`: ID, generation, number of species, settings.
-- `run.individuals()`, `run.individual(position)`: IDs, parents, species, fitness.
-- `run.genome(position)`: the network's nodes and connections. `genome.to_dot()` turns
-  it into a [Graphviz](https://graphviz.org) diagram: save it as `winner.dot` and run
-  `dot -Tpng winner.dot -o winner.png`.
-- `run.species()`: the species and their members.
-
-A project's saved runs, also while another program is running them. Reading never
-changes anything:
+A `Lineage` (open, to evolve) and a `LineageHistory` (read-only) have the same methods
+for looking at the past. Get a `LineageHistory` with `project.inspect_lineage(id)?`: it
+never locks or writes anything, so it works while another program is evolving the
+lineage, and it sees each new generation as soon as it is saved.
 
 ```rust
-for run in project.runs()? {
-    println!("{}: latest generation {:?}", run.id, run.latest_generation);
+for summary in project.lineages()? {                      // every lineage in the project
+    println!("{}: {} generations, best {:?}",
+             summary.id, summary.num_evaluated, summary.best_fitness);
 }
-let generations: Vec<u64> = project.generations("000001")?; // [0, 1, 2, ...]
-let record = project.generation("000001", 10)?; // everything about generation 10
-println!("best fitness {}", record.summary.best_fitness);
-let lineage = project.lineage("000001", 4321)?; // ancestors and descendants of individual 4321
+
+let history = project.inspect_lineage("000001")?;
+let n: u64 = history.num_evaluated()?;              // generations 0..n are evaluated
+let generation = history.generation(10)?;           // everything about generation 10
+println!("best fitness {}", generation.summary().unwrap().best_fitness);
+let best = generation.best().unwrap();              // the individual with the best fitness
+println!("{} in species {}, fitness {:?}", best.id(), best.species(), best.fitness());
+let genome = best.genome();                         // its nodes and connections
+let fork = history.fork_from(10)?;                  // a history can be forked too
 ```
+
+What there is to look at:
+
+- **Lineage**: `id()`, `config()`, `num_inputs()`, `num_outputs()`,
+  `population_size()`, `forked_from()`, `num_evaluated()`, and `summary()` (what
+  `project.lineages()` lists: also `best_fitness` and `best_species` of the newest
+  evaluated generation).
+- **Generation** (`lineage.current()`, or `generation(n)` for an evaluated one):
+  `number()`, `len()`, `networks()`, `individuals()` and `individual(position)`,
+  `species()` and `species_by_id(id)`, and for an evaluated generation `summary()` and
+  `best()`. `info()` gives all of it as plain data (without networks).
+- **Individual**: `id()`, `position()`, `parents()` (`Parents::None` in generation 0,
+  `One(id)` or `Two(a, b)`), `species()`, `fitness()` (`None` in the current
+  generation), `network()`, and `genome()`: its nodes and connections, made on request.
+  `genome.to_dot()` draws it for Graphviz.
+- **Species**: `id`, `members` (positions), `created_generation`, `best_fitness` (ever)
+  and `last_improved_generation`; for an evaluated generation also `mean_fitness`,
+  `share` (its mean rank score: what fitness sharing uses to split the next
+  generation, before the penalty for stagnant species) and `offspring` (how many
+  individuals of the next generation it was given).
+
+**Ancestry.** `lineage.ancestry(id)?` follows an evaluated individual's parents back to
+generation 0. Every ancestor appears once, with its parents and the generations it was
+alive in (an elite lives in several):
+
+```rust
+let ancestry = history.ancestry(best.id())?;
+println!("{} ancestors", ancestry.ancestors.len());
+for (generation, ids) in ancestry.by_generation() {     // newest first
+    println!("generation {generation}: {ids:?}");
+}
+let mut walker = ancestry.root();                       // the individual itself
+while let Some(parent) = walker.parents().next() {      // follow the first parent
+    walker = parent;
+}
+```
+
+`ancestry_within(id, generations_back)` only goes back that many generations, reading
+only those generations' files: much faster in a long lineage. `descendants(id)` lists
+every evaluated individual that descends from `id`, in order of first appearance.
 
 `Project::list_in_root(root)` lists the named projects in a root folder, for example
 `Project::list_in_root(Project::default_root().unwrap())` for the default location.
@@ -313,7 +354,9 @@ let lineage = project.lineage("000001", 4321)?; // ancestors and descendants of 
 
 Every fallible call returns `Result<_, TyrosineError>`. Mistakes in your input (wrong
 number of inputs or fitness values, a NaN fitness, a bad setting) are errors, never
-panics, and leave the run unchanged. `error.code()` gives a stable name such as
+panics, and leave the lineage unchanged. (Indexing a generation past its end and
+`Network::activate` with the wrong number of inputs panic, like a slice; their `try_`
+and `Option` forms don't.) `error.code()` gives a stable name such as
 `"fitness_length"`, handy for logs.
 
 ---
@@ -356,7 +399,7 @@ connect:
 tyrosine-server 0.10.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
 ```
 
-Clients work in **projects**, named folders of runs (see [section 2.4](#24-projects-saving-resuming-and-forking-runs)).
+Clients work in **projects**, named folders of lineages (see [section 2.4](#24-projects-saving-continuing-and-forking-lineages)).
 The server keeps each project in `projects/<name>/` inside its root folder. By default,
 the root is Tyrosine's default location, your system's folder for application data:
 
@@ -373,14 +416,17 @@ the same projects as a server started without `--root`.
 
 | Option | Meaning |
 |---|---|
-| `--root <dir>` | Where projects are saved, each in `projects/<name>/` (created if missing). Default: the folder in the table above. See [section 4](#4-where-your-runs-are-saved-and-managing-them). |
+| `--root <dir>` | Where projects are saved, each in `projects/<name>/` (created if missing). Default: the folder in the table above. See [section 4](#4-where-your-lineages-are-saved-and-managing-them). |
 | `--socket <name>` | Where to listen. Default: `$XDG_RUNTIME_DIR/tyrosine.sock` on Linux, `tyrosine.sock` in the temporary directory on macOS, and the named pipe `\\.\pipe\tyrosine` on Windows (give just the name, e.g. `--socket tyrosine2`). Clients use the same default, so you only need this to run several servers. |
 | `-h`, `--help` / `-V`, `--version` | Help and version. |
 
 Stop it with Ctrl-C (or by ending the process). That is safe at any moment: every
 evaluated generation is already saved, and a client that was connected can reopen its
-run from a new server. If the server ends abnormally, it may leave its socket file
-behind; the next server replaces it automatically.
+lineage from a new server. If the server ends abnormally, it may leave its socket file
+behind; the next server replaces it automatically. Temporary lineages of sessions that
+were still connected stay in the system's temporary folder (named `tyrosine-temp-...`)
+until the next program that makes a temporary project, such as the next server, deletes
+them.
 
 Only the user who started the server can connect to it (on Linux and macOS the socket
 file is private to its owner). It accepts no network connections: clients must be on
@@ -413,42 +459,62 @@ your project and install its only dependency:
 pip install msgpack
 ```
 
+The client is shaped like the Rust library:
+
 ```python
 from tyrosine_client import Client
 
 with Client() as tyrosine:                    # connects on the default socket
-    # The project is created with its first run. population_size (150), seed (0)
-    # and neat (NEAT settings by name, e.g. neat={"add_node_rate": 0.05}) are optional.
-    run_id = tyrosine.create_run("my-project", num_inputs=2, num_outputs=1, seed=1)
-    print("run", run_id)                      # "000001": keep it to resume the run
+    project = tyrosine.project("my-project")  # created with its first lineage
+    # population (150), seed (0) and neat (NEAT settings by name, for example
+    # neat={"add_node_rate": 0.05}) are optional.
+    lineage = project.create_lineage(2, 1, seed=1)
+    print("lineage", lineage.id)              # "000001": keep it to continue later
     cases = [([0, 0], 0), ([0, 1], 1), ([1, 0], 1), ([1, 1], 0)]   # XOR
 
     def score(outputs):         # one network: outputs[k] is its answer to cases[k]
         return 4 - sum(abs(out[0] - target) for out, (_, target) in zip(outputs, cases))
 
-    for generation in range(300):
-        report = tyrosine.evolve_with([inputs for inputs, _ in cases], score)
-        print(report["generation"], report["best_fitness"])
-        if report["best_fitness"] > 3.9:
+    for _ in range(300):
+        summary = lineage.evolve_with([inputs for inputs, _ in cases], score)
+        print(summary["generation"], summary["best_fitness"])
+        if summary["best_fitness"] > 3.9:
             break
 
-# Later, from any program: resume the run by its project and ID.
+# Later, from any program: continue it, or just read it.
 with Client() as tyrosine:
-    tyrosine.open_run("my-project", run_id)
+    project = tyrosine.project("my-project")
+    history = project.inspect_lineage("000001")   # read-only; works while it evolves
+    best = history.generation(10).best()
+    print(best.id, best.fitness, best.genome()["connections"])
+    lineage = project.lineage("000001")           # open it to evolve further
 ```
 
 `evolve_with(inputs, score)` tries every network on each row of `inputs` (one server
 call per row, so it stays fast), calls `score` once per network with its outputs, and
-evolves. It returns a dict with `generation`, `best_fitness`, `mean_fitness`,
-`num_species`, `best_outputs` and `best_genome`. When every network needs different
-inputs, use `activate_all(rows)` (one row per network) or `activate(position, row)`
-(one network), then `evolve(fitness)`.
+evolves. It returns the generation's summary as a dict (`generation`, `best_fitness`,
+`mean_fitness`, `num_species`, `best_species`, `best_id`, `best_position`) plus
+`best_outputs`, the best network's outputs for `inputs`. When every network needs
+different inputs, use `activate_all(rows)` (one row per network) or
+`activate(position, row)` (one network), then `evolve(fitness)`.
 
-The client has a method for every operation: `create_project`, `list_projects`,
-`create_run_in_memory`, `open_run`, `fork_run`, `close_run`, `activate_all`,
-`activate`, `evolve`, `finish`, `info`, `individuals`, `genome`, `species`, `list_runs`,
-`list_generations`, `generation` and `lineage`. Failures raise `ServerError`, whose
-`code` names the problem (see [section 5.5](#55-errors)).
+What the client offers:
+
+- `Client`: `projects()`, `project(name)`, `temporary_lineage(...)` (deleted when the
+  connection closes).
+- `Project`: `lineages()`, `create_lineage(...)`, `lineage(id)` (open it),
+  `inspect_lineage(id)` (read only).
+- `Lineage` (open) and `LineageHistory` (read only) both have `info()`,
+  `num_evaluated()`, `generation(n)`, `ancestry(id, generations_back=None)`,
+  `descendants(id)` and `fork_from(n)` (which opens the fork). A `Lineage` also has
+  `current()`, `activate`, `activate_all`, `evolve`, `evolve_with` and `close()`.
+- `Generation`: `number`, `summary`, `individuals`, `species`, `best()`, and `g[i]`,
+  the `Individual` at position `i`, with `id`, `position`, `parents`, `species`,
+  `fitness` and `genome()`. Networks stay on the server.
+
+A session has one open lineage, so opening another one (or forking) makes the previous
+`Lineage` object unusable; it raises an error if you try. Failures raise `ServerError`,
+whose `code` names the problem (see [section 5.5](#55-errors)).
 
 The complete example, [`examples/python-server-client`](../examples/python-server-client/),
 evolves XOR. `python xor.py --server tyrosine-server` even starts a private server for
@@ -456,35 +522,36 @@ you, so it runs with no setup.
 
 ### 3.4 Connect from Rust
 
-A Rust program can use the server too, for example when runs should outlive the
-program, or several programs share one store of runs. Depend on `tyrosine-server` (for
-the message types, framing and socket name) and `tyrosine` (for the types inside the
-messages). See [`examples/rust-server-client`](../examples/rust-server-client/) for a
-complete client.
+A Rust program can use the server too, for example when lineages should outlive the
+program, or several programs share one store of lineages. Depend on `tyrosine-server`
+(for the message types, framing and socket name) and `tyrosine` (for the types inside
+the messages). See [`examples/rust-server-client`](../examples/rust-server-client/) for
+a complete client.
 
 ### 3.5 Sessions
 
 Each connection is a **session**:
 
-- A session has at most one open run. `CreateRun`, `CreateRunInMemory`, `OpenRun` and
-  `ForkRun` open one; `CloseRun` and `Finish` close it. Project operations
-  and reading saved runs work with or without an open run.
-- A run can be open in only one session at a time; others get `run_busy`. Saved history
-  can be read by any session at any time.
-- When a client disconnects, its run is closed (not finalized) and can be reopened
-  later. A run created with `CreateRunInMemory` is discarded.
-- Many sessions can run at the same time, each on its own run.
+- A session has at most one open lineage. `CreateLineage`, `CreateTemporaryLineage`,
+  `OpenLineage` and `ForkLineage` open one, closing the previous one; `CloseLineage`
+  closes it. Listing projects and reading saved lineages work with or without an open
+  lineage.
+- A lineage can be open in only one session at a time; others get `lineage_busy`. Any
+  session can read any saved lineage at any time.
+- When a client disconnects, its lineage is closed and can be reopened later. The
+  session's temporary lineages are deleted.
+- Many sessions can run at the same time, each on its own lineage.
 
 ---
 
-## 4. Where your runs are saved, and managing them
+## 4. Where your lineages are saved, and managing them
 
-Runs are saved in their **project** folder. With the library, that is the folder you
-give to `Project::open_or_create` (or `create`, `open`). Named projects, including every
-project of the server, are in `projects/<name>/` of a root folder: the server's `--root`,
-or Tyrosine's default location ([section 3.2](#32-start-it)). Nothing is saved anywhere
-else. The library and the server use the same format, so a run made with one can be
-opened with the other.
+Lineages are saved in their **project** folder. With the library, that is the folder
+you give to `Project::open`. Named projects, including every project of the server, are
+in `projects/<name>/` of a root folder: the server's `--root`, or Tyrosine's default
+location ([section 3.2](#32-start-it)). Temporary projects are in the system's temporary
+folder and are deleted when done. Nothing is saved anywhere else. The library and the
+server use the same format, so a lineage made with one can be opened with the other.
 
 ```text
 <root>/                               only for named projects
@@ -494,12 +561,11 @@ opened with the other.
 
 ```text
 <project>/
-├── manifest.msgpack                  an index of the runs (a cache)
-└── runs/
-    ├── 000001/                       one folder per run, named by its ID
-    │   ├── run.msgpack               the run's settings, seed and origin (written once)
-    │   ├── working.msgpack           the current generation, not yet scored
-    │   ├── run.lock                  marks the run as open (empty file)
+├── manifest.msgpack                  an index of the lineages (a cache)
+└── lineages/
+    ├── 000001/                       one folder per lineage, named by its ID
+    │   ├── lineage.msgpack           its settings, seed and origin (written once)
+    │   ├── lineage.lock              marks the lineage as open (empty file)
     │   └── generations/
     │       ├── generation-000000.msgpack   generation 0 with its fitness values
     │       ├── generation-000001.msgpack
@@ -507,40 +573,43 @@ opened with the other.
     └── 000002/
 ```
 
-- Every scored generation is kept in full: every network, every species, and the
-  fitness you gave. This is what makes resuming, forking and history work.
+- Every evaluated generation is kept in full: every network, every species, and the
+  fitness you gave. This is what makes continuing, forking and ancestry work. The
+  current generation is never stored: it is always recomputed from the newest
+  evaluated one, which gives the same networks every time.
 - Size: a generation file holds the whole population, so it grows with the population
   size and the networks' size. As a guide, 150 small XOR networks take about 30 KB per
   generation; 10 000 generations of that are about 300 MB.
 - Files are [MessagePack](https://msgpack.org). To read them from your own code, use
-  `Project` (Rust) or the server's operations for saved runs rather than parsing the files:
-  their layout is internal and may gain fields.
-- `working.msgpack` disappears after `finish` (`Finish` on the server); that is normal.
-- Files named like `.working.msgpack.tmp-1234-5` are half-written files from an
-  interrupted save. They are ignored, and removed the next time the run is opened.
+  `Project` (Rust) or the server's read operations rather than parsing the files: their
+  layout is internal and may gain fields.
+- Files named like `.generation-000004.msgpack.tmp-1234-5` are half-written files from
+  an interrupted save. They are ignored, and removed the next time the lineage is
+  opened.
 
 ### What you can safely do
 
-- **Back up or copy a run**: copy its whole folder (`runs/000001/`), ideally while no
-  program has it open. Put it under `runs/` of any project to use it there; it keeps
-  its ID, so make sure that ID is not already taken.
-- **Delete a run**: delete its whole folder while no program has it open. Its ID is
-  then free (IDs continue from the highest one present).
+- **Back up or copy a lineage**: copy its whole folder (`lineages/000001/`), ideally
+  while no program has it open. Put it under `lineages/` of any project to use it
+  there; it keeps its ID, so make sure that ID is not already taken.
+- **Delete a lineage**: delete its whole folder while no program has it open. Its ID is
+  then free (IDs continue from the highest one present). Forks of it keep working: they
+  have their own copy of the history they share.
 - **Move, copy or rename a project**: move the whole project folder while nothing uses
   it, and open it at its new path. A named project's name is its folder's name.
 - **Delete a project**: delete its whole folder while nothing uses it.
 - **Move the root**: move the whole root folder while nothing uses it, and pass the new
   path (`--root`) next time.
 - **Delete `manifest.msgpack`**: it is rebuilt automatically.
-- **Leftover `run.lock` files** are harmless: the lock is held by the operating system,
-  not by the file, so a crashed program never leaves a run locked.
+- **Leftover `lineage.lock` files** are harmless: the lock is held by the operating
+  system, not by the file, so a crashed program never leaves a lineage locked.
 
 ### What not to do
 
-- Don't edit, rename or delete files *inside* a run folder, and don't rename run
-  folders. To go back to an earlier generation, **fork** from it instead: the original
-  stays intact.
-- Don't copy a run folder while a program is writing to it; the copy might miss the
+- Don't edit, rename or delete files *inside* a lineage folder, and don't rename
+  lineage folders. To go back to an earlier generation, **fork** from it instead: the
+  original stays intact.
+- Don't copy a lineage folder while a program is writing to it; the copy might miss the
   newest generation (it would still open, one generation earlier).
 
 ---
@@ -549,7 +618,7 @@ opened with the other.
 
 Use this section to write a client in a language other than Python or Rust.
 [`tyrosine_client.py`](../examples/python-server-client/tyrosine_client.py) is a
-complete reference implementation in about 150 lines.
+complete reference implementation in about 350 lines.
 
 ### 5.1 Connection and framing
 
@@ -561,10 +630,13 @@ complete reference implementation in about 150 lines.
 
 ### 5.2 Encoding
 
-- Structs are MessagePack maps with the field names as keys.
+- Structs are MessagePack maps with the field names as keys. The one map with other
+  keys is an ancestry's `ancestors`, keyed by individual ID (an unsigned integer); some
+  MessagePack libraries need an option to accept that (Python's `msgpack`:
+  `strict_map_key=False`).
 - An enum variant **with** data is a map with one entry: the variant name and its data,
-  `{"Request": {...}}`, `{"RunId": "000001"}`. A variant **without** data is just its
-  name as a string: `"Info"`, `"Done"`.
+  `{"Request": {...}}`, `{"LineageId": "000001"}`. A variant **without** data is just
+  its name as a string: `"Current"`, `"Done"`, `"Open"`.
 - `Result` values are `{"Ok": value}` or `{"Err": error}`.
 - Numbers: inputs, outputs and fitness are 64-bit floats; IDs, positions and generation
   numbers are unsigned integers.
@@ -574,10 +646,10 @@ complete reference implementation in about 150 lines.
 The first message must be:
 
 ```text
-{"Hello": {"protocol_version": 1, "client_name": "my-client"}}
+{"Hello": {"protocol_version": 2, "client_name": "my-client"}}
 ```
 
-The server answers `{"Welcome": {"protocol_version": 1, "server_version": "0.10.0"}}`,
+The server answers `{"Welcome": {"protocol_version": 2, "server_version": "0.10.0"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
 ### 5.4 Requests
@@ -589,62 +661,76 @@ After the handshake, send requests one at a time and wait for each response:
 ← {"Response": {"id": 7, "result": {"Ok": <reply>} | {"Err": <error>}}}
 ```
 
-`id` is any number you choose; the response repeats it. The operations:
+`id` is any number you choose; the response repeats it.
 
-| Operation | Fields | Reply | Needs an open run |
-|---|---|---|---|
-| `CreateProject` | `name` | `"Done"` (rarely needed: `CreateRun` creates its project) | no |
-| `ListProjects` | none | `{"Projects": [name, ...]}` | no |
-| `CreateRun` | `project`, `config` (see below) | `{"RunId": id}` | no; opens it |
-| `CreateRunInMemory` | `config` | `{"RunId": "memory"}` | no; opens it |
-| `OpenRun` | `project`, `id` | `"Done"` | no; opens it |
-| `ForkRun` | `project`, `run`, `generation` | `{"RunId": new id}` | no; opens the new run |
-| `CloseRun` | none | `"Done"` | no |
-| `ActivateAll` | `inputs`: flat list, `population_size × num_inputs` | `{"Outputs": {"rows", "values"}}` | yes |
-| `Activate` | `position`, `inputs`: `num_inputs` values | `{"Outputs": {"rows": 1, "values"}}` | yes |
-| `Evolve` | `fitness`: one per individual | `"Done"` | yes |
-| `Finish` | `fitness` | `"Done"`; closes the run | yes |
-| `Info` | none | `{"Info": {...}}` | yes |
-| `Individuals` | none | `{"Individuals": [...]}` | yes |
-| `Individual` | `position` | `{"Individual": {...}}` | yes |
-| `Genome` | `position` | `{"Genome": {"nodes", "connections"}}` | yes |
-| `Species` | none | `{"Species": [...]}` | yes |
-| `ListRuns` | `project` | `{"Runs": [...]}` | no |
-| `ListGenerations` | `project`, `run` | `{"Generations": [0, 1, ...]}` | no |
-| `Generation` | `project`, `run`, `generation` | `{"Generation": {"summary", "individuals", "genomes", "species"}}` | no |
-| `Lineage` | `project`, `run`, `individual` (an ID) | `{"Lineage": {...}}` | no |
+Operations that read a lineage take a `lineage` field saying which one:
+`"Open"` (the lineage open in this session) or
+`{"Saved": {"project": name, "lineage": id}}` (any saved lineage, read without opening
+it, even while another session evolves it).
+
+| Operation | Fields | Reply |
+|---|---|---|
+| `ListProjects` | none | `{"Projects": [name, ...]}` |
+| `ListLineages` | `project` | `{"Lineages": [lineage summary, ...]}` |
+| `CreateLineage` | `project`, `config` (see below) | `{"LineageId": id}`; opens it |
+| `CreateTemporaryLineage` | `config` | `{"LineageId": id}`; opens it. Deleted when the connection closes. |
+| `OpenLineage` | `project`, `lineage` (an ID) | `"Done"`; opens it |
+| `ForkLineage` | `source` (`"Open"` or `{"Saved": ...}`), `generation` | `{"LineageId": new id}`; opens the fork, in the source's project |
+| `CloseLineage` | none | `"Done"` |
+| `Current` | none | `{"Generation": generation}`, the current one (not evaluated) |
+| `Activate` | `position`, `inputs`: `num_inputs` values | `{"Outputs": {"rows": 1, "values"}}` |
+| `ActivateAll` | `inputs`: flat, `population_size × num_inputs` | `{"Outputs": {"rows", "values"}}` |
+| `Evolve` | `fitness`: one per individual | `{"Summary": summary}` |
+| `Info` | `lineage` | `{"Lineage": lineage summary}` |
+| `Generation` | `lineage`, `generation` | `{"Generation": generation}`, an evaluated one |
+| `Genome` | `lineage`, `generation`, `position` | `{"Genome": {"nodes", "connections"}}` |
+| `Ancestry` | `lineage`, `individual` (an ID), `generations_back` (`null` for all) | `{"Ancestry": ancestry}` |
+| `Descendants` | `lineage`, `individual` | `{"Descendants": [id, ...]}` |
+
+Opening a lineage (any of the four operations that do) closes the one that was open.
+`Current`, `Activate`, `ActivateAll`, `Evolve` and anything with `"Open"` need an open
+lineage (`no_open_lineage` otherwise). `Genome` accepts the current generation's number
+for `"Open"`, to look at a network before it is evaluated.
 
 A `project` is a project's name (1 to 64 ASCII letters, digits, `-` or `_`).
-`CreateRun` creates its project if there is none; the other operations need an
-existing project (`project_not_found` otherwise).
+`CreateLineage` and `OpenLineage` create the project if there is none; the operations
+that read never create anything (`project_not_found`).
 
 Inputs and outputs are flat and row-major: row `i` is the individual at position `i`.
-`Outputs.values` has `rows × num_outputs` numbers.
+`Outputs.values` has `rows × num_outputs` numbers. Networks are never sent: activation
+always happens on the server, so results are the same whatever language the client is
+written in.
 
-The `config` of `CreateRun` and `CreateRunInMemory` is a map with `num_inputs`, `num_outputs`,
-`population_size`, `seed` and `neat`; `neat` is a map of NEAT settings by name (as in
-[section 2.3](#23-settings)), and may be empty to use every default.
+The `config` of `CreateLineage` and `CreateTemporaryLineage` is a map with
+`num_inputs`, `num_outputs`, `population_size`, `seed` and `neat`; `neat` is a map of
+NEAT settings by name (as in [section 2.3](#23-settings)), and may be empty to use every
+default.
 
 The shapes inside replies use these field names:
 
-- Run info: `id`, `config`, `generation`, `num_species`, `persistent`, `finalized`,
-  `forked_from` (`null` or `{"run", "generation"}`).
-- Individual: `id`, `position`, `parents`, `species_id`, `fitness` (`null` until
-  scored). `parents` is `"None"` (generation 0), `{"One": id}` or `{"Two": [id, id]}`.
+- Lineage summary: `id`, `config`, `num_evaluated` (also the current generation's
+  number), `forked_from` (`null` or `{"lineage", "generation"}`), `best_fitness` and
+  `best_species` (of the newest evaluated generation; `null` before the first).
+- Summary: `generation`, `best_fitness`, `mean_fitness`, `num_species`,
+  `best_species`, `best_id`, `best_position` (as in [section 2.2](#22-a-first-lineage)).
+- Generation: `number`, `summary` (a summary, or `null` for the current generation),
+  `individuals`, `species`.
+- Individual: `id`, `position`, `parents`, `species`, `fitness` (`null` until
+  evaluated). `parents` is `"None"` (generation 0), `{"One": id}` or
+  `{"Two": [id, id]}`.
+- Species: `id`, `members` (positions), `created_generation`, `best_fitness`,
+  `last_improved_generation`, and `mean_fitness`, `share`, `offspring` (`null` in the
+  current generation; see [section 2.5](#25-looking-at-lineages)).
 - Genome: `nodes` (each `id`, `kind`) and `connections` (each `innovation`, `source`,
   `target`, `weight`, `enabled`). `kind` is `"Bias"`, `"Input"`, `"Output"` or
   `"Hidden"`. Node 0 is the bias, then come the inputs, then the outputs.
-- Species: `id`, `members` (positions), `created_generation`, `best_fitness`,
-  `last_improved_generation`.
-- Generation summary: `generation`, `best_fitness`, `mean_fitness`, `num_species`.
-- Run summary (`ListRuns`): `id`, `config`, `latest_generation`, `forked_from`.
-- Lineage: `individual`, `generations` (where it appears), `ancestors` (list of
-  `[id, parents]`), `descendants` (IDs).
+- Ancestry: `individual`, `parents`, `first_generation`, `last_generation` (the
+  generations it was alive in), and `ancestors`: a map from ID to
+  `{"parents", "first_generation", "last_generation"}`.
 
 ### 5.5 Errors
 
-An error is `{"layer", "code", "message"}`, plus `committed` for `persistence` errors.
-Match on `code`; `message` is for people.
+An error is `{"layer", "code", "message"}`. Match on `code`; `message` is for people.
 
 `layer` is `"Protocol"` (the request was malformed or out of place) or `"Application"`
 (Tyrosine refused it; the codes are the library's `TyrosineError::code()`).
@@ -657,8 +743,7 @@ Match on `code`; `message` is for people.
 | `frame_too_large` | Protocol | A frame over 256 MiB. The connection is closed. |
 | `unexpected_hello` | Protocol | A second `Hello`; ignored. |
 | `reply_too_large` | Protocol | The reply would exceed 256 MiB; ask for less. |
-| `no_open_run` | Protocol | The operation needs an open run. |
-| `run_already_open` | Protocol | Close the open run before opening another. |
+| `no_open_lineage` | Protocol | The operation needs an open lineage. |
 | `invalid_config` | Application | A setting is out of range or unknown. |
 | `input_length` | Application | An input row has the wrong length. |
 | `batch_length` | Application | The number of rows does not match. |
@@ -666,20 +751,17 @@ Match on `code`; `message` is for people.
 | `non_finite_fitness` | Application | A fitness value is NaN or infinite. |
 | `position_out_of_range` | Application | No individual at that position. |
 | `project_not_found` | Application | No project with that name. |
-| `project_exists` | Application | `CreateProject`: there already is a project with that name. |
 | `invalid_project_name` | Application | Not a usable project name. |
-| `run_not_found` | Application | No run with that ID. |
-| `run_busy` | Application | The run is open elsewhere. |
-| `run_finalized` | Application | The run was finalized in this session. |
-| `generation_not_found` | Application | That generation is not saved. |
-| `individual_not_found` | Application | No individual with that ID in the run. |
+| `lineage_not_found` | Application | No lineage with that ID. |
+| `lineage_busy` | Application | The lineage is open elsewhere. |
+| `generation_not_found` | Application | That generation is not evaluated yet. |
+| `individual_not_found` | Application | No individual with that ID in an evaluated generation. |
 | `corrupt` | Application | A saved file is damaged. |
 | `unsupported_format` | Application | A saved file is from a newer Tyrosine. |
 | `persistence` | Application | Saving or reading failed (disk full, permissions). See below. |
 
-For a `persistence` error on `Evolve` or `Finish`, `committed` says what
-happened. `true`: the generation **was** saved and the run moved on; do not send the
-same fitness again. `false`: nothing changed; you may retry.
+A failed `Evolve` never changes anything: after any error, including `persistence`, the
+lineage is still at the same generation, and you may send the same fitness again.
 
 ---
 
@@ -694,8 +776,10 @@ explicitly in that case.
 **"another server is already listening".** A server is already running on that socket.
 Use it, stop it, or start the new one with another `--socket`.
 
-**`run_busy`.** The run is open in another program or session. Close it there. If that
-program has just crashed, the run is free again within moments.
+**`lineage_busy`.** The lineage is open in another program or session. Close it there.
+If that program has just crashed, the lineage is free again within moments. To only
+look at it, read it instead (`inspect_lineage`, or `"Saved"` on the server): that works
+while it is open elsewhere.
 
 **`invalid_config: unknown setting ...`.** A setting name is misspelled. The names are
 the field names of `NeatConfig`.

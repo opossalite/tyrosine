@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use interprocess::local_socket::Stream;
-use tyrosine::{NeatConfig, RunConfig};
+use tyrosine::LineageConfig;
 use tyrosine_server::protocol::{
     ClientMessage, ErrorLayer, ErrorPayload, FrameError, Op, PROTOCOL_VERSION, Reply,
     ServerMessage, decode, encode, read_frame, write_frame,
@@ -62,8 +62,7 @@ impl TestServer {
             scratch.0.join("s").to_string_lossy().into_owned()
         };
         let server = Arc::new(Server::new(&root).unwrap());
-        tyrosine::Project::create(tyrosine::Project::path_in_root(&root, PROJECT).unwrap())
-            .unwrap();
+        tyrosine::Project::open(tyrosine::Project::path_in_root(&root, PROJECT).unwrap()).unwrap();
         let listener = socket::bind(&socket).unwrap();
         std::thread::spawn(move || {
             let _ = server.serve(listener);
@@ -171,18 +170,12 @@ pub fn assert_error(
     }
 }
 
-pub fn config(seed: u64) -> RunConfig {
-    RunConfig {
-        num_inputs: 3,
-        num_outputs: 2,
-        population_size: 24,
-        seed,
-        neat: NeatConfig::default(),
-    }
+pub fn config(seed: u64) -> LineageConfig {
+    LineageConfig::new(3, 2).population(24).seed(seed)
 }
 
 /// Row-major inputs for the whole population.
-pub fn inputs(config: &RunConfig, salt: f64) -> Vec<f64> {
+pub fn inputs(config: &LineageConfig, salt: f64) -> Vec<f64> {
     (0..config.population_size * config.num_inputs)
         .map(|i| (i as f64 * 0.37 + salt).sin())
         .collect()
@@ -201,5 +194,12 @@ pub fn outputs(reply: Result<Reply, ErrorPayload>) -> (u64, Vec<f64>) {
     match reply {
         Ok(Reply::Outputs { rows, values }) => (rows, values),
         other => panic!("expected outputs, got {other:?}"),
+    }
+}
+
+pub fn lineage_id(reply: Result<Reply, ErrorPayload>) -> String {
+    match reply {
+        Ok(Reply::LineageId(id)) => id,
+        other => panic!("expected a lineage ID, got {other:?}"),
     }
 }

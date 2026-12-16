@@ -16,7 +16,7 @@ use rand_chacha::rand_core::{RngCore, SeedableRng};
 /// The random number generator owned by a population.
 pub(crate) type Rng = ChaCha8Rng;
 
-/// Create the generator for a run from its seed.
+/// Create the generator for a lineage from its seed.
 ///
 /// The 64-bit seed is expanded to the 256-bit ChaCha key with SplitMix64. This is done
 /// here rather than with `SeedableRng::seed_from_u64` so that the expansion cannot change

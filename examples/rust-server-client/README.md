@@ -1,12 +1,12 @@
 # Tyrosine from Rust, through the server
 
 Evolves a network that computes XOR in a separate Rust program, with `tyrosine-server`
-doing the evolution and keeping the runs.
+doing the evolution and keeping the lineages.
 
 Most Rust programs should use the library directly (see
-[`rust-library`](../rust-library/)). Use the server from Rust when runs should outlive
-your program, when several programs share one store of runs, or when the evaluating
-code runs in another process, such as a game engine.
+[`rust-library`](../rust-library/)). Use the server from Rust when lineages should
+outlive your program, when several programs share one store of lineages, or when the
+evaluating code runs in another process, such as a game engine.
 
 ```sh
 cargo install tyrosine-server             # once (or use a build from this repository)
@@ -15,7 +15,7 @@ cargo run --release                       # connect on the default socket
 cargo run --release -- --socket <path>    # or on another one
 ```
 
-Its runs are saved in the server's project `xor-example`, which it creates the first
+Its lineages are saved in the server's project `xor-example`, which it creates the first
 time.
 
 The client in [`src/main.rs`](src/main.rs) uses the message types, framing and socket

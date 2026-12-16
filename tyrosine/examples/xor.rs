@@ -6,7 +6,7 @@
 //!
 //! Run with `cargo run --release --example xor [seed]`.
 
-use tyrosine::{Run, RunConfig};
+use tyrosine::{Lineage, LineageConfig, Project};
 
 const CASES: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
@@ -18,12 +18,14 @@ const POPULATION: usize = 150;
 
 /// For every individual: its fitness `(4 - Σ|error|)²` as in the papers (maximum 16), and
 /// whether it is correct, meaning every output is on the correct side of 0.5.
-fn evaluate(run: &Run) -> (Vec<f64>, Vec<bool>) {
+fn evaluate(lineage: &Lineage) -> (Vec<f64>, Vec<bool>) {
     let mut error = [0.0; POPULATION];
     let mut correct = [true; POPULATION];
     for (input, target) in CASES {
         // One input row per individual: here they all get the same input.
-        let outputs = run.activate_all(&vec![input.to_vec(); POPULATION]).unwrap();
+        let outputs = lineage
+            .activate_all(&vec![input.to_vec(); POPULATION])
+            .unwrap();
         for (i, output) in outputs.iter().enumerate() {
             error[i] += (output[0] - target).abs();
             correct[i] &= (output[0] > 0.5) == (target > 0.5);
@@ -40,26 +42,30 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let config = RunConfig::new(2, 1).population(POPULATION).seed(seed);
-    let mut run = Run::new(config).expect("valid configuration");
+    let config = LineageConfig::new(2, 1).population(POPULATION).seed(seed);
+    // A temporary project: deleted when the program ends. Use `Project::named("xor")`
+    // to keep every generation.
+    let project = Project::temporary().expect("a temporary folder");
+    let mut lineage = project.create_lineage(config).expect("valid configuration");
 
     for _ in 0..300 {
-        let (fitness, correct) = evaluate(&run);
+        let (fitness, correct) = evaluate(&lineage);
         let best = fitness.iter().copied().fold(f64::MIN, f64::max);
-        let info = run.info();
+        let current = lineage.current();
         println!(
             "generation {:3}: best fitness {best:6.3}, {:2} species",
-            info.generation, info.num_species
+            current.number(),
+            current.species().len()
         );
 
         if let Some(winner) = correct.iter().position(|&c| c) {
             println!(
                 "solved in generation {} by the individual at position {winner}",
-                info.generation
+                current.number()
             );
             return;
         }
-        run.evolve(&fitness).unwrap();
+        lineage.evolve(&fitness).unwrap();
     }
     println!("not solved within 300 generations");
 }

@@ -2,45 +2,23 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Tests of reading a `Project` (runs, generations, lineage), using public items and a
-//! real directory.
+//! Tests of reading a `Project` (lineages, generations, ancestry), using public items and
+//! a real directory.
 
-use std::path::PathBuf;
-
-use tyrosine::{NeatConfig, Parents, Project, Run, RunConfig, TyrosineError};
+use tyrosine::{
+    GenomeView, IndividualView, Lineage, LineageConfig, Parents, Project, TyrosineError,
+};
 
 const SIZE: usize = 30;
 
-/// A fresh persistence root that is deleted when dropped.
-struct Root(PathBuf);
-
-impl Root {
-    fn new(name: &str) -> Root {
-        let path = std::env::temp_dir().join(format!("tyrosine-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        Root(path)
-    }
+fn config(seed: u64) -> LineageConfig {
+    LineageConfig::new(2, 1).population(SIZE).seed(seed)
 }
 
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn config(seed: u64) -> RunConfig {
-    RunConfig {
-        num_inputs: 2,
-        num_outputs: 1,
-        population_size: SIZE,
-        seed,
-        neat: NeatConfig::default(),
-    }
-}
-
-fn fitness(run: &Run) -> Vec<f64> {
+fn fitness(lineage: &Lineage) -> Vec<f64> {
     let inputs: Vec<Vec<f64>> = (0..SIZE).map(|i| vec![i as f64 * 0.1, 0.5]).collect();
-    run.activate_all(&inputs)
+    lineage
+        .activate_all(&inputs)
         .unwrap()
         .iter()
         .enumerate()
@@ -48,122 +26,101 @@ fn fitness(run: &Run) -> Vec<f64> {
         .collect()
 }
 
-/// Create a run in `root` and evolve it for `generations` generations.
-fn evolved_run(root: &Root, seed: u64, generations: u64) -> Run {
-    let mut run = Project::open_or_create(root.0.clone())
-        .unwrap()
-        .create_run(config(seed))
-        .unwrap();
+/// Create a lineage in `project` and evolve it for `generations` generations.
+fn evolved_lineage(project: &Project, seed: u64, generations: u64) -> Lineage {
+    let mut lineage = project.create_lineage(config(seed)).unwrap();
     for _ in 0..generations {
-        let f = fitness(&run);
-        run.evolve(&f).unwrap();
+        let f = fitness(&lineage);
+        lineage.evolve(&f).unwrap();
     }
-    run
+    lineage
 }
 
 #[test]
-fn lists_runs_and_their_progress() {
-    let root = Root::new("history-runs");
-    // A folder that does not exist yet is not a project; a new project has no runs.
-    assert!(matches!(
-        Project::open(&root.0),
-        Err(TyrosineError::ProjectNotFound { .. })
-    ));
-    let history = Project::create(&root.0).unwrap();
-    assert!(history.runs().unwrap().is_empty());
+fn lists_lineages_and_their_progress() {
+    let project = Project::temporary().unwrap();
+    assert!(project.lineages().unwrap().is_empty());
 
-    let first = evolved_run(&root, 1, 3);
-    let second = evolved_run(&root, 2, 0);
-    // A directory left over from a crash during creation is skipped.
-    std::fs::create_dir_all(root.0.join("runs/000099")).unwrap();
+    let first = evolved_lineage(&project, 1, 3);
+    let second = evolved_lineage(&project, 2, 0);
+    // A folder left over from a crash during creation is skipped.
+    std::fs::create_dir_all(project.path().join("lineages/000099")).unwrap();
 
-    let runs = history.runs().unwrap();
-    assert_eq!(runs.len(), 2);
+    let lineages = project.lineages().unwrap();
+    assert_eq!(lineages.len(), 2);
     assert_eq!(
-        (runs[0].id.as_str(), runs[0].latest_generation),
-        (first.id(), Some(2))
+        (&lineages[0].id, lineages[0].num_evaluated),
+        (first.id(), 3)
     );
     assert_eq!(
-        (runs[1].id.as_str(), runs[1].latest_generation),
-        (second.id(), None)
+        lineages[0].best_fitness,
+        Some(first.generation(2).unwrap().summary().unwrap().best_fitness)
     );
-    assert_eq!(runs[0].config, config(1));
-    assert!(runs.iter().all(|r| r.forked_from.is_none()));
+    assert_eq!(
+        lineages[0].best_species,
+        Some(first.generation(2).unwrap().summary().unwrap().best_species)
+    );
+    assert_eq!(
+        (&lineages[1].id, lineages[1].num_evaluated),
+        (second.id(), 0)
+    );
+    assert_eq!(lineages[1].best_fitness, None);
+    assert_eq!(lineages[0].config, config(1));
+    assert!(lineages.iter().all(|l| l.forked_from.is_none()));
+    assert_eq!(first.summary().unwrap(), lineages[0]);
 
     // Forks say where they came from.
-    drop(first);
-    let fork = Project::open(&root.0)
-        .unwrap()
-        .fork_run("000001", 1)
-        .unwrap();
-    let runs = history.runs().unwrap();
-    let fork_summary = runs.iter().find(|r| r.id == fork.id()).unwrap();
-    assert_eq!(fork_summary.forked_from, fork.forked_from().cloned());
-    assert_eq!(fork_summary.latest_generation, Some(0));
+    let fork = first.fork_from(1).unwrap();
+    let lineages = project.lineages().unwrap();
+    let listed = lineages.iter().find(|l| &l.id == fork.id()).unwrap();
+    assert_eq!(listed.forked_from, fork.forked_from().cloned());
+    assert_eq!(listed.num_evaluated, 2);
 }
 
 #[test]
-fn lists_generations() {
-    let root = Root::new("history-generations");
-    let run = evolved_run(&root, 1, 4);
-    let history = Project::open(&root.0).unwrap();
-    assert_eq!(history.generations(run.id()).unwrap(), vec![0, 1, 2, 3]);
-    assert_eq!(
-        history.generations("000077"),
-        Err(TyrosineError::RunNotFound {
-            id: "000077".into()
-        })
-    );
-}
-
-#[test]
-fn generation_records_match_what_was_submitted() {
-    let root = Root::new("history-record");
-    let mut run = Project::open_or_create(root.0.clone())
-        .unwrap()
-        .create_run(config(5))
-        .unwrap();
-    let mut submitted = Vec::new();
+fn evaluated_generations_are_what_was_submitted() {
+    let project = Project::temporary().unwrap();
+    let mut lineage = project.create_lineage(config(5)).unwrap();
+    let mut submitted: Vec<(Vec<f64>, Vec<IndividualView>, Vec<GenomeView>)> = Vec::new();
     for _ in 0..4 {
-        let f = fitness(&run);
+        let f = fitness(&lineage);
+        let current = lineage.current();
         submitted.push((
             f.clone(),
-            run.individuals(),
-            (0..SIZE)
-                .map(|p| run.genome(p).unwrap())
-                .collect::<Vec<_>>(),
+            current.individuals().map(|i| i.info()).collect(),
+            current.individuals().map(|i| i.genome()).collect(),
         ));
-        run.evolve(&f).unwrap();
+        lineage.evolve(&f).unwrap();
     }
 
-    let history = Project::open(&root.0).unwrap();
+    let history = project.inspect_lineage(lineage.id()).unwrap();
     for (g, (f, individuals, genomes)) in submitted.iter().enumerate() {
-        let record = history.generation(run.id(), g as u64).unwrap();
+        let generation = history.generation(g as u64).unwrap();
+        let summary = generation.summary().unwrap();
         let best = f.iter().copied().fold(f64::MIN, f64::max);
         let mean = f.iter().sum::<f64>() / f.len() as f64;
-        assert_eq!(record.summary.generation, g as u64);
-        assert_eq!(record.summary.best_fitness, best);
-        assert_eq!(record.summary.mean_fitness, mean);
-        assert_eq!(record.summary.num_species, record.species.len());
+        assert_eq!(summary.generation, g as u64);
+        assert_eq!(summary.best_fitness, best);
+        assert_eq!(summary.mean_fitness, mean);
+        assert_eq!(summary.num_species, generation.species().len());
 
-        assert_eq!(record.individuals.len(), SIZE);
-        for (i, view) in record.individuals.iter().enumerate() {
-            assert_eq!(view.fitness, Some(f[i]));
-            // Everything but the fitness is what the live run showed.
+        assert_eq!(generation.len(), SIZE);
+        for (i, individual) in generation.individuals().enumerate() {
+            // Everything but the fitness is what the current generation showed.
             let mut expected = individuals[i].clone();
             expected.fitness = Some(f[i]);
-            assert_eq!(view, &expected);
+            assert_eq!(individual.info(), expected);
+            assert_eq!(individual.genome(), genomes[i]);
         }
-        assert_eq!(&record.genomes, genomes);
 
-        // Species partition the population, and their best fitness includes this generation.
+        // Species partition the population, and their best fitness includes this one.
         let mut seen = [false; SIZE];
-        for s in &record.species {
+        for s in generation.species() {
             let mut species_best = f64::MIN;
             for &m in &s.members {
                 assert!(!seen[m]);
                 seen[m] = true;
-                assert_eq!(record.individuals[m].species_id, s.id);
+                assert_eq!(individuals[m].species, s.id);
                 species_best = species_best.max(f[m]);
             }
             assert!(s.best_fitness.unwrap() >= species_best);
@@ -171,187 +128,196 @@ fn generation_records_match_what_was_submitted() {
         assert!(seen.iter().all(|&x| x));
     }
 
-    // The current generation has not been evaluated, so it is not recorded.
+    // The current generation has not been evaluated, so it is not in the history.
     assert_eq!(
-        history.generation(run.id(), 4),
-        Err(TyrosineError::GenerationNotFound {
-            run: run.id().into(),
+        history.generation(4).err(),
+        Some(TyrosineError::GenerationNotFound {
+            lineage: lineage.id().clone(),
             generation: 4
         })
     );
     assert!(matches!(
-        history.generation("000077", 0),
-        Err(TyrosineError::RunNotFound { .. })
+        project.inspect_lineage("000077"),
+        Err(TyrosineError::LineageNotFound { .. })
     ));
 }
 
 #[test]
-fn history_can_read_while_the_run_is_active() {
-    let root = Root::new("history-live");
-    let mut run = evolved_run(&root, 3, 2);
-    let history = Project::open(&root.0).unwrap();
+fn a_history_reads_while_the_lineage_evolves() {
+    let project = Project::temporary().unwrap();
+    let mut lineage = evolved_lineage(&project, 3, 2);
+    let history = project.inspect_lineage(lineage.id()).unwrap();
     for expected in 2..5 {
-        let f = fitness(&run);
-        run.evolve(&f).unwrap();
-        assert_eq!(history.generations(run.id()).unwrap().len(), expected + 1);
+        assert_eq!(history.num_evaluated().unwrap(), expected);
+        let f = fitness(&lineage);
+        lineage.evolve(&f).unwrap();
+        assert_eq!(history.num_evaluated().unwrap(), expected + 1);
     }
-}
-
-fn parents_of(p: Parents) -> Vec<u64> {
-    match p {
-        Parents::None => vec![],
-        Parents::One(a) => vec![a],
-        Parents::Two(a, b) => vec![a, b],
-    }
+    // A history can fork while the lineage is open.
+    let fork = history.fork_from(4).unwrap();
+    assert_eq!(fork.current().info(), lineage.current().info());
 }
 
 #[test]
-fn lineage_follows_parents_and_descendants() {
-    let root = Root::new("history-lineage");
-    let run = evolved_run(&root, 7, 12);
-    let history = Project::open(&root.0).unwrap();
-    let last = history.generations(run.id()).unwrap().len() as u64 - 1;
+fn ancestry_follows_parents_and_descendants() {
+    let project = Project::temporary().unwrap();
+    let lineage = evolved_lineage(&project, 7, 12);
+    let last = lineage.num_evaluated().unwrap() - 1;
 
-    // An individual of the last recorded generation: has ancestors, no descendants yet.
-    let record = history.generation(run.id(), last).unwrap();
+    // An individual of the newest evaluated generation: ancestors, no descendants yet.
+    let generation = lineage.generation(last).unwrap();
     // IDs are handed out in order, so the highest one is certainly new in this generation.
-    let young = record.individuals.iter().max_by_key(|i| i.id).unwrap();
-    let lineage = history.lineage(run.id(), young.id).unwrap();
-    assert_eq!(lineage.individual, young.id);
-    assert_eq!(lineage.generations, vec![last]);
-    assert!(lineage.descendants.is_empty());
-    assert!(!lineage.ancestors.is_empty());
+    let young = generation.individuals().max_by_key(|i| i.id()).unwrap();
+    let ancestry = lineage.ancestry(young.id()).unwrap();
+    assert_eq!(ancestry.individual, young.id());
+    assert_eq!(ancestry.parents, young.parents());
+    assert_eq!(
+        (ancestry.first_generation, ancestry.last_generation),
+        (last, last)
+    );
+    assert!(lineage.descendants(young.id()).unwrap().is_empty());
+    assert!(!ancestry.ancestors.is_empty());
+    assert!(!ancestry.ancestors.contains_key(&young.id()));
 
-    // Nearest first: the parents come before anyone else.
-    let direct = parents_of(young.parents);
-    let first: Vec<u64> = lineage
-        .ancestors
-        .iter()
-        .take(direct.len())
-        .map(|a| a.0)
-        .collect();
-    assert_eq!(first, direct);
-
-    // The ancestry is closed and has no duplicates, and ends in the first generation.
-    let ids: Vec<u64> = lineage.ancestors.iter().map(|a| a.0).collect();
-    let mut unique = ids.clone();
-    unique.sort_unstable();
-    unique.dedup();
-    assert_eq!(unique.len(), ids.len());
-    assert!(!ids.contains(&young.id));
-    for (_, parents) in &lineage.ancestors {
-        assert!(parents_of(*parents).iter().all(|p| ids.contains(p)));
+    // The parents are there, alive in the generation before.
+    for p in young.parents().ids() {
+        assert!(ancestry.in_generation(last - 1).contains(&p));
     }
-    assert!(lineage.ancestors.iter().any(|a| a.1 == Parents::None));
+    // Closed under parents, and it reaches the first generation.
+    for a in ancestry.ancestors.values() {
+        assert!(a.parents.ids().all(|p| ancestry.ancestors.contains_key(&p)));
+        assert!(a.first_generation <= a.last_generation);
+    }
+    assert!(
+        ancestry
+            .ancestors
+            .values()
+            .any(|a| a.parents == Parents::None)
+    );
+    assert_eq!(ancestry.by_generation().last().unwrap().0, 0);
 
     // Descendants and ancestors agree, from the other side.
-    let ancestor = lineage.ancestors.last().unwrap().0;
-    let from_ancestor = history.lineage(run.id(), ancestor).unwrap();
-    assert!(from_ancestor.descendants.contains(&young.id));
-    for &d in from_ancestor.descendants.iter().take(5) {
-        let down = history.lineage(run.id(), d).unwrap();
-        assert!(down.ancestors.iter().any(|a| a.0 == ancestor));
+    let (&ancestor, _) = ancestry.ancestors.iter().next().unwrap();
+    let descendants = lineage.descendants(ancestor).unwrap();
+    assert!(descendants.contains(&young.id()));
+    for &d in descendants.iter().take(5) {
+        assert!(
+            lineage
+                .ancestry(d)
+                .unwrap()
+                .ancestors
+                .contains_key(&ancestor)
+        );
     }
-    // In order of first appearance: the generation of first appearance never decreases.
-    let first_generation: Vec<u64> = from_ancestor
-        .descendants
+    // In order of first appearance.
+    let born: Vec<u64> = descendants
         .iter()
-        .map(|&d| history.lineage(run.id(), d).unwrap().generations[0])
+        .map(|&d| lineage.ancestry(d).unwrap().first_generation)
         .collect();
-    assert!(first_generation.windows(2).all(|w| w[0] <= w[1]));
+    assert!(born.windows(2).all(|w| w[0] <= w[1]));
+
+    // A window is the recent part of the same ancestry.
+    let window = lineage.ancestry_within(young.id(), 2).unwrap();
+    assert!(window.ancestors.len() < ancestry.ancestors.len());
+    for (id, a) in &window.ancestors {
+        assert_eq!(ancestry.ancestors[id], *a);
+    }
+    assert!(window.root().parents().count() >= 1);
 }
 
 #[test]
-fn elites_exist_in_several_generations() {
-    let root = Root::new("history-elites");
-    let run = evolved_run(&root, 9, 8);
-    let history = Project::open(&root.0).unwrap();
+fn elites_live_in_several_generations() {
+    let project = Project::temporary().unwrap();
+    let lineage = evolved_lineage(&project, 9, 8);
     let ids = |g| -> Vec<u64> {
-        history
-            .generation(run.id(), g)
+        lineage
+            .generation(g)
             .unwrap()
-            .individuals
-            .iter()
-            .map(|i| i.id)
+            .individuals()
+            .map(|i| i.id())
             .collect()
     };
     let carried: Vec<u64> = ids(1)
         .into_iter()
         .filter(|id| ids(2).contains(id))
         .collect();
-    if let Some(&elite) = carried.first() {
-        let lineage = history.lineage(run.id(), elite).unwrap();
-        assert!(lineage.generations.len() >= 2);
-        assert!(lineage.generations.windows(2).all(|w| w[0] < w[1]));
-    }
+    let &elite = carried.first().expect("some elite survives");
+    let ancestry = lineage.ancestry(elite).unwrap();
+    assert!(ancestry.last_generation > ancestry.first_generation);
 }
 
 #[test]
-fn lineage_errors() {
-    let root = Root::new("history-lineage-errors");
-    let run = evolved_run(&root, 1, 2);
-    let history = Project::open(&root.0).unwrap();
+fn ancestry_errors() {
+    let project = Project::temporary().unwrap();
+    let lineage = evolved_lineage(&project, 1, 2);
     assert_eq!(
-        history.lineage(run.id(), 1_000_000),
-        Err(TyrosineError::IndividualNotFound {
-            run: run.id().into(),
+        lineage.ancestry(1_000_000).err(),
+        Some(TyrosineError::IndividualNotFound {
+            lineage: lineage.id().clone(),
             individual: 1_000_000
         })
     );
+    // An individual that exists only in the current generation is not evaluated yet.
+    let newest = lineage
+        .current()
+        .individuals()
+        .map(|i| i.id())
+        .max()
+        .unwrap();
     assert!(matches!(
-        history.lineage("000077", 0),
-        Err(TyrosineError::RunNotFound { .. })
+        lineage.ancestry(newest),
+        Err(TyrosineError::IndividualNotFound { .. })
     ));
 }
 
 #[test]
-fn a_fork_keeps_its_lineage_after_the_source_is_gone() {
-    let root = Root::new("history-fork-lineage");
-    let source = evolved_run(&root, 4, 6);
-    let source_id = source.id().to_owned();
+fn a_fork_keeps_its_ancestry_after_the_source_is_gone() {
+    let project = Project::temporary().unwrap();
+    let source = evolved_lineage(&project, 4, 6);
+    let source_id = source.id().clone();
+    let mut fork = source.fork_from(4).unwrap();
     drop(source);
-    let mut fork = Project::open(&root.0)
-        .unwrap()
-        .fork_run(&source_id, 5)
-        .unwrap();
     let f = fitness(&fork);
     fork.evolve(&f).unwrap();
-    let fork_id = fork.id().to_owned();
-    drop(fork);
+    let id = fork.generation(5).unwrap().best().unwrap().id();
 
-    let history = Project::open(&root.0).unwrap();
-    let before = history.lineage(&fork_id, 0).unwrap();
-    std::fs::remove_dir_all(root.0.join("runs").join(&source_id)).unwrap();
-    let after = Project::open(&root.0)
-        .unwrap()
-        .lineage(&fork_id, 0)
-        .unwrap();
-    assert_eq!(before, after);
-    assert_eq!(history.generations(&fork_id).unwrap().len(), 6);
+    let before = fork.ancestry(id).unwrap();
+    std::fs::remove_dir_all(project.path().join("lineages").join(&source_id)).unwrap();
+    assert_eq!(fork.ancestry(id).unwrap(), before);
+    assert_eq!(fork.num_evaluated().unwrap(), 6);
 }
 
 #[test]
 fn damaged_files_are_reported_not_hidden() {
-    let root = Root::new("history-damage");
-    let run = evolved_run(&root, 1, 3);
-    let id = run.id().to_owned();
-    drop(run);
-    let history = Project::open(&root.0).unwrap();
-    let path = root
-        .0
-        .join(format!("runs/{id}/generations/generation-000001.msgpack"));
+    let project = Project::temporary().unwrap();
+    let lineage = evolved_lineage(&project, 1, 3);
+    let id = lineage.id().clone();
+    drop(lineage);
+    let history = project.inspect_lineage(&id).unwrap();
+    let path = project.path().join(format!(
+        "lineages/{id}/generations/generation-000001.msgpack"
+    ));
     std::fs::write(&path, b"garbage").unwrap();
     assert!(matches!(
-        history.generation(&id, 1),
+        history.generation(1),
         Err(TyrosineError::Corrupt { .. })
     ));
     assert!(matches!(
-        history.lineage(&id, 0),
+        history.ancestry(0),
         Err(TyrosineError::Corrupt { .. })
     ));
     // Undamaged generations stay readable.
-    assert!(history.generation(&id, 0).is_ok());
+    assert!(history.generation(0).is_ok());
 
-    std::fs::write(root.0.join(format!("runs/{id}/run.msgpack")), b"garbage").unwrap();
-    assert!(matches!(history.runs(), Err(TyrosineError::Corrupt { .. })));
+    std::fs::write(
+        project
+            .path()
+            .join(format!("lineages/{id}/lineage.msgpack")),
+        b"garbage",
+    )
+    .unwrap();
+    assert!(matches!(
+        project.lineages(),
+        Err(TyrosineError::Corrupt { .. })
+    ));
 }

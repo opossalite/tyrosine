@@ -4,6 +4,7 @@
 
 //! Compiled feed-forward networks (phenotypes).
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,14 @@ use serde::{Deserialize, Serialize};
 use crate::config::Activation;
 use crate::error::TyrosineError;
 use crate::genome::{Genome, NodeId, NodeKind};
+
+thread_local! {
+    /// The node values of the activation in progress on this thread, reused by every
+    /// call so activating allocates nothing. Every call clears it first, so results never
+    /// depend on what ran before. Activation never calls back into user code, so the
+    /// buffer is never borrowed twice.
+    static SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
 
 /// One computed node: its value slot and the range of its incoming links in `links`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,9 +206,10 @@ impl Network {
     /// Compute the outputs for one input vector.
     ///
     /// ```
-    /// # use tyrosine::{Run, RunConfig};
-    /// let run = Run::new(RunConfig::new(2, 1)).unwrap();
-    /// let network = run.network(0).unwrap();
+    /// # use tyrosine::{LineageConfig, Project};
+    /// let project = Project::temporary().unwrap();
+    /// let lineage = project.create_lineage(LineageConfig::new(2, 1)).unwrap();
+    /// let network = &lineage.current()[0];
     /// let outputs: Vec<f64> = network.activate(&[1.0, 0.0]);
     /// assert_eq!(outputs.len(), 1);
     /// ```
@@ -217,29 +227,30 @@ impl Network {
     /// [`InputLength`](TyrosineError::InputLength) error instead of a panic.
     pub fn try_activate(&self, inputs: &[f64]) -> Result<Vec<f64>, TyrosineError> {
         let mut outputs = vec![0.0; self.num_outputs()];
-        let mut scratch = Vec::new();
-        self.try_activate_into(inputs, &mut outputs, &mut scratch)?;
+        self.try_activate_into(inputs, &mut outputs)?;
         Ok(outputs)
     }
 
-    /// Like [`Network::activate`], but writes into `outputs` and reuses `scratch` for the
-    /// node values, so repeated calls do not allocate.
+    /// Like [`Network::activate`], but writes the outputs into `outputs`, so repeated
+    /// calls allocate nothing. The node values in between live in a buffer that
+    /// Tyrosine keeps for each thread.
     ///
     /// # Panics
     ///
     /// If `inputs` does not have [`num_inputs`](Network::num_inputs) values or `outputs`
     /// does not have [`num_outputs`](Network::num_outputs) values.
-    pub fn activate_into(&self, inputs: &[f64], outputs: &mut [f64], scratch: &mut Vec<f64>) {
-        self.try_activate_into(inputs, outputs, scratch)
+    pub fn activate_into(&self, inputs: &[f64], outputs: &mut [f64]) {
+        self.try_activate_into(inputs, outputs)
             .unwrap_or_else(|e| panic!("Network::activate_into: {e}"));
     }
 
-    /// The checked form of [`Network::activate_into`].
-    fn try_activate_into(
+    /// Like [`Network::activate_into`], but wrong lengths are an
+    /// [`InputLength`](TyrosineError::InputLength) or
+    /// [`BatchLength`](TyrosineError::BatchLength) error instead of a panic.
+    pub fn try_activate_into(
         &self,
         inputs: &[f64],
         outputs: &mut [f64],
-        scratch: &mut Vec<f64>,
     ) -> Result<(), TyrosineError> {
         if inputs.len() != self.num_inputs {
             return Err(TyrosineError::InputLength {
@@ -254,6 +265,12 @@ impl Network {
                 actual: outputs.len(),
             });
         }
+        SCRATCH.with_borrow_mut(|scratch| self.run(inputs, outputs, scratch));
+        Ok(())
+    }
+
+    /// Compute the outputs. The lengths are checked already.
+    pub(crate) fn run(&self, inputs: &[f64], outputs: &mut [f64], scratch: &mut Vec<f64>) {
         scratch.clear();
         scratch.resize(self.num_slots, 0.0);
         scratch[0] = 1.0;
@@ -270,8 +287,14 @@ impl Network {
         for (out, &slot) in outputs.iter_mut().zip(&self.output_slots) {
             *out = scratch[slot as usize];
         }
-        Ok(())
     }
+}
+
+/// Run `f` with this thread's scratch buffer, for activating many networks in a row
+/// with one lookup of the thread-local buffer.
+#[cfg(not(feature = "parallel"))]
+pub(crate) fn with_scratch<R>(f: impl FnOnce(&mut Vec<f64>) -> R) -> R {
+    SCRATCH.with_borrow_mut(f)
 }
 
 #[cfg(test)]
@@ -324,7 +347,7 @@ mod tests {
         let net = Network::from_genome(&Genome::empty(2, 2), Activation::Identity);
         let mut out = [0.0; 3];
         assert_eq!(
-            net.try_activate_into(&[0.0, 0.0], &mut out, &mut Vec::new()),
+            net.try_activate_into(&[0.0, 0.0], &mut out),
             Err(TyrosineError::BatchLength {
                 expected: 2,
                 actual: 3

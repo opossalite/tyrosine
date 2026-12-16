@@ -6,7 +6,7 @@ everything they use.
 
 | Project | Shows |
 |---|---|
-| [`rust-library`](rust-library/) | Tyrosine as a Rust library: settings from a TOML file, runs saved in a project folder, resuming, exporting the winning network, reading the history. |
+| [`rust-library`](rust-library/) | Tyrosine as a Rust library: settings from a TOML file, lineages saved in a project folder, resuming, forking, exporting the winning network, ancestry. |
 | [`python-server-client`](python-server-client/) | Python talking to `tyrosine-server`, with a reusable client module (`tyrosine_client.py`) to copy into your project. |
 | [`rust-server-client`](rust-server-client/) | A separate Rust program talking to `tyrosine-server`. |
 

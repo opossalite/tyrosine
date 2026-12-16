@@ -2,55 +2,70 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Read-only views of a run.
+//! Plain-data views of lineages, generations, individuals, species and genomes.
 //!
-//! Views are plain copies of the run's data. Changing one never affects the run, and they
-//! can be sent to other processes (they implement `Serialize` and `Deserialize`).
+//! Views are copies. Changing one never affects the lineage, and they can be sent to
+//! other processes (they implement `Serialize` and `Deserialize`).
 
 use serde::{Deserialize, Serialize};
 
+use crate::generation::GenerationSummary;
 use crate::genome::{Genome, Innovation, NodeId, NodeKind};
-use crate::network::Network;
-use crate::population::{Individual, IndividualId, Parents};
-use crate::run::{ForkOrigin, RunConfig, RunId};
+use crate::lineage::{ForkOrigin, LineageConfig, LineageId};
+use crate::population::{IndividualId, Parents};
 use crate::species::{Species, SpeciesId};
 
-/// A summary of a run.
+/// A lineage found in a project, as listed by [`Project::lineages`](crate::Project::lineages).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
-pub struct RunInfo {
-    /// The run's ID. Runs without persistence have the ID `memory`.
-    pub id: RunId,
-    /// The configuration the run was created with.
-    pub config: RunConfig,
-    /// The current generation, starting at 0.
-    pub generation: u64,
-    /// The number of species in the current generation.
-    pub num_species: usize,
-    /// Whether the run writes its history to disk.
-    pub persistent: bool,
-    /// Whether this session has been finalized and can no longer evolve.
-    pub finalized: bool,
-    /// Where this run was forked from, if it is a fork.
+pub struct LineageSummary {
+    /// The lineage's ID.
+    pub id: LineageId,
+    /// The configuration the lineage was created with.
+    pub config: LineageConfig,
+    /// The number of evaluated generations, which is also the number of the current one.
+    pub num_evaluated: u64,
+    /// Where the lineage was forked from, if it is a fork.
     pub forked_from: Option<ForkOrigin>,
+    /// The highest fitness of the newest evaluated generation; `None` before the first
+    /// `evolve`.
+    pub best_fitness: Option<f64>,
+    /// The best species of the newest evaluated generation (see
+    /// [`GenerationSummary::best_species`]); `None` before the first `evolve`.
+    pub best_species: Option<SpeciesId>,
 }
 
-/// One individual of a generation.
+/// One individual of a generation, as plain data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct IndividualView {
-    /// The individual's ID, unique within the run. Elites carried over unchanged keep
-    /// their ID.
+    /// The individual's ID, unique within the lineage. Elites carried over unchanged
+    /// keep their ID.
     pub id: IndividualId,
-    /// The individual's position in the population, which is what activation uses.
+    /// The individual's position in the population.
     pub position: usize,
     /// The individuals this one was produced from.
     pub parents: Parents,
     /// The species the individual belongs to.
-    pub species_id: SpeciesId,
+    pub species: SpeciesId,
     /// The fitness submitted for this individual. `None` in the current generation,
     /// which has not been evaluated yet.
     pub fitness: Option<f64>,
+}
+
+/// A generation as plain data, without networks or genomes (except the best network in
+/// the summary). See [`Generation::info`](crate::Generation::info).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct GenerationInfo {
+    /// The generation number.
+    pub number: u64,
+    /// `None` for the current generation.
+    pub summary: Option<GenerationSummary>,
+    /// In position order.
+    pub individuals: Vec<IndividualView>,
+    /// Oldest first.
+    pub species: Vec<SpeciesView>,
 }
 
 /// A node of a genome.
@@ -94,60 +109,26 @@ pub struct GenomeView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SpeciesView {
-    /// The species' ID, unique within the run.
+    /// The species' ID, unique within the lineage.
     pub id: SpeciesId,
     /// Population positions of the members.
     pub members: Vec<usize>,
     /// The generation in which the species appeared.
     pub created_generation: u64,
-    /// The best fitness any member has ever had. `None` until the species is first
-    /// evaluated.
+    /// The best fitness any member has ever had, up to and including this generation if
+    /// it is evaluated. `None` until the species is first evaluated.
     pub best_fitness: Option<f64>,
     /// The generation in which `best_fitness` last improved.
     pub last_improved_generation: u64,
-}
-
-/// Summary statistics of an evaluated generation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct GenerationSummary {
-    /// The generation number.
-    pub generation: u64,
-    /// The highest fitness submitted.
-    pub best_fitness: f64,
-    /// The mean of the submitted fitness values.
-    pub mean_fitness: f64,
-    /// The number of species in the evaluated generation.
-    pub num_species: usize,
-}
-
-/// What [`Run::evolve_with`](crate::Run::evolve_with) reports about the generation it
-/// scored.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub struct GenerationReport {
-    /// The number of the generation that was scored. The run is now at the next one.
-    pub generation: u64,
-    /// The highest fitness.
-    pub best_fitness: f64,
-    /// The mean fitness.
-    pub mean_fitness: f64,
-    /// The number of species in the scored generation.
-    pub num_species: usize,
-    /// A copy of the network with the highest fitness (the first one, if several tie).
-    pub best: Network,
-}
-
-impl IndividualView {
-    pub(crate) fn new(position: usize, individual: &Individual, fitness: Option<f64>) -> Self {
-        IndividualView {
-            id: individual.id,
-            position,
-            parents: individual.parents,
-            species_id: individual.species,
-            fitness,
-        }
-    }
+    /// This generation's mean fitness. `None` in the current generation.
+    pub mean_fitness: Option<f64>,
+    /// This generation's mean rank score: the value fitness sharing uses to decide how
+    /// many offspring the species gets, before the stagnation penalty. Ranks, not raw
+    /// fitness, so one outlier cannot dominate it. `None` in the current generation.
+    pub share: Option<f64>,
+    /// The number of offspring the species was given for the next generation, after
+    /// the stagnation penalty. `None` in the current generation.
+    pub offspring: Option<u32>,
 }
 
 impl GenomeView {
@@ -232,14 +213,24 @@ impl GenomeView {
     }
 }
 
+/// What evaluating a species showed: see [`SpeciesView`].
+pub(crate) struct SpeciesStats {
+    pub mean_fitness: f64,
+    pub share: f64,
+    pub offspring: u32,
+}
+
 impl SpeciesView {
-    pub(crate) fn from_species(species: &Species) -> SpeciesView {
+    pub(crate) fn from_species(species: &Species, stats: Option<SpeciesStats>) -> SpeciesView {
         SpeciesView {
             id: species.id,
             members: species.members.clone(),
             created_generation: species.created_generation,
             best_fitness: species.best_fitness,
             last_improved_generation: species.last_improved_generation,
+            mean_fitness: stats.as_ref().map(|s| s.mean_fitness),
+            share: stats.as_ref().map(|s| s.share),
+            offspring: stats.map(|s| s.offspring),
         }
     }
 }

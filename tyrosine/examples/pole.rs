@@ -11,12 +11,12 @@
 //! without velocities needs memory, and with it recurrent connections.
 //!
 //! Every individual gets its own cart, and all carts advance together: each time step is
-//! one call to [`Run::activate_all_flat`]. Fitness is the number of time steps both poles stay
+//! one call to [`Lineage::activate_all_flat`]. Fitness is the number of time steps both poles stay
 //! up. The paper requires 100 000 steps; to keep the example quick the default is fewer.
 //!
 //! Run with `cargo run --release --example pole [seed] [steps]`.
 
-use tyrosine::{Run, RunConfig};
+use tyrosine::{Lineage, LineageConfig, Project};
 
 const POPULATION: usize = 150;
 const MAX_GENERATIONS: u64 = 200;
@@ -106,7 +106,7 @@ fn inputs(s: &State) -> [f64; 6] {
 }
 
 /// The number of steps every individual keeps both poles up (at most `max_steps`).
-fn evaluate(run: &Run, max_steps: u32) -> Vec<u32> {
+fn evaluate(lineage: &Lineage, max_steps: u32) -> Vec<u32> {
     let mut states = vec![[0.0, 0.0, START_ANGLE, 0.0, 0.0, 0.0]; POPULATION];
     let mut alive = [true; POPULATION];
     let mut steps = vec![0; POPULATION];
@@ -120,7 +120,8 @@ fn evaluate(run: &Run, max_steps: u32) -> Vec<u32> {
             row.copy_from_slice(&inputs(state));
         }
         // One call moves every cart: row `i` goes to individual `i`.
-        run.activate_all_flat(&flat_inputs, &mut outputs)
+        lineage
+            .activate_all_flat(&flat_inputs, &mut outputs)
             .expect("sizes match");
         for i in 0..POPULATION {
             if alive[i] {
@@ -140,30 +141,32 @@ fn main() {
         .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_STEPS);
-    let config = RunConfig::new(6, 1).population(POPULATION).seed(seed);
-    let mut run = Run::new(config).expect("valid configuration");
+    let config = LineageConfig::new(6, 1).population(POPULATION).seed(seed);
+    let project = Project::temporary().expect("a temporary folder");
+    let mut lineage = project.create_lineage(config).expect("valid configuration");
 
     for _ in 0..MAX_GENERATIONS {
-        let steps = evaluate(&run, max_steps);
+        let steps = evaluate(&lineage, max_steps);
         let best = *steps.iter().max().expect("a population is never empty");
-        let info = run.info();
+        let current = lineage.current();
         println!(
             "generation {:3}: best {best:5} of {max_steps} steps, {:2} species",
-            info.generation, info.num_species
+            current.number(),
+            current.species().len()
         );
         if best == max_steps {
             let winner = steps.iter().position(|&s| s == best).expect("it is there");
-            let genome = run.genome(winner).expect("valid position");
+            let genome = current.individual(winner).expect("valid position").genome();
             println!(
                 "solved in generation {}: the winner has {} connections and {} hidden nodes",
-                info.generation,
+                current.number(),
                 genome.connections.iter().filter(|c| c.enabled).count(),
                 genome.nodes.len() - 6 - 1 - 1,
             );
             return;
         }
         let fitness: Vec<f64> = steps.iter().map(|&s| f64::from(s)).collect();
-        run.evolve(&fitness).expect("finite fitness");
+        lineage.evolve(&fitness).expect("finite fitness");
     }
     println!("not solved within {MAX_GENERATIONS} generations");
 }

@@ -24,7 +24,7 @@ fn genome_record(genome: &Genome) -> v1::GenomeRecord {
     }
 }
 
-/// Identifies an individual within a run. An ID always refers to one unchanging genome:
+/// Identifies an individual within a lineage. An ID always refers to one unchanging genome:
 /// elites carried over unchanged keep their ID, every offspring gets a new one.
 pub type IndividualId = u64;
 
@@ -55,6 +55,21 @@ struct Offspring {
     genome: Genome,
     /// Elites keep their already compiled network.
     network: Option<Network>,
+}
+
+/// How an evaluated generation is turned into offspring: see [`Population::allocation`].
+pub(crate) struct Allocation {
+    /// The species, with this generation's fitness recorded (`best_fitness`,
+    /// `last_improved_generation`).
+    pub species: Vec<Species>,
+    /// Members of each species, best first.
+    ranked: Vec<Vec<usize>>,
+    /// The mean rank score of each species, before the stagnation penalty.
+    pub shares: Vec<f64>,
+    /// The number of offspring each species gets in the next generation.
+    pub slots: Vec<usize>,
+    best_fitness: Option<f64>,
+    last_improved_generation: u64,
 }
 
 /// A population of evolving networks.
@@ -169,6 +184,7 @@ impl Population {
     }
 
     /// The number of species in the current generation.
+    #[cfg(test)]
     pub(crate) fn num_species(&self) -> usize {
         self.species.len()
     }
@@ -217,14 +233,16 @@ impl Population {
         Ok(())
     }
 
-    /// The next generation, computed without changing `self` (plan §2.6, step 2).
-    pub(crate) fn evolved(&self, fitness: &[f64]) -> Result<Population, TyrosineError> {
+    /// How this generation, evaluated with `fitness`, is turned into offspring counts:
+    /// what `evolved` uses and what species statistics report. Never touches the RNG.
+    pub(crate) fn allocation(&self, fitness: &[f64]) -> Result<Allocation, TyrosineError> {
         self.validate_fitness(fitness)?;
-        let config = &self.config;
+        Ok(self.allocate(fitness))
+    }
+
+    /// [`Population::allocation`] for fitness that has been validated.
+    fn allocate(&self, fitness: &[f64]) -> Allocation {
         let generation = self.generation;
-        let mut rng = self.rng.clone();
-        let mut innovations = self.innovations.clone();
-        let mut next_individual_id = self.next_individual_id;
         let mut species = self.species.clone();
 
         // Members of each species, best first; ties go to the lower position.
@@ -255,14 +273,40 @@ impl Population {
             .iter()
             .map(|members| members.iter().map(|&i| scores[i]).sum::<f64>() / members.len() as f64)
             .collect();
-        let shares = self.apply_stagnation(
+        let penalized = self.apply_stagnation(
             &species,
             &ranked,
             fitness,
-            shares,
+            shares.clone(),
             &mut last_improved_generation,
         );
-        let slots = apportion(&shares, self.size);
+        let slots = apportion(&penalized, self.size);
+        Allocation {
+            species,
+            ranked,
+            shares,
+            slots,
+            best_fitness,
+            last_improved_generation,
+        }
+    }
+
+    /// The next generation, computed without changing `self` (plan §2.6, step 2).
+    pub(crate) fn evolved(&self, fitness: &[f64]) -> Result<Population, TyrosineError> {
+        self.validate_fitness(fitness)?;
+        let config = &self.config;
+        let generation = self.generation;
+        let Allocation {
+            mut species,
+            ranked,
+            slots,
+            best_fitness,
+            last_improved_generation,
+            ..
+        } = self.allocate(fitness);
+        let mut rng = self.rng.clone();
+        let mut innovations = self.innovations.clone();
+        let mut next_individual_id = self.next_individual_id;
 
         // Representatives for the next speciation: a random member of each species.
         for s in &mut species {

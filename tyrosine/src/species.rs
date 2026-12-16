@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::genome::Genome;
 
-/// Identifies a species within a run.
+/// Identifies a species within a lineage.
 pub type SpeciesId = u64;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

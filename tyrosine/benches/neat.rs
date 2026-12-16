@@ -9,7 +9,7 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::time::Instant;
-use tyrosine::{NeatConfig, Run, RunConfig};
+use tyrosine::{Lineage, LineageConfig, NeatConfig, Project};
 
 const INPUTS: usize = 6;
 const OUTPUTS: usize = 2;
@@ -22,20 +22,23 @@ fn fitness(size: usize, salt: usize) -> Vec<f64> {
         .collect()
 }
 
-/// A run that has been evolved for `generations` generations.
-fn grown_run(size: usize, generations: usize, neat: NeatConfig) -> Run {
-    let config = RunConfig {
-        num_inputs: INPUTS,
-        num_outputs: OUTPUTS,
-        population_size: size,
-        seed: 1,
-        neat,
-    };
-    let mut run = Run::new(config).unwrap();
+/// A lineage, in a temporary project, that has been evolved for `generations`
+/// generations. Every `evolve` saves its generation, so the evolve benchmark includes
+/// encoding and writing the generation file (without flushing it to disk, as temporary
+/// projects do).
+fn grown_lineage(size: usize, generations: usize, neat: NeatConfig) -> Lineage {
+    let config = LineageConfig::new(INPUTS, OUTPUTS)
+        .population(size)
+        .seed(1)
+        .neat(neat);
+    let mut lineage = Project::temporary()
+        .unwrap()
+        .create_lineage(config)
+        .unwrap();
     for g in 0..generations {
-        run.evolve(&fitness(size, g)).unwrap();
+        lineage.evolve(&fitness(size, g)).unwrap();
     }
-    run
+    lineage
 }
 
 /// Settings that make genomes grow quickly, to measure large networks.
@@ -47,11 +50,13 @@ fn growing() -> NeatConfig {
     }
 }
 
-fn mean_connections(run: &Run) -> f64 {
-    let total: usize = (0..run.info().config.population_size)
-        .map(|p| run.genome(p).unwrap().connections.len())
+fn mean_connections(lineage: &Lineage) -> f64 {
+    let total: usize = lineage
+        .current()
+        .individuals()
+        .map(|i| i.genome().connections.len())
         .sum();
-    total as f64 / run.info().config.population_size as f64
+    total as f64 / lineage.population_size() as f64
 }
 
 fn evolve(c: &mut Criterion) {
@@ -65,14 +70,14 @@ fn evolve(c: &mut Criterion) {
             ("default", NeatConfig::default(), 30),
             ("large genomes", growing(), 60),
         ] {
-            let probe = grown_run(size, generations, neat.clone());
+            let probe = grown_lineage(size, generations, neat.clone());
             println!(
                 "{name}/{size}: {:.0} connections per genome on average",
                 mean_connections(&probe)
             );
             group.bench_function(BenchmarkId::new(name, size), |b| {
                 b.iter_custom(|iters| {
-                    let mut run = grown_run(size, generations, neat.clone());
+                    let mut run = grown_lineage(size, generations, neat.clone());
                     let start = Instant::now();
                     for step in 0..STEPS {
                         run.evolve(black_box(&fitness(size, generations + step)))
@@ -93,7 +98,7 @@ fn activate(c: &mut Criterion) {
             ("default", NeatConfig::default(), 30),
             ("large genomes", growing(), 60),
         ] {
-            let run = grown_run(size, generations, neat);
+            let run = grown_lineage(size, generations, neat);
             let inputs: Vec<f64> = (0..size * INPUTS).map(|i| (i as f64 * 0.1).sin()).collect();
             let mut outputs = vec![0.0; size * OUTPUTS];
             group.bench_function(BenchmarkId::new(name, size), |b| {
@@ -109,10 +114,11 @@ fn activate(c: &mut Criterion) {
 }
 
 fn create(c: &mut Criterion) {
-    c.bench_function("create run of 1000", |b| {
+    let project = Project::temporary().unwrap();
+    c.bench_function("create lineage of 1000", |b| {
         b.iter_batched(
-            || RunConfig::new(INPUTS, OUTPUTS).population(1000).seed(1),
-            |config| Run::new(config).unwrap(),
+            || LineageConfig::new(INPUTS, OUTPUTS).population(1000).seed(1),
+            |config| project.create_lineage(config).unwrap(),
             BatchSize::SmallInput,
         );
     });

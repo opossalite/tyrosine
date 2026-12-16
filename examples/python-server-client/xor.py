@@ -25,18 +25,19 @@ def solve_xor(client, seed, max_generations, persistent):
     settings = dict(
         num_inputs=2,
         num_outputs=1,
-        population_size=POPULATION,
+        population=POPULATION,
         seed=seed,
         neat={"compatibility_threshold": 3.0},  # any setting left out keeps its default
     )
     if persistent:
-        # Runs live in projects; the server creates this one with its first run.
-        project = "xor-example"
-        run_id = client.create_run(project, **settings)
-        print(f"run {run_id} in project {project} on tyrosine-server {client.server_version}")
+        # Lineages live in projects; the server creates this one with its first lineage.
+        project = client.project("xor-example")
+        lineage = project.create_lineage(**settings)
+        print(f"lineage {lineage.id} in project {project.name} "
+              f"on tyrosine-server {client.server_version}")
     else:
-        run_id = client.create_run_in_memory(**settings)
-        print(f"in-memory run on tyrosine-server {client.server_version}")
+        lineage = client.temporary_lineage(**settings)
+        print(f"temporary lineage on tyrosine-server {client.server_version}")
 
     inputs = [case for case, _ in CASES]
 
@@ -47,16 +48,20 @@ def solve_xor(client, seed, max_generations, persistent):
 
     for _ in range(max_generations):
         # Try every network on the four cases, score them, and breed the next generation.
-        report = client.evolve_with(inputs, score)
+        summary = lineage.evolve_with(inputs, score)
 
-        generation = report["generation"]
-        answers = zip(report["best_outputs"], CASES)
+        generation = summary["generation"]
+        answers = zip(summary["best_outputs"], CASES)
         if all((out[0] > 0.5) == (target > 0.5) for out, (_, target) in answers):
-            enabled = sum(1 for c in report["best_genome"]["connections"] if c["enabled"])
-            print(f"XOR solved in generation {generation} ({enabled} connections)")
+            best = lineage.generation(generation).best()
+            enabled = sum(1 for c in best.genome()["connections"] if c["enabled"])
+            ancestry = lineage.ancestry(best.id)
+            print(f"XOR solved in generation {generation} by individual {best.id} "
+                  f"({enabled} connections, {len(ancestry['ancestors'])} ancestors)")
             return True
         if generation % 10 == 0:
-            print(f"generation {generation:4}: best fitness {report['best_fitness']:6.3f}")
+            print(f"generation {generation:4}: best fitness {summary['best_fitness']:6.3f}, "
+                  f"{summary['num_species']} species")
 
     print(f"XOR was not solved within {max_generations} generations")
     return False
@@ -68,16 +73,16 @@ def main():
     parser.add_argument("--server", help="start this tyrosine-server binary privately instead")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--generations", type=int, default=300)
-    parser.add_argument("--in-memory", action="store_true",
-                        help="do not save the run on the server's disk")
+    parser.add_argument("--temporary", action="store_true",
+                        help="do not keep the lineage on the server's disk")
     args = parser.parse_args()
 
     if args.server:
         with spawned_server(args.server) as name, Client(name) as client:
-            solved = solve_xor(client, args.seed, args.generations, not args.in_memory)
+            solved = solve_xor(client, args.seed, args.generations, not args.temporary)
     else:
         with Client(args.socket) as client:
-            solved = solve_xor(client, args.seed, args.generations, not args.in_memory)
+            solved = solve_xor(client, args.seed, args.generations, not args.temporary)
     return 0 if solved else 1
 
 

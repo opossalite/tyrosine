@@ -55,7 +55,12 @@ Items finished by the rewrite: B1–B15, D1–D14, D16–D18, R5, R6, R7, R8, R9
 R11, R12, R13 (run directories), R14, R15, R16, R3, R4, R18, R19, R20 (live run), F1, F3, F10,
 F11, F13, S1, S3–S8, S11, S12.
 
-**Phase 8:** done (see §6). The interfaces are fixed in [`INTERFACES.md`](INTERFACES.md).
+**Phase 8:** done (see §6).
+
+**Phase 9 (lineages): implemented, not yet committed.** The `Run` API is replaced by
+projects of *lineages*, as fixed in [`INTERFACES.md`](INTERFACES.md) (rewritten for
+Phase 9; the Phase 5–8 version is in git history). The golden hash is unchanged and
+`tests/xor.rs` still solves 19/20. See the notes at the end of §6 Phase 9.
 
 The order of work followed [REQ] §15: correctness → determinism → persistence → workflow →
 API/IPC → inspection → performance.
@@ -207,7 +212,8 @@ species gets all P slots.
 
 ### 2.6 Transactions and crash recovery ([REQ] §14.6, R16) — implemented
 
-Implemented in `src/run.rs`; its module documentation is the reference.
+Implemented in `src/lineage.rs` (Phase 9; before it, `src/run.rs`); its module
+documentation is the reference.
 
 Each generation file holds the population **exactly as it was evaluated**, including the
 random generator's position and every counter, together with the submitted fitness. Since
@@ -647,6 +653,92 @@ numbers differ, so the connection counts are not exactly equal.)
   `activate(position, …)` replacing `activate` / `activate_subset` (also on the
   server). Results are unchanged.
 
+### Phase 9: Lineages
+
+Replaces the `Run` API with the lineage API in [`INTERFACES.md`](INTERFACES.md) (designed
+with the maintainer, December 2026). Nothing has been released, so there is no migration:
+old files, the old API and protocol version 1 are dropped.
+
+**Supersedes in [`REQUIREMENTS.md`](REQUIREMENTS.md)** (approved by the maintainer):
+- the explicit `finalize_generation` operation and the rule that finalizing must be
+  requested before disconnecting (§3, lines on "Generation finalization"): there is no
+  finalize; every `evolve` is saved and disconnecting is always safe;
+- `working.msgpack` and "persists the new unevaluated working population" (the
+  persistence sections): the current generation is never stored, it is recomputed from
+  the newest generation file (or the seed) when a lineage is opened. The determinism
+  requirement that made this possible is unchanged.
+
+**Rule for the whole phase: evolution does not change.** The golden hash in
+`src/population.rs` must stay exactly the same in every step, and `tests/xor.rs` must still
+solve 19/20. If either changes, something other than the API changed: find it.
+
+Steps, each its own commit with CI green:
+
+1. **Persistence core** (`run.rs` → `lineage.rs`, `persist.rs`, `manifest.rs`):
+   - rename run → lineage in files, folders, kinds and ids (§3.1);
+   - remove `working.msgpack`: `open` always recomputes from the newest generation file
+     or the seed; `create` writes only `lineage.msgpack`; `fork` copies then writes
+     `lineage.msgpack` last;
+   - remove `finish`, the `finalized` state and the `committed` flag (§3.2);
+   - `fork_from(n)` copies generations `0..=n` (the old `fork(g)` was "current is g");
+   - generation summary gains `best_species`, `best_id`, `best_position`; manifest entry
+     becomes `{ id, num_evaluated, best_fitness, best_species }`;
+   - errors per §2.8.
+
+   Acceptance: the crash-at-every-write test still recovers exactly (now with fewer
+   writes); a reopened lineage's current generation is identical to the one before
+   closing; `fork_from(n)` then the same fitness reproduces the source exactly, and
+   different fitness branches deterministically; a persistence error leaves the
+   `Lineage` unchanged in memory and on disk.
+2. **Species statistics** (`population.rs`): a pure function returning, for an evaluated
+   generation, each species' `mean_fitness`, `share` (mean rank score before stagnation)
+   and `offspring` (after stagnation and apportioning), sharing code with `evolved` so
+   they cannot disagree. `best_species` = highest share, ties to the oldest species.
+   Acceptance: `offspring` equals the number of next-generation individuals whose
+   parents came from that species, for every generation of a 50-generation run; golden
+   hash unchanged; the function never touches the RNG.
+3. **`Generation`, `Individual`, `Lineage`, `LineageHistory`, `Project`** (§2.2–2.5).
+   `current()` returns `&Generation`, so the lineage keeps one alongside its
+   population; share networks and genomes (for example `Arc`) rather than deep-copying
+   them every generation. `LineageHistory::num_evaluated` reads the folder each call.
+   `Project::temporary` deletes its folder when the last handle is dropped (shared
+   ownership between the project and its lineages). Acceptance: tests for every method;
+   a `LineageHistory` sees `num_evaluated` grow while a `Lineage` in another thread
+   evolves; `inspect_lineage` works while the lineage is locked; `evolve` benchmarks
+   (`benches/neat.rs`) within noise of Phase 8.
+4. **Ancestry** (§2.6): `ancestry`, `ancestry_within`, `descendants`. Individual ids
+   increase from generation to generation, so the birth generation of an id can be found
+   by binary search over generation files instead of a full scan. Acceptance: on a
+   hand-checked small run, `ancestors` and `in_generation` match a brute-force walk;
+   every ancestor appears once; `ancestry_within(id, n)` equals `ancestry(id)` restricted
+   to the window, and reads only the files in it.
+5. **Activation scratch** (§2.7): one `thread_local!` buffer; `activate_into(inputs,
+   outputs)`; `try_activate_into`. Acceptance: outputs bit-identical to Phase 8 for every
+   network of a 50-generation run; activation benchmarks not slower, sequential and
+   `parallel`.
+6. **Server, protocol version 2** (§4): the operations, `LineageRef`, temporary
+   lineages per connection. Acceptance: §4.3.
+7. **Clients, examples, docs**: the Python client (§5), `examples/rust-server-client`,
+   `examples/rust-library`, `examples/xor.rs`, `xor_sweep.rs`, `pole.rs`,
+   `tests/xor.rs`, the crate docs, `README.md` and `docs/USER_GUIDE.md` (including the
+   files-on-disk section). Update `CLAUDE.md`'s pointers (`run.rs` → `lineage.rs`).
+   Acceptance: CI's `examples` job solves XOR in all three examples; with seed 1 they
+   still solve it in generation 53.
+
+**Notes from implementing Phase 9** (all seven steps were done together, in one
+change):
+- Small additions to the interface, recorded in `INTERFACES.md`: `Ancestry.parents`, the
+  exported `Networks` iterator, the session's shared temporary project, and integer map
+  keys on the wire (`Ancestry.ancestors`).
+- Temporary projects write without flushing to disk (`DirStorage::temporary`); writes
+  are still atomic. They are named `tyrosine-temp-<pid>-<n>` in the system's temporary
+  folder, and hold an OS lock on `temporary.lock` while in use. The first
+  `Project::temporary` in a process deletes folders whose lock is free and that are at
+  least a minute old, so a killed server or program leaves nothing behind for long.
+- `Project::open` creates a missing project, so tools that scan folders must not call it
+  on folders that may be in the middle of being deleted (the server tests read lineage
+  files directly for that reason).
+
 ### Future goals (after Phase 8)
 - **G1 Recurrent networks** (Q3, absorbs F6 and D15). An opt-in
   `NetworkMode::Recurrent` in `NeatConfig`, with the default staying `FeedForward`:
@@ -667,7 +759,7 @@ numbers differ, so the connection counts are not exactly equal.)
 ## 7. Handoff notes
 
 - Read the module documentation in `tyrosine/src/` first; the invariants are written there
-  (especially `genome.rs` and `run.rs`).
+  (especially `genome.rs` and `lineage.rs`).
 - The two main regression tests are `tests/xor.rs` and `golden_fixture` in
   `src/population.rs`. Any change to the golden hash must be intentional and explained in
   the commit message.

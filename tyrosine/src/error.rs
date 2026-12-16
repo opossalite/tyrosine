@@ -55,15 +55,11 @@ pub enum TyrosineError {
         value: f64,
     },
 
-    /// Reading or writing a persistence file failed. If `committed` is true, the
-    /// operation still took effect: the generation was recorded and the run moved on,
-    /// and only a file that can be rebuilt (such as the working state) is missing or
-    /// stale. If `committed` is false, nothing changed.
-    #[error("could not access {path}: {message} (operation {})", if *committed { "completed" } else { "not performed" })]
+    /// Reading or writing a file failed. Nothing changed: every operation that writes has
+    /// exactly one write that counts, and it either happened completely or not at all.
+    #[error("could not access {path}: {message}")]
     Persistence {
-        /// Whether the operation took effect despite the error (see above).
-        committed: bool,
-        /// The file that could not be accessed, relative to the persistence root.
+        /// The file that could not be accessed, relative to the project folder.
         path: String,
         /// The underlying error.
         message: String,
@@ -91,16 +87,10 @@ pub enum TyrosineError {
         supported: u16,
     },
 
-    /// The folder is not a project (it has no `runs/` folder).
+    /// There is no project with this name (only the server reports this: opening a
+    /// project from the library creates it).
     #[error("{path} is not a Tyrosine project")]
     ProjectNotFound {
-        /// The folder that was asked for.
-        path: String,
-    },
-
-    /// The folder already is a project, so it cannot be created again.
-    #[error("{path} is already a Tyrosine project")]
-    ProjectExists {
         /// The folder that was asked for.
         path: String,
     },
@@ -112,41 +102,38 @@ pub enum TyrosineError {
         name: String,
     },
 
-    /// No run with this ID exists in the project.
-    #[error("no run with ID {id}")]
-    RunNotFound {
-        /// The run ID that was asked for.
+    /// No lineage with this ID exists in the project.
+    #[error("no lineage with ID {id}")]
+    LineageNotFound {
+        /// The lineage ID that was asked for.
         id: String,
     },
 
-    /// Another `Run` already has this run open, in this or another process.
-    #[error("run {id} is already open elsewhere")]
-    RunBusy {
-        /// The run ID.
+    /// Another [`Lineage`](crate::Lineage) already has this lineage open, in this or
+    /// another process.
+    #[error("lineage {id} is already open elsewhere")]
+    LineageBusy {
+        /// The lineage ID.
         id: String,
     },
 
-    /// No recorded generation of the run contains this individual.
-    #[error("run {run} has no recorded individual {individual}")]
+    /// No evaluated generation of the lineage contains this individual.
+    #[error("lineage {lineage} has no evaluated individual {individual}")]
     IndividualNotFound {
-        /// The run that was searched.
-        run: String,
+        /// The lineage that was searched.
+        lineage: String,
         /// The individual ID that was asked for.
         individual: u64,
     },
 
-    /// The run has no recorded generation with this number.
-    #[error("run {run} has no recorded generation {generation}")]
+    /// The lineage has no evaluated generation with this number.
+    #[error("lineage {lineage} has no evaluated generation {generation}")]
     GenerationNotFound {
-        /// The run that was searched.
-        run: String,
+        /// The lineage that was searched.
+        lineage: String,
         /// The generation number that was asked for.
         generation: u64,
     },
-
-    /// The session was finalized. Open the run again to continue it.
-    #[error("this session was finalized; open the run again to continue it")]
-    RunFinalized,
 
     /// A population position was outside `0..population_size`.
     #[error("position {position} is out of range for a population of {size}")]
@@ -174,13 +161,11 @@ impl TyrosineError {
             TyrosineError::Corrupt { .. } => "corrupt",
             TyrosineError::UnsupportedFormat { .. } => "unsupported_format",
             TyrosineError::ProjectNotFound { .. } => "project_not_found",
-            TyrosineError::ProjectExists { .. } => "project_exists",
             TyrosineError::InvalidProjectName { .. } => "invalid_project_name",
-            TyrosineError::RunNotFound { .. } => "run_not_found",
-            TyrosineError::RunBusy { .. } => "run_busy",
+            TyrosineError::LineageNotFound { .. } => "lineage_not_found",
+            TyrosineError::LineageBusy { .. } => "lineage_busy",
             TyrosineError::IndividualNotFound { .. } => "individual_not_found",
             TyrosineError::GenerationNotFound { .. } => "generation_not_found",
-            TyrosineError::RunFinalized => "run_finalized",
             TyrosineError::PositionOutOfRange { .. } => "position_out_of_range",
         }
     }
@@ -220,7 +205,6 @@ mod tests {
                 value: 0.0,
             },
             TyrosineError::Persistence {
-                committed: false,
                 path: s(),
                 message: s(),
             },
@@ -229,24 +213,22 @@ mod tests {
                 message: s(),
             },
             TyrosineError::ProjectNotFound { path: s() },
-            TyrosineError::ProjectExists { path: s() },
             TyrosineError::InvalidProjectName { name: s() },
             TyrosineError::UnsupportedFormat {
                 path: s(),
                 found: 0,
                 supported: 0,
             },
-            TyrosineError::RunNotFound { id: s() },
-            TyrosineError::RunBusy { id: s() },
+            TyrosineError::LineageNotFound { id: s() },
+            TyrosineError::LineageBusy { id: s() },
             TyrosineError::IndividualNotFound {
-                run: s(),
+                lineage: s(),
                 individual: 0,
             },
             TyrosineError::GenerationNotFound {
-                run: s(),
+                lineage: s(),
                 generation: 0,
             },
-            TyrosineError::RunFinalized,
             TyrosineError::PositionOutOfRange {
                 position: 0,
                 size: 0,
@@ -266,15 +248,13 @@ mod tests {
             TyrosineError::Persistence { .. } => 5,
             TyrosineError::Corrupt { .. } => 6,
             TyrosineError::UnsupportedFormat { .. } => 7,
-            TyrosineError::RunNotFound { .. } => 8,
-            TyrosineError::RunBusy { .. } => 9,
+            TyrosineError::LineageNotFound { .. } => 8,
+            TyrosineError::LineageBusy { .. } => 9,
             TyrosineError::IndividualNotFound { .. } => 10,
             TyrosineError::GenerationNotFound { .. } => 11,
-            TyrosineError::RunFinalized => 12,
-            TyrosineError::PositionOutOfRange { .. } => 13,
-            TyrosineError::ProjectNotFound { .. } => 14,
-            TyrosineError::ProjectExists { .. } => 15,
-            TyrosineError::InvalidProjectName { .. } => 16,
+            TyrosineError::PositionOutOfRange { .. } => 12,
+            TyrosineError::ProjectNotFound { .. } => 13,
+            TyrosineError::InvalidProjectName { .. } => 14,
         }
     }
 

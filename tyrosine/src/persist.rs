@@ -9,9 +9,9 @@
 //! the file kind and its format version; a reader rejects versions newer than its own and
 //! upgrades older ones (there is only version 1 so far).
 //!
-//! Encoding: `run.msgpack` uses named fields (MessagePack maps) so it is readable with
-//! generic tools. Working and generation files use positional encoding (arrays) to stay
-//! compact.
+//! Encoding: `lineage.msgpack` and the manifest use named fields (MessagePack maps) so
+//! they are readable with generic tools. Generation files use positional encoding
+//! (arrays) to stay compact.
 
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
@@ -21,8 +21,7 @@ use crate::config::NeatConfig;
 /// The newest format version this build writes and reads.
 pub(crate) const FORMAT_VERSION: u16 = 1;
 
-pub(crate) const KIND_RUN: &str = "tyrosine.run";
-pub(crate) const KIND_WORKING: &str = "tyrosine.working";
+pub(crate) const KIND_LINEAGE: &str = "tyrosine.lineage";
 pub(crate) const KIND_GENERATION: &str = "tyrosine.generation";
 pub(crate) const KIND_MANIFEST: &str = "tyrosine.manifest";
 
@@ -96,61 +95,51 @@ pub(crate) fn decode<T: DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T,
 pub(crate) mod v1 {
     use super::*;
 
-    /// `run.msgpack`: static metadata. The full configuration is stored so that later
-    /// changes to the defaults cannot alter an existing run.
+    /// `lineage.msgpack`: static metadata. The full configuration is stored so that later
+    /// changes to the defaults cannot alter an existing lineage.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    pub(crate) struct RunFile {
-        pub run_id: String,
+    pub(crate) struct LineageFile {
+        pub lineage_id: String,
         pub num_inputs: u32,
         pub num_outputs: u32,
         pub population_size: u64,
         pub seed: u64,
         pub config: NeatConfig,
-        /// Set when the run was forked from another run. Missing in files written before
-        /// forking existed, which reads as `None`.
-        #[serde(default)]
+        /// Set when the lineage was forked from another one.
         pub forked_from: Option<ForkRecord>,
     }
 
-    /// The run and generation a fork started from.
+    /// The lineage a fork was made from, and the last generation copied from it.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub(crate) struct ForkRecord {
-        pub run: String,
+        pub lineage: String,
         pub generation: u64,
     }
 
-    /// `manifest.msgpack` at the persistence root: an index of the runs. It is only a
-    /// cache, written after every commit and rebuilt from the run directories whenever it
-    /// is missing or unreadable. Nothing in the library depends on it being correct;
-    /// external tools may use it to list runs without scanning the directories.
+    /// `manifest.msgpack` in the project folder: an index of the lineages. It is only a
+    /// cache, written after every commit and rebuilt from the lineage folders whenever it
+    /// is missing or unreadable. Nothing in the library depends on it being correct.
     #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
     pub(crate) struct ManifestFile {
-        /// Sorted by run ID.
-        pub runs: Vec<ManifestEntry>,
+        /// Sorted by lineage ID.
+        pub lineages: Vec<ManifestEntry>,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub(crate) struct ManifestEntry {
         pub id: String,
-        /// The newest recorded generation, if any.
-        pub latest_generation: Option<u64>,
-        /// Whether the last session ended with `finish` and the run has not
-        /// been opened again since.
-        pub finalized: bool,
-    }
-
-    /// `working.msgpack`: the current, not yet evaluated generation.
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    pub(crate) struct WorkingFile {
-        pub state: PopulationState,
+        pub num_evaluated: u64,
+        /// From the newest evaluated generation's summary; `None` before the first.
+        pub best_fitness: Option<f64>,
+        pub best_species: Option<u64>,
     }
 
     /// `generations/generation-NNNNNN.msgpack`: an evaluated generation.
     ///
     /// `state` is the population exactly as it was evaluated, including the random
     /// generator and counters, and `fitness` is what was submitted. Together they are
-    /// enough to evolve the next generation again, which is how finalized runs are
-    /// resumed and how a crash during `evolve` is recovered.
+    /// enough to evolve the next generation again, which is how the current generation
+    /// is recomputed whenever a lineage is opened.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub(crate) struct GenerationFile {
         pub fitness: Vec<f64>,
@@ -163,6 +152,50 @@ pub(crate) mod v1 {
         pub best_fitness: f64,
         pub mean_fitness: f64,
         pub num_species: u64,
+        pub best_species: u64,
+        pub best_id: u64,
+        pub best_position: u64,
+    }
+
+    /// A generation file read for its summary only: the rest is skipped without being
+    /// decoded. Must follow the field order of [`GenerationFile`].
+    #[derive(Deserialize)]
+    pub(crate) struct GenerationSummaryOnly {
+        _fitness: IgnoredAny,
+        pub summary: Summary,
+        _state: IgnoredAny,
+    }
+
+    /// A generation file read for its individuals' IDs and parents only (for ancestry).
+    /// Must follow the field order of [`GenerationFile`] and [`PopulationState`].
+    #[derive(Deserialize)]
+    pub(crate) struct GenerationIds {
+        _fitness: IgnoredAny,
+        _summary: IgnoredAny,
+        pub state: StateIds,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct StateIds {
+        pub generation: u64,
+        _rng: IgnoredAny,
+        _innovations: IgnoredAny,
+        _next_species_id: IgnoredAny,
+        pub next_individual_id: u64,
+        _best_fitness: IgnoredAny,
+        _last_improved_generation: IgnoredAny,
+        pub individuals: Vec<IndividualIds>,
+        _species: IgnoredAny,
+        #[serde(default)]
+        _compatibility_threshold: Option<IgnoredAny>,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct IndividualIds {
+        pub id: u64,
+        pub parents: Vec<u64>,
+        _species_id: IgnoredAny,
+        _genome: IgnoredAny,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,7 +215,7 @@ pub(crate) mod v1 {
         /// `NeatConfig::target_species` makes it change (F5).
         ///
         /// Generation files store this struct positionally (as an array), so this field
-        /// must stay **last**: files written before it existed, and runs with a fixed
+        /// must stay **last**: files written before it existed, and lineages with a fixed
         /// threshold, have one element fewer, which reads as `None`. A fixed-threshold
         /// generation file is therefore byte-identical to the layout before F5.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,8 +291,8 @@ mod tests {
 
     #[test]
     fn round_trip_and_version_checks() {
-        let run = v1::RunFile {
-            run_id: "000001".into(),
+        let lineage = v1::LineageFile {
+            lineage_id: "000001".into(),
             num_inputs: 2,
             num_outputs: 1,
             population_size: 150,
@@ -267,49 +300,27 @@ mod tests {
             config: NeatConfig::default(),
             forked_from: None,
         };
-        let bytes = encode_named(KIND_RUN, &run);
-        assert_eq!(decode::<v1::RunFile>(KIND_RUN, &bytes).unwrap(), run);
+        let bytes = encode_named(KIND_LINEAGE, &lineage);
+        assert_eq!(
+            decode::<v1::LineageFile>(KIND_LINEAGE, &bytes).unwrap(),
+            lineage
+        );
         assert!(matches!(
-            decode::<v1::RunFile>(KIND_WORKING, &bytes),
+            decode::<v1::LineageFile>(KIND_GENERATION, &bytes),
             Err(DecodeError::Corrupt(_))
         ));
         assert!(matches!(
-            decode::<v1::RunFile>(KIND_RUN, &bytes[..bytes.len() / 2]),
+            decode::<v1::LineageFile>(KIND_LINEAGE, &bytes[..bytes.len() / 2]),
             Err(DecodeError::Corrupt(_))
         ));
 
-        let mut future = envelope(KIND_RUN, &run);
+        let mut future = envelope(KIND_LINEAGE, &lineage);
         future.format_version = FORMAT_VERSION + 1;
         let bytes = rmp_serde::to_vec_named(&future).unwrap();
         assert!(matches!(
-            decode::<v1::RunFile>(KIND_RUN, &bytes),
+            decode::<v1::LineageFile>(KIND_LINEAGE, &bytes),
             Err(DecodeError::UnsupportedVersion(2))
         ));
-    }
-
-    #[test]
-    fn run_files_without_fork_field_still_load() {
-        // The layout of version-1 run files before `forked_from` was added.
-        #[derive(Serialize)]
-        struct OldRunFile {
-            run_id: String,
-            num_inputs: u32,
-            num_outputs: u32,
-            population_size: u64,
-            seed: u64,
-            config: NeatConfig,
-        }
-        let old = OldRunFile {
-            run_id: "000001".into(),
-            num_inputs: 2,
-            num_outputs: 1,
-            population_size: 10,
-            seed: 1,
-            config: NeatConfig::default(),
-        };
-        let decoded: v1::RunFile = decode(KIND_RUN, &encode_named(KIND_RUN, &old)).unwrap();
-        assert_eq!(decoded.forked_from, None);
-        assert_eq!(decoded.seed, 1);
     }
 
     #[test]
@@ -323,6 +334,6 @@ mod tests {
             parse_generation_file_name(".generation-000042.msgpack.tmp-1-1"),
             None
         );
-        assert_eq!(parse_generation_file_name("working.msgpack"), None);
+        assert_eq!(parse_generation_file_name("lineage.msgpack"), None);
     }
 }

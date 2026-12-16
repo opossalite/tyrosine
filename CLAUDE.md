@@ -7,16 +7,17 @@ IPC server planned so other languages can use it.
 
 1. `docs/IMPLEMENTATION_PLAN.md` §0 (status) and §6 (roadmap): what is done and what to
    do next. Work through the phases in order; each has acceptance criteria.
-2. `docs/INTERFACES.md`: the exact public API, history and server protocol for Phases 5–7.
+2. `docs/INTERFACES.md`: the exact public API, files and server protocol (Phase 9,
+   lineages).
 3. The module documentation in `tyrosine/src/`, especially `genome.rs` (invariants) and
-   `run.rs` (commit protocol).
+   `lineage.rs` (commit protocol).
 
 `docs/REQUIREMENTS.md` is the maintainer's spec; `docs/SPECIFICATION.md` is historical.
 
 ## Rules
 
 - **Interfaces are fixed.** Don't change anything in `docs/INTERFACES.md`, the commit
-  protocol in `src/run.rs`, or the file formats in `src/persist.rs` without asking the
+  protocol in `src/lineage.rs`, or the file formats in `src/persist.rs` without asking the
   maintainer first. If an interface seems wrong, stop and say why.
 - **Before every commit**, all of these must pass (CI runs the same):
   ```sh

@@ -25,18 +25,16 @@ pub(crate) trait Storage: Send + Sync {
     fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>>;
     /// Replace the file atomically, creating parent directories as needed.
     fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
-    /// Delete the file. Deleting a missing file is not an error.
-    fn remove(&self, path: &str) -> io::Result<()>;
     /// The names of the entries directly inside `dir`, sorted. Missing directory → empty.
     fn list(&self, dir: &str) -> io::Result<Vec<String>>;
-    /// Create the directory; `false` if it already existed. Used to claim a new run ID.
+    /// Create the directory; `false` if it already existed. Used to claim a new lineage ID.
     fn create_dir(&self, path: &str) -> io::Result<bool>;
     /// Take an exclusive lock on the named file (created if missing), without waiting.
     /// `None` means someone else holds it. The lock lasts until the guard is dropped, and
     /// is also released if the process dies.
     fn try_lock(&self, path: &str) -> io::Result<Option<LockGuard>>;
     /// Delete leftover temporary files in `dir` from interrupted writes. Only call this
-    /// while holding the lock of the run that owns `dir`.
+    /// while holding the lock of the lineage that owns `dir`.
     fn remove_stale_temp_files(&self, dir: &str) -> io::Result<()>;
 }
 
@@ -52,6 +50,10 @@ pub(crate) trait Storage: Send + Sync {
 pub(crate) struct DirStorage {
     root: PathBuf,
     counter: AtomicU64,
+    /// Whether writes are flushed to the disk before they count. Off for temporary
+    /// projects, which are deleted anyway: writes are still atomic (a temporary file and
+    /// a rename), so readers never see half a file.
+    durable: bool,
 }
 
 /// Temporary files are named `.<name>.tmp-<pid>-<n>`.
@@ -62,6 +64,15 @@ impl DirStorage {
         DirStorage {
             root: root.into(),
             counter: AtomicU64::new(0),
+            durable: true,
+        }
+    }
+
+    /// Storage for a folder that will be deleted: writes skip flushing to the disk.
+    pub(crate) fn temporary(root: impl Into<PathBuf>) -> Self {
+        DirStorage {
+            durable: false,
+            ..DirStorage::new(root)
         }
     }
 
@@ -120,24 +131,17 @@ impl Storage for DirStorage {
         let result = (|| {
             let mut file = fs::File::create(&temp)?;
             file.write_all(bytes)?;
-            file.sync_all()?;
+            if self.durable {
+                file.sync_all()?;
+            }
             drop(file);
             fs::rename(&temp, &target)?;
-            sync_dir(dir)
+            if self.durable { sync_dir(dir) } else { Ok(()) }
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
         result
-    }
-
-    fn remove(&self, path: &str) -> io::Result<()> {
-        let target = self.full(path)?;
-        match fs::remove_file(&target) {
-            Ok(()) => sync_dir(target.parent().unwrap_or(&self.root)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
     }
 
     fn list(&self, dir: &str) -> io::Result<Vec<String>> {
@@ -261,6 +265,11 @@ impl MemStorage {
         }
     }
 
+    /// Delete a file, as if something outside Tyrosine had.
+    pub(crate) fn delete(&self, path: &str) {
+        self.state.lock().unwrap().files.remove(path);
+    }
+
     pub(crate) fn crashed(&self) -> bool {
         self.state.lock().unwrap().crashed
     }
@@ -294,12 +303,6 @@ impl Storage for MemStorage {
     fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
         self.mutate(|s| {
             s.files.insert(path.to_owned(), bytes.to_vec());
-        })
-    }
-
-    fn remove(&self, path: &str) -> io::Result<()> {
-        self.mutate(|s| {
-            s.files.remove(path);
         })
     }
 
@@ -362,29 +365,35 @@ mod tests {
             storage.list("a").unwrap(),
             vec!["b.bin".to_owned(), "c".to_owned()]
         );
-        assert!(storage.create_dir("runs/1").unwrap());
-        assert!(!storage.create_dir("runs/1").unwrap());
-        assert_eq!(storage.list("runs").unwrap(), vec!["1".to_owned()]);
-        storage.remove("a/b.bin").unwrap();
-        storage.remove("a/b.bin").unwrap();
-        assert_eq!(storage.read("a/b.bin").unwrap(), None);
+        assert!(storage.create_dir("lineages/1").unwrap());
+        assert!(!storage.create_dir("lineages/1").unwrap());
+        assert_eq!(storage.list("lineages").unwrap(), vec!["1".to_owned()]);
         assert_eq!(storage.list("missing").unwrap(), Vec::<String>::new());
     }
 
     fn exercise_locks(storage: &dyn Storage) {
-        let first = storage.try_lock("runs/1/run.lock").unwrap();
+        let first = storage.try_lock("lineages/1/lineage.lock").unwrap();
         assert!(first.is_some());
         assert!(
-            storage.try_lock("runs/1/run.lock").unwrap().is_none(),
+            storage
+                .try_lock("lineages/1/lineage.lock")
+                .unwrap()
+                .is_none(),
             "already held"
         );
         assert!(
-            storage.try_lock("runs/2/run.lock").unwrap().is_some(),
+            storage
+                .try_lock("lineages/2/lineage.lock")
+                .unwrap()
+                .is_some(),
             "other files are free"
         );
         drop(first);
         assert!(
-            storage.try_lock("runs/1/run.lock").unwrap().is_some(),
+            storage
+                .try_lock("lineages/1/lineage.lock")
+                .unwrap()
+                .is_some(),
             "released on drop"
         );
     }
@@ -396,11 +405,11 @@ mod tests {
         let storage = DirStorage::new(dir.join("root"));
         for bad in [
             "../x",
-            "runs/../../x",
-            "runs/./x",
-            "runs\\x",
+            "lineages/../../x",
+            "lineages/./x",
+            "lineages\\x",
             "C:/x",
-            "runs/a\0b",
+            "lineages/a\0b",
         ] {
             let kind = |e: io::Result<_>| e.map(|_: ()| ()).unwrap_err().kind();
             assert_eq!(
@@ -415,11 +424,6 @@ mod tests {
             );
             assert_eq!(
                 storage.list(bad).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput,
-                "{bad}"
-            );
-            assert_eq!(
-                kind(storage.remove(bad)),
                 io::ErrorKind::InvalidInput,
                 "{bad}"
             );

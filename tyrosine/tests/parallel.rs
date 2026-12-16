@@ -7,27 +7,26 @@
 
 #![cfg(feature = "parallel")]
 
-use tyrosine::{NeatConfig, Run, RunConfig, TyrosineError};
+use tyrosine::{Lineage, LineageConfig, Project, TyrosineError};
 
 const SIZE: usize = 300;
 const INPUTS: usize = 4;
 const OUTPUTS: usize = 3;
 
-/// A run that has evolved for a while, so the networks differ in size and shape.
-fn grown_run() -> Run {
-    let config = RunConfig {
-        num_inputs: INPUTS,
-        num_outputs: OUTPUTS,
-        population_size: SIZE,
-        seed: 17,
-        neat: NeatConfig::default(),
-    };
-    let mut run = Run::new(config).unwrap();
+/// A lineage that has evolved for a while, so the networks differ in size and shape.
+fn grown_lineage() -> Lineage {
+    let config = LineageConfig::new(INPUTS, OUTPUTS)
+        .population(SIZE)
+        .seed(17);
+    let mut lineage = Project::temporary()
+        .unwrap()
+        .create_lineage(config)
+        .unwrap();
     for g in 0..25 {
         let fitness: Vec<f64> = (0..SIZE).map(|i| ((i * 31 + g * 7) % 53) as f64).collect();
-        run.evolve(&fitness).unwrap();
+        lineage.evolve(&fitness).unwrap();
     }
-    run
+    lineage
 }
 
 fn rows() -> Vec<Vec<f64>> {
@@ -50,11 +49,11 @@ fn with_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
 
 #[test]
 fn activation_is_identical_for_every_thread_count() {
-    let run = grown_run();
+    let run = grown_lineage();
     let rows = rows();
     // The reference: each network on its own, on this thread.
     let reference: Vec<Vec<f64>> = (0..SIZE)
-        .map(|i| run.network(i).unwrap().activate(&rows[i]))
+        .map(|i| run.current()[i].activate(&rows[i]))
         .collect();
     assert!(
         reference
@@ -84,7 +83,7 @@ fn activation_is_identical_for_every_thread_count() {
 
 #[test]
 fn errors_do_not_depend_on_the_thread_count() {
-    let run = grown_run();
+    let run = grown_lineage();
     let mut bad = rows();
     // Several bad rows: the error must always be about the first one.
     bad[200] = vec![0.0];
@@ -103,11 +102,11 @@ fn errors_do_not_depend_on_the_thread_count() {
 
 #[test]
 fn evolution_is_unaffected_by_parallel_activation() {
-    // Two identical runs: one activated on 8 threads, one on 1. Fitness comes from the
+    // Two identical lineages: one activated on 8 threads, one on 1. Fitness comes from the
     // activations, so any difference would show up in the populations.
     let evolve = |threads: usize| {
         with_threads(threads, || {
-            let mut run = grown_run();
+            let mut run = grown_lineage();
             let rows = rows();
             for _ in 0..5 {
                 let fitness: Vec<f64> = run
@@ -119,9 +118,10 @@ fn evolution_is_unaffected_by_parallel_activation() {
                 run.evolve(&fitness).unwrap();
             }
             (
-                run.individuals(),
-                (0..SIZE)
-                    .map(|p| run.genome(p).unwrap())
+                run.current().info(),
+                run.current()
+                    .individuals()
+                    .map(|i| i.genome())
                     .collect::<Vec<_>>(),
             )
         })

@@ -6,7 +6,7 @@
 //!
 //! NEAT needs the same structural change to get the same historical marking in every
 //! genome, so that crossover can line genes up and the compatibility distance is
-//! meaningful. Tyrosine keeps these records for the whole run (not just one generation):
+//! meaningful. Tyrosine keeps these records for the whole lineage (not just one generation):
 //!
 //! - A connection `source → target` always gets the same innovation number.
 //! - Splitting the connection with innovation `i` (add-node) always produces the same

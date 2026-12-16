@@ -10,28 +10,41 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    Client, PROJECT, Scratch, TestServer, assert_error, config, fitness_of, inputs, outputs,
+    Client, PROJECT, TestServer, assert_error, config, fitness_of, inputs, lineage_id, outputs,
 };
-use tyrosine::{Project, Run};
+use tyrosine::{Lineage, LineageHistory, Project};
 use tyrosine_server::protocol::{
-    ClientMessage, ErrorLayer, MAX_FRAME_BYTES, Op, PROTOCOL_VERSION, Reply, ServerMessage, encode,
+    ClientMessage, ErrorLayer, GenerationInfo, LineageRef, MAX_FRAME_BYTES, Op, PROTOCOL_VERSION,
+    Reply, ServerMessage, SummaryInfo, encode,
 };
 
 use ErrorLayer::{Application, Protocol};
 
 fn create_persistent(client: &mut Client, seed: u64) -> String {
-    match client.call(Op::CreateRun {
+    lineage_id(client.call(Op::CreateLineage {
         project: PROJECT.into(),
         config: config(seed),
-    }) {
-        Ok(Reply::RunId(id)) => id,
-        other => panic!("expected a run ID, got {other:?}"),
+    }))
+}
+
+fn saved(lineage: &str) -> LineageRef {
+    LineageRef::Saved {
+        project: PROJECT.into(),
+        lineage: lineage.into(),
     }
 }
 
-/// Evolve the server's run and a direct run once, with the same fitness.
-fn evolve_both(client: &mut Client, direct: &mut Run, salt: f64) {
-    let config = direct.info().config;
+/// A lineage made directly with the library, in its own temporary project.
+fn direct_lineage(seed: u64) -> Lineage {
+    Project::temporary()
+        .unwrap()
+        .create_lineage(config(seed))
+        .unwrap()
+}
+
+/// Evolve the server's open lineage and a direct one once, with the same fitness.
+fn evolve_both(client: &mut Client, direct: &mut Lineage, salt: f64) {
+    let config = direct.config().clone();
     let input = inputs(&config, salt);
     let (rows, values) = outputs(client.call(Op::ActivateAll {
         inputs: input.clone(),
@@ -44,24 +57,17 @@ fn evolve_both(client: &mut Client, direct: &mut Run, salt: f64) {
     );
 
     let fitness = fitness_of(&values, config.num_outputs);
+    let summary = direct.evolve(&fitness).unwrap();
     assert_eq!(
-        client.call(Op::Evolve {
-            fitness: fitness.clone()
-        }),
-        Ok(Reply::Done)
+        client.call(Op::Evolve { fitness }),
+        Ok(Reply::Summary(SummaryInfo::from(&summary)))
     );
-    direct.evolve(&fitness).unwrap();
 }
 
-fn assert_same_population(client: &mut Client, direct: &Run) {
-    assert_eq!(client.call(Op::Info), Ok(Reply::Info(direct.info())));
+fn assert_same_current(client: &mut Client, direct: &Lineage) {
     assert_eq!(
-        client.call(Op::Individuals),
-        Ok(Reply::Individuals(direct.individuals()))
-    );
-    assert_eq!(
-        client.call(Op::Species),
-        Ok(Reply::Species(direct.species()))
+        client.call(Op::Current),
+        Ok(Reply::Generation(direct.current().info().into()))
     );
 }
 
@@ -109,7 +115,7 @@ fn a_request_before_hello_is_refused_and_the_connection_closed() {
     let mut client = Client::connect(&server.socket);
     client.send(&ClientMessage::Request {
         id: 42,
-        op: Op::ListRuns {
+        op: Op::ListLineages {
             project: PROJECT.into(),
         },
     });
@@ -153,7 +159,7 @@ fn an_oversized_frame_is_refused_and_the_connection_closed() {
     assert!(
         server
             .client()
-            .call(Op::ListRuns {
+            .call(Op::ListLineages {
                 project: PROJECT.into()
             })
             .is_ok()
@@ -182,7 +188,7 @@ fn bad_messages_get_an_error_and_the_session_continues() {
     }
     assert!(
         client
-            .call(Op::ListRuns {
+            .call(Op::ListLineages {
                 project: PROJECT.into()
             })
             .is_ok(),
@@ -223,7 +229,7 @@ fn a_second_hello_is_refused_but_harmless() {
     }
     assert!(
         client
-            .call(Op::ListRuns {
+            .call(Op::ListLineages {
                 project: PROJECT.into()
             })
             .is_ok()
@@ -249,58 +255,72 @@ fn frames_arriving_in_pieces_are_reassembled() {
 }
 
 #[test]
-fn operations_that_need_a_run_say_so() {
+fn operations_that_need_an_open_lineage_say_so() {
     let server = TestServer::start();
     let mut client = server.client();
-    let needs_run = [
+    let needs_lineage = [
+        Op::Current,
         Op::ActivateAll { inputs: vec![] },
         Op::Activate {
             position: 0,
             inputs: vec![],
         },
         Op::Evolve { fitness: vec![] },
-        Op::Finish { fitness: vec![] },
-        Op::Info,
-        Op::Individuals,
-        Op::Individual { position: 0 },
-        Op::Genome { position: 0 },
-        Op::Species,
+        Op::ForkLineage {
+            source: LineageRef::Open,
+            generation: 0,
+        },
+        Op::Info {
+            lineage: LineageRef::Open,
+        },
+        Op::Generation {
+            lineage: LineageRef::Open,
+            generation: 0,
+        },
+        Op::Genome {
+            lineage: LineageRef::Open,
+            generation: 0,
+            position: 0,
+        },
+        Op::Ancestry {
+            lineage: LineageRef::Open,
+            individual: 0,
+            generations_back: None,
+        },
+        Op::Descendants {
+            lineage: LineageRef::Open,
+            individual: 0,
+        },
     ];
-    for op in needs_run {
+    for op in needs_lineage {
         let name = format!("{op:?}");
-        let error = assert_error(client.call(op), Protocol, "no_open_run");
+        let error = assert_error(client.call(op), Protocol, "no_open_lineage");
         assert!(!error.message.is_empty(), "{name}");
     }
 }
 
 #[test]
-fn a_session_has_at_most_one_run() {
+fn opening_a_lineage_closes_the_previous_one() {
     let server = TestServer::start();
     let mut client = server.client();
-    let id = create_persistent(&mut client, 1);
-    for op in [
-        Op::CreateRunInMemory { config: config(2) },
-        Op::OpenRun {
+    let first = create_persistent(&mut client, 1);
+    let second = create_persistent(&mut client, 2);
+    assert_ne!(first, second);
+    // The first one was closed, so another session can open it.
+    let mut other = server.client();
+    let open = |c: &mut Client, id: &str| {
+        c.call(Op::OpenLineage {
             project: PROJECT.into(),
-            id: id.clone(),
-        },
-        Op::ForkRun {
-            project: PROJECT.into(),
-            run: id.clone(),
-            generation: 0,
-        },
-    ] {
-        assert_error(client.call(op), Protocol, "run_already_open");
-    }
-    // After closing, another run can be opened.
-    assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
-    assert_eq!(
-        client.call(Op::OpenRun {
-            project: PROJECT.into(),
-            id
-        }),
-        Ok(Reply::Done)
-    );
+            lineage: id.into(),
+        })
+    };
+    assert_eq!(open(&mut other, &first), Ok(Reply::Done));
+    assert_error(open(&mut other, &second), Application, "lineage_busy");
+    // `other` failed to open the second, and that closed the first, which it had open.
+    assert_eq!(open(&mut client, &first), Ok(Reply::Done));
+    // Closing is idempotent.
+    assert_eq!(client.call(Op::CloseLineage), Ok(Reply::Done));
+    assert_eq!(client.call(Op::CloseLineage), Ok(Reply::Done));
 }
 
 // ---------------------------------------------------------------------------------
@@ -312,40 +332,36 @@ fn the_workflow_operations_match_the_library() {
     let server = TestServer::start();
     let mut client = server.client();
     let cfg = config(5);
-    // CreateRun (in memory)
-    assert_eq!(
-        client.call(Op::CreateRunInMemory {
-            config: cfg.clone()
-        }),
-        Ok(Reply::RunId("memory".into()))
-    );
-    let mut direct = Run::new(cfg.clone()).unwrap();
+    let id = lineage_id(client.call(Op::CreateTemporaryLineage {
+        config: cfg.clone(),
+    }));
+    let mut direct = direct_lineage(5);
+    assert_eq!(&id, direct.id());
 
-    for generation in 0..6u32 {
-        assert_same_population(&mut client, &direct);
+    for generation in 0..6u64 {
+        // Current
+        assert_same_current(&mut client, &direct);
 
-        // Individual, Genome
+        // Genome of the current generation
         for position in [0usize, 7, 23] {
             assert_eq!(
-                client.call(Op::Individual {
-                    position: position as u64
-                }),
-                Ok(Reply::Individual(direct.individual(position).unwrap()))
-            );
-            assert_eq!(
                 client.call(Op::Genome {
+                    lineage: LineageRef::Open,
+                    generation,
                     position: position as u64
                 }),
-                Ok(Reply::Genome(direct.genome(position).unwrap()))
+                Ok(Reply::Genome(
+                    direct.current().individual(position).unwrap().genome()
+                ))
             );
         }
 
         // Activate: one network at a time
         for position in [3usize, 0, 23] {
             let input: Vec<f64> = (0..cfg.num_inputs)
-                .map(|i| (i as f64 + f64::from(generation)).cos())
+                .map(|i| (i as f64 + generation as f64).cos())
                 .collect();
-            let expected = direct.activate(position, &input).unwrap();
+            let expected = direct.current()[position].activate(&input);
             let (n, values) = outputs(client.call(Op::Activate {
                 position: position as u64,
                 inputs: input,
@@ -354,167 +370,167 @@ fn the_workflow_operations_match_the_library() {
         }
 
         // ActivateAll and Evolve
-        evolve_both(&mut client, &mut direct, f64::from(generation));
+        evolve_both(&mut client, &mut direct, generation as f64);
     }
-    assert_same_population(&mut client, &direct);
-    assert_eq!(direct.info().generation, 6);
+    assert_same_current(&mut client, &direct);
+    assert_eq!(direct.num_evaluated().unwrap(), 6);
+    drop(direct);
+    disconnect_and_wait(client, 5);
 }
 
 #[test]
-fn finalize_close_and_open_match_the_library() {
+fn close_and_open_match_the_library() {
     let server = TestServer::start();
-    let direct_root = Scratch::new("direct");
     let mut client = server.client();
     let id = create_persistent(&mut client, 8);
-    let mut direct = Project::open_or_create(direct_root.0.clone())
-        .unwrap()
-        .create_run(config(8))
-        .unwrap();
-    assert_eq!(id, direct.id());
+    let mut direct = direct_lineage(8);
     for salt in 0..3 {
         evolve_both(&mut client, &mut direct, f64::from(salt));
     }
 
-    // Finish records the generation and closes the run.
-    let fitness: Vec<f64> = (0..24).map(|i| f64::from(i % 5)).collect();
+    // OpenLineage continues it, exactly as a lineage that stayed open.
+    assert_eq!(client.call(Op::CloseLineage), Ok(Reply::Done));
     assert_eq!(
-        client.call(Op::Finish {
-            fitness: fitness.clone()
-        }),
-        Ok(Reply::Done)
-    );
-    direct.finish(&fitness).unwrap();
-    assert_error(client.call(Op::Info), Protocol, "no_open_run");
-    drop(direct);
-
-    // OpenRun continues it, exactly like Run::open does.
-    assert_eq!(
-        client.call(Op::OpenRun {
+        client.call(Op::OpenLineage {
             project: PROJECT.into(),
-            id: id.clone()
+            lineage: id.clone()
         }),
         Ok(Reply::Done)
     );
-    let mut direct = Project::open(&direct_root.0)
-        .unwrap()
-        .open_run(&id)
-        .unwrap();
-    assert_same_population(&mut client, &direct);
+    assert_same_current(&mut client, &direct);
     evolve_both(&mut client, &mut direct, 9.0);
-    assert_same_population(&mut client, &direct);
-
-    // CloseRun does not finalize, and closing twice is fine.
-    assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
-    assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
-    drop(direct);
+    assert_same_current(&mut client, &direct);
     assert_eq!(
-        client.call(Op::OpenRun {
-            project: PROJECT.into(),
-            id: id.clone()
+        client.call(Op::Info {
+            lineage: LineageRef::Open
         }),
-        Ok(Reply::Done)
+        Ok(Reply::Lineage(direct.summary().unwrap()))
     );
-    let direct = Project::open(&direct_root.0)
-        .unwrap()
-        .open_run(&id)
-        .unwrap();
-    assert_same_population(&mut client, &direct);
-    assert!(!direct.info().finalized);
 }
 
 #[test]
 fn fork_matches_the_library() {
     let server = TestServer::start();
-    let direct_root = Scratch::new("direct-fork");
     let mut client = server.client();
     let id = create_persistent(&mut client, 3);
-    let mut direct = Project::open_or_create(direct_root.0.clone())
-        .unwrap()
-        .create_run(config(3))
-        .unwrap();
+    let mut direct = direct_lineage(3);
     for salt in 0..4 {
         evolve_both(&mut client, &mut direct, f64::from(salt));
     }
-    assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
-    drop(direct);
 
-    let reply = client.call(Op::ForkRun {
-        project: PROJECT.into(),
-        run: id.clone(),
+    // From the open lineage: the fork is opened in its place.
+    let fork_id = lineage_id(client.call(Op::ForkLineage {
+        source: LineageRef::Open,
         generation: 2,
-    });
-    let direct_fork = Project::open(&direct_root.0)
-        .unwrap()
-        .fork_run(&id, 2)
-        .unwrap();
-    assert_eq!(reply, Ok(Reply::RunId(direct_fork.id().to_owned())));
-    assert_same_population(&mut client, &direct_fork);
+    }));
+    let direct_fork = direct.fork_from(2).unwrap();
+    assert_eq!(&fork_id, direct_fork.id());
+    assert_same_current(&mut client, &direct_fork);
     assert_eq!(
-        direct_fork
-            .info()
-            .forked_from
-            .map(|f| (f.run, f.generation)),
-        Some((id, 2))
+        client.call(Op::Info {
+            lineage: LineageRef::Open
+        }),
+        Ok(Reply::Lineage(direct_fork.summary().unwrap()))
     );
+    let origin = direct_fork.forked_from().unwrap();
+    assert_eq!((&origin.lineage, origin.generation), (&id, 2));
+
+    // From a saved lineage: the same generations, a new ID.
+    let again = lineage_id(client.call(Op::ForkLineage {
+        source: saved(&id),
+        generation: 2,
+    }));
+    let direct_again = direct.fork_from(2).unwrap();
+    assert_eq!(&again, direct_again.id());
+    assert_same_current(&mut client, &direct_again);
 }
 
+/// Every read operation, on the open lineage and on the same lineage read as saved.
 #[test]
-fn the_history_operations_match_the_library() {
+fn the_read_operations_match_the_library() {
     let server = TestServer::start();
-    let direct_root = Scratch::new("direct-history");
     let mut client = server.client();
     let id = create_persistent(&mut client, 6);
-    let mut direct = Project::open_or_create(direct_root.0.clone())
-        .unwrap()
-        .create_run(config(6))
-        .unwrap();
+    let mut direct = direct_lineage(6);
     for salt in 0..5 {
         evolve_both(&mut client, &mut direct, f64::from(salt));
     }
-    let history = Project::open(&direct_root.0).unwrap();
+    let history: LineageHistory =
+        Project::open(Project::path_in_root(&server.root, PROJECT).unwrap())
+            .unwrap()
+            .inspect_lineage(&id)
+            .unwrap();
 
-    // History works while the run is open, and when it is not.
-    for open in [true, false] {
-        if !open {
-            assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
-        }
+    match client.call(Op::ListLineages {
+        project: PROJECT.into(),
+    }) {
+        Ok(Reply::Lineages(list)) => assert_eq!(list, vec![direct.summary().unwrap()]),
+        other => panic!("{other:?}"),
+    }
+
+    for lineage in [LineageRef::Open, saved(&id)] {
         assert_eq!(
-            client.call(Op::ListRuns {
-                project: PROJECT.into()
+            client.call(Op::Info {
+                lineage: lineage.clone()
             }),
-            Ok(Reply::Runs(history.runs().unwrap()))
-        );
-        assert_eq!(
-            client.call(Op::ListGenerations {
-                project: PROJECT.into(),
-                run: id.clone()
-            }),
-            Ok(Reply::Generations(history.generations(&id).unwrap()))
+            Ok(Reply::Lineage(history.summary().unwrap()))
         );
         for generation in [0, 3, 4] {
+            let expected = direct.generation(generation).unwrap();
             assert_eq!(
                 client.call(Op::Generation {
-                    project: PROJECT.into(),
-                    run: id.clone(),
+                    lineage: lineage.clone(),
                     generation
                 }),
-                Ok(Reply::Generation(
-                    history.generation(&id, generation).unwrap()
+                Ok(Reply::Generation(GenerationInfo::from(expected.info())))
+            );
+            assert_eq!(
+                client.call(Op::Genome {
+                    lineage: lineage.clone(),
+                    generation,
+                    position: 5
+                }),
+                Ok(Reply::Genome(expected.individual(5).unwrap().genome()))
+            );
+        }
+        let last = direct.generation(4).unwrap();
+        for individual in last.individuals().take(4) {
+            for generations_back in [None, Some(0), Some(2)] {
+                let expected = match generations_back {
+                    None => direct.ancestry(individual.id()),
+                    Some(back) => direct.ancestry_within(individual.id(), back),
+                };
+                assert_eq!(
+                    client.call(Op::Ancestry {
+                        lineage: lineage.clone(),
+                        individual: individual.id(),
+                        generations_back
+                    }),
+                    Ok(Reply::Ancestry(expected.unwrap()))
+                );
+            }
+        }
+        let first = direct.generation(0).unwrap();
+        for individual in first.individuals().take(4) {
+            assert_eq!(
+                client.call(Op::Descendants {
+                    lineage: lineage.clone(),
+                    individual: individual.id(),
+                }),
+                Ok(Reply::Descendants(
+                    direct.descendants(individual.id()).unwrap()
                 ))
             );
         }
-        let last = history.generation(&id, 4).unwrap();
-        for individual in last.individuals.iter().take(4) {
-            assert_eq!(
-                client.call(Op::Lineage {
-                    project: PROJECT.into(),
-                    run: id.clone(),
-                    individual: individual.id
-                }),
-                Ok(Reply::Lineage(history.lineage(&id, individual.id).unwrap()))
-            );
-        }
     }
+    // Reading as saved works while the lineage is closed too.
+    assert_eq!(client.call(Op::CloseLineage), Ok(Reply::Done));
+    assert_eq!(
+        client.call(Op::Info {
+            lineage: saved(&id)
+        }),
+        Ok(Reply::Lineage(direct.summary().unwrap()))
+    );
 }
 
 #[test]
@@ -553,12 +569,11 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
     );
     for position in [cfg.population_size as u64, u64::MAX] {
         assert_error(
-            client.call(Op::Individual { position }),
-            Application,
-            "position_out_of_range",
-        );
-        assert_error(
-            client.call(Op::Genome { position }),
+            client.call(Op::Genome {
+                lineage: LineageRef::Open,
+                generation: 0,
+                position,
+            }),
             Application,
             "position_out_of_range",
         );
@@ -571,68 +586,72 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
             "position_out_of_range",
         );
     }
+    for lineage in [LineageRef::Open, saved(&id)] {
+        assert_error(
+            client.call(Op::Generation {
+                lineage: lineage.clone(),
+                generation: 0,
+            }),
+            Application,
+            "generation_not_found",
+        );
+        assert_error(
+            client.call(Op::Ancestry {
+                lineage,
+                individual: 0,
+                generations_back: None,
+            }),
+            Application,
+            "individual_not_found",
+        );
+    }
     assert_error(
-        client.call(Op::Generation {
-            project: PROJECT.into(),
-            run: id.clone(),
-            generation: 0,
+        client.call(Op::Info {
+            lineage: saved("999999"),
         }),
         Application,
-        "generation_not_found",
+        "lineage_not_found",
     );
     assert_error(
-        client.call(Op::Lineage {
-            project: PROJECT.into(),
-            run: id.clone(),
-            individual: 0,
+        client.call(Op::Info {
+            lineage: LineageRef::Saved {
+                project: "missing".into(),
+                lineage: id.clone(),
+            },
         }),
         Application,
-        "individual_not_found",
-    );
-    assert_error(
-        client.call(Op::ListGenerations {
-            project: PROJECT.into(),
-            run: "999999".into(),
-        }),
-        Application,
-        "run_not_found",
+        "project_not_found",
     );
 
-    // None of that disturbed the run: it is still at generation 0 and evolves normally.
-    let direct_root = Scratch::new("direct-errors");
-    let mut direct = Project::open_or_create(direct_root.0.clone())
-        .unwrap()
-        .create_run(cfg)
-        .unwrap();
-    assert_same_population(&mut client, &direct);
+    // None of that disturbed the lineage: it is still at generation 0 and evolves
+    // normally.
+    let mut direct = direct_lineage(2);
+    assert_same_current(&mut client, &direct);
     evolve_both(&mut client, &mut direct, 1.0);
-    assert_same_population(&mut client, &direct);
+    assert_same_current(&mut client, &direct);
 
-    // Errors when no run is open.
-    assert_eq!(client.call(Op::CloseRun), Ok(Reply::Done));
+    // Errors when opening.
+    assert_eq!(client.call(Op::CloseLineage), Ok(Reply::Done));
     assert_error(
-        client.call(Op::OpenRun {
+        client.call(Op::OpenLineage {
             project: PROJECT.into(),
-            id: "999999".into(),
+            lineage: "999999".into(),
         }),
         Application,
-        "run_not_found",
+        "lineage_not_found",
     );
     assert_error(
-        client.call(Op::ForkRun {
-            project: PROJECT.into(),
-            run: id,
+        client.call(Op::ForkLineage {
+            source: saved(&id),
             generation: 99,
         }),
         Application,
         "generation_not_found",
     );
-    let bad = tyrosine::RunConfig {
-        population_size: 0,
-        ..config(1)
-    };
     assert_error(
-        client.call(Op::CreateRunInMemory { config: bad }),
+        client.call(Op::CreateTemporaryLineage {
+            config: config(1).population(0),
+        }),
         Application,
         "invalid_config",
     );
@@ -643,35 +662,41 @@ fn clients_cannot_name_paths_outside_the_root() {
     let server = TestServer::start();
     let mut client = server.client();
     for bad in ["../x", "../../etc", "/etc", "a/b", "..", ""] {
-        let bad = bad.to_owned();
-        for op in [
-            Op::OpenRun {
+        let ops = [
+            Op::OpenLineage {
                 project: PROJECT.into(),
-                id: bad.clone(),
+                lineage: bad.into(),
             },
-            Op::ForkRun {
-                project: PROJECT.into(),
-                run: bad.clone(),
+            Op::ForkLineage {
+                source: saved(bad),
                 generation: 0,
             },
-            Op::ListGenerations {
-                project: PROJECT.into(),
-                run: bad.clone(),
+            Op::Info {
+                lineage: saved(bad),
             },
             Op::Generation {
-                project: PROJECT.into(),
-                run: bad.clone(),
+                lineage: saved(bad),
                 generation: 0,
             },
-            Op::Lineage {
-                project: PROJECT.into(),
-                run: bad.clone(),
+            Op::Genome {
+                lineage: saved(bad),
+                generation: 0,
+                position: 0,
+            },
+            Op::Ancestry {
+                lineage: saved(bad),
+                individual: 0,
+                generations_back: None,
+            },
+            Op::Descendants {
+                lineage: saved(bad),
                 individual: 0,
             },
-        ] {
+        ];
+        for op in ops {
             let name = format!("{op:?}");
             let error = client.call(op).unwrap_err();
-            assert_eq!(error.code, "run_not_found", "{name}");
+            assert_eq!(error.code, "lineage_not_found", "{name}");
         }
     }
 }
@@ -682,35 +707,35 @@ fn clients_cannot_name_projects_outside_the_root() {
     let mut client = server.client();
     for bad in ["../x", "../../etc", "/etc", "a/b", "..", "", "a b"] {
         let p = bad.to_owned();
+        let elsewhere = LineageRef::Saved {
+            project: p.clone(),
+            lineage: "000001".into(),
+        };
         for op in [
-            Op::CreateProject { name: p.clone() },
-            Op::CreateRun {
+            Op::ListLineages { project: p.clone() },
+            Op::CreateLineage {
                 project: p.clone(),
                 config: config(1),
             },
-            Op::OpenRun {
+            Op::OpenLineage {
                 project: p.clone(),
-                id: "000001".into(),
+                lineage: "000001".into(),
             },
-            Op::ForkRun {
-                project: p.clone(),
-                run: "000001".into(),
+            Op::ForkLineage {
+                source: elsewhere.clone(),
                 generation: 0,
             },
-            Op::ListRuns { project: p.clone() },
-            Op::ListGenerations {
-                project: p.clone(),
-                run: "000001".into(),
+            Op::Info {
+                lineage: elsewhere.clone(),
             },
             Op::Generation {
-                project: p.clone(),
-                run: "000001".into(),
+                lineage: elsewhere.clone(),
                 generation: 0,
             },
-            Op::Lineage {
-                project: p.clone(),
-                run: "000001".into(),
+            Op::Ancestry {
+                lineage: elsewhere,
                 individual: 0,
+                generations_back: None,
             },
         ] {
             assert_error(client.call(op), Application, "invalid_project_name");
@@ -728,18 +753,28 @@ fn projects_are_created_listed_and_shared_with_the_library() {
     let server = TestServer::start();
     let mut client = server.client();
 
-    // Create, refuse a duplicate, list.
-    for name in ["zeta", "alpha"] {
-        let op = Op::CreateProject { name: name.into() };
-        assert_eq!(client.call(op), Ok(Reply::Done));
-    }
+    // Reading a missing project is an error and creates nothing.
     assert_error(
-        client.call(Op::CreateProject {
-            name: "alpha".into(),
+        client.call(Op::ListLineages {
+            project: "missing".into(),
         }),
         Application,
-        "project_exists",
+        "project_not_found",
     );
+    assert_eq!(
+        client.call(Op::ListProjects),
+        Ok(Reply::Projects(vec![PROJECT.into()]))
+    );
+
+    // Creating a lineage creates the project, and each project numbers its own lineages.
+    for project in ["zeta", "alpha"] {
+        let reply = client.call(Op::CreateLineage {
+            project: project.into(),
+            config: config(1),
+        });
+        assert_eq!(reply, Ok(Reply::LineageId("000001".into())));
+    }
+    client.call(Op::CloseLineage).unwrap();
     assert_eq!(
         client.call(Op::ListProjects),
         Ok(Reply::Projects(vec![
@@ -749,51 +784,22 @@ fn projects_are_created_listed_and_shared_with_the_library() {
         ]))
     );
 
-    // Reading a missing project is an error, but creating a run creates it.
-    assert_error(
-        client.call(Op::ListRuns {
-            project: "missing".into(),
-        }),
-        Application,
-        "project_not_found",
-    );
-    let reply = client.call(Op::CreateRun {
-        project: "made-by-run".into(),
-        config: config(1),
-    });
-    assert_eq!(reply, Ok(Reply::RunId("000001".into())));
-    client.call(Op::CloseRun).unwrap();
-    match client.call(Op::ListProjects) {
-        Ok(Reply::Projects(names)) => assert!(names.contains(&"made-by-run".to_owned())),
-        other => panic!("{other:?}"),
-    }
-
-    // Each project numbers its own runs.
-    for project in ["alpha", "zeta"] {
-        let reply = client.call(Op::CreateRun {
-            project: project.into(),
-            config: config(1),
-        });
-        assert_eq!(reply, Ok(Reply::RunId("000001".into())));
-        client.call(Op::CloseRun).unwrap();
-    }
-
     // The server's projects are ordinary library projects, both ways.
     let alpha = Project::open(Project::path_in_root(&server.root, "alpha").unwrap()).unwrap();
-    assert_eq!(alpha.runs().unwrap().len(), 1);
+    assert_eq!(alpha.lineages().unwrap().len(), 1);
     let made_here =
-        Project::create(Project::path_in_root(&server.root, "from-library").unwrap()).unwrap();
-    drop(made_here.create_run(config(2)).unwrap());
-    match client.call(Op::ListRuns {
+        Project::open(Project::path_in_root(&server.root, "from-library").unwrap()).unwrap();
+    drop(made_here.create_lineage(config(2)).unwrap());
+    match client.call(Op::ListLineages {
         project: "from-library".into(),
     }) {
-        Ok(Reply::Runs(runs)) => assert_eq!(runs[0].id, "000001"),
+        Ok(Reply::Lineages(lineages)) => assert_eq!(lineages[0].id, "000001"),
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        client.call(Op::OpenRun {
+        client.call(Op::OpenLineage {
             project: "from-library".into(),
-            id: "000001".into(),
+            lineage: "000001".into(),
         }),
         Ok(Reply::Done)
     );
@@ -804,122 +810,177 @@ fn projects_are_created_listed_and_shared_with_the_library() {
 // ---------------------------------------------------------------------------------
 
 #[test]
-fn a_run_open_in_one_session_is_busy_in_another() {
+fn a_lineage_open_in_one_session_is_busy_in_another() {
     let server = TestServer::start();
     let mut a = server.client();
     let mut b = server.client();
     let id = create_persistent(&mut a, 1);
-
-    assert_error(
-        b.call(Op::OpenRun {
+    let open = |c: &mut Client| {
+        c.call(Op::OpenLineage {
             project: PROJECT.into(),
-            id: id.clone(),
-        }),
-        Application,
-        "run_busy",
-    );
-    // Other runs are not affected, and neither is reading history.
+            lineage: id.clone(),
+        })
+    };
+
+    assert_error(open(&mut b), Application, "lineage_busy");
+    // Reading it is not affected.
     assert!(
-        b.call(Op::ListRuns {
-            project: PROJECT.into()
+        b.call(Op::Info {
+            lineage: saved(&id)
         })
         .is_ok()
     );
 
-    assert_eq!(a.call(Op::CloseRun), Ok(Reply::Done));
-    assert_eq!(
-        b.call(Op::OpenRun {
-            project: PROJECT.into(),
-            id: id.clone()
-        }),
-        Ok(Reply::Done)
-    );
-    assert_error(
-        a.call(Op::OpenRun {
-            project: PROJECT.into(),
-            id,
-        }),
-        Application,
-        "run_busy",
-    );
+    assert_eq!(a.call(Op::CloseLineage), Ok(Reply::Done));
+    assert_eq!(open(&mut b), Ok(Reply::Done));
+    assert_error(open(&mut a), Application, "lineage_busy");
 }
 
-/// Open a run, retrying while the server is still noticing that the previous session's
-/// connection has dropped.
+/// Open a lineage, retrying while the server is still noticing that the previous
+/// session's connection has dropped.
 fn open_when_free(client: &mut Client, id: &str) {
     for _ in 0..500 {
-        match client.call(Op::OpenRun {
+        match client.call(Op::OpenLineage {
             project: PROJECT.into(),
-            id: id.to_owned(),
+            lineage: id.to_owned(),
         }) {
             Ok(_) => return,
-            Err(e) if e.code == "run_busy" => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) if e.code == "lineage_busy" => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => panic!("{e:?}"),
         }
     }
-    panic!("the run stayed busy after its client disconnected");
+    panic!("the lineage stayed busy after its client disconnected");
 }
 
 #[test]
-fn a_client_that_drops_mid_run_leaves_a_run_that_can_be_continued() {
+fn a_client_that_drops_mid_lineage_leaves_a_lineage_that_can_be_continued() {
     let server = TestServer::start();
-    let direct_root = Scratch::new("direct-drop");
     let mut first = server.client();
     let id = create_persistent(&mut first, 4);
-    let mut direct = Project::open_or_create(direct_root.0.clone())
-        .unwrap()
-        .create_run(config(4))
-        .unwrap();
+    let mut direct = direct_lineage(4);
     for salt in 0..3 {
         evolve_both(&mut first, &mut direct, f64::from(salt));
     }
-    // No CloseRun, no finalize: the connection just goes away.
+    // No CloseLineage: the connection just goes away.
     drop(first);
 
     let mut second = server.client();
     open_when_free(&mut second, &id);
-    assert_same_population(&mut second, &direct);
-    // The history of the dropped session is all there, and the run continues identically.
+    assert_same_current(&mut second, &direct);
+    // Everything the dropped session evaluated is there, and the lineage continues
+    // identically.
     assert_eq!(
-        second.call(Op::ListGenerations {
-            project: PROJECT.into(),
-            run: id.clone()
+        second.call(Op::Info {
+            lineage: LineageRef::Open
         }),
-        Ok(Reply::Generations(vec![0, 1, 2]))
+        Ok(Reply::Lineage(direct.summary().unwrap()))
     );
     evolve_both(&mut second, &mut direct, 7.0);
-    assert_same_population(&mut second, &direct);
-    // It was not finalized by the drop.
-    assert!(!direct.info().finalized);
+    assert_same_current(&mut second, &direct);
+}
+
+/// The temporary projects of this process holding a lineage with this seed.
+///
+/// Reads the lineage files directly: `Project::open` would create a project in a folder
+/// that another test's cleanup has just deleted.
+fn temporary_projects_with_seed(seed: u64) -> Vec<std::path::PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        body: Body,
+    }
+    #[derive(serde::Deserialize)]
+    struct Body {
+        seed: u64,
+    }
+    let prefix = format!("tyrosine-temp-{}-", std::process::id());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        // Folders may vanish while they are read: anything unreadable is skipped.
+        let Ok(lineages) = std::fs::read_dir(entry.path().join("lineages")) else {
+            continue;
+        };
+        let has_seed = lineages.flatten().any(|lineage| {
+            std::fs::read(lineage.path().join("lineage.msgpack"))
+                .ok()
+                .and_then(|bytes| rmp_serde::from_slice::<File>(&bytes).ok())
+                .is_some_and(|file| file.body.seed == seed)
+        });
+        if has_seed {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+/// Close the connection and wait until the server has deleted the session's temporary
+/// project, whose lineages have this seed, so no test leaves folders behind.
+fn disconnect_and_wait(client: Client, seed: u64) {
+    drop(client);
+    for _ in 0..500 {
+        if temporary_projects_with_seed(seed).is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the session's temporary project was not deleted");
+}
+
+#[test]
+fn a_temporary_lineage_is_deleted_when_its_connection_closes() {
+    const SEED: u64 = 0x7e3a_51c0_9d21;
+    let server = TestServer::start();
+    let mut client = server.client();
+    lineage_id(client.call(Op::CreateTemporaryLineage {
+        config: config(SEED),
+    }));
+    let mut direct = direct_lineage(SEED);
+    evolve_both(&mut client, &mut direct, 0.0);
+    // A fork of a temporary lineage lands in the same temporary project.
+    let fork = lineage_id(client.call(Op::ForkLineage {
+        source: LineageRef::Open,
+        generation: 0,
+    }));
+    assert_eq!(fork, "000002");
+    let folders = temporary_projects_with_seed(SEED);
+    assert_eq!(
+        folders.len(),
+        2,
+        "this session's, and `direct`'s: {folders:?}"
+    );
+    drop(direct);
+    disconnect_and_wait(client, SEED);
 }
 
 #[test]
 fn sessions_run_independently_and_at_the_same_time() {
     let server = TestServer::start();
-    let handles: Vec<_> = (0..4u64)
+    // Seeds no other test uses, so the cleanup check sees only these sessions' projects.
+    let handles: Vec<_> = (100..104u64)
         .map(|seed| {
             let mut client = server.client();
             std::thread::spawn(move || {
                 let cfg = config(seed);
                 let op = if seed % 2 == 0 {
-                    Op::CreateRun {
+                    Op::CreateLineage {
                         project: PROJECT.into(),
-                        config: cfg.clone(),
+                        config: cfg,
                     }
                 } else {
-                    Op::CreateRunInMemory {
-                        config: cfg.clone(),
-                    }
+                    Op::CreateTemporaryLineage { config: cfg }
                 };
                 assert!(client.call(op).is_ok());
-                let mut direct = Run::new(cfg).unwrap();
+                let mut direct = direct_lineage(seed);
                 for salt in 0..8 {
                     evolve_both(&mut client, &mut direct, f64::from(salt));
                 }
-                assert_eq!(
-                    client.call(Op::Individuals),
-                    Ok(Reply::Individuals(direct.individuals()))
-                );
+                assert_same_current(&mut client, &direct);
+                drop(direct);
+                if seed % 2 == 1 {
+                    disconnect_and_wait(client, seed);
+                }
             })
         })
         .collect();

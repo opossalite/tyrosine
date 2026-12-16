@@ -5,23 +5,25 @@
 //! Evolve a network that computes XOR, with Tyrosine used as a Rust library.
 //!
 //! ```text
-//! cargo run --release -- new            start a run (configuration from tyrosine.toml)
-//! cargo run --release -- resume <id>    continue a saved run where it stopped
-//! cargo run --release -- list           list the saved runs and their progress
+//! cargo run --release -- new                   start a lineage (configuration from tyrosine.toml)
+//! cargo run --release -- resume <id>           continue a saved lineage where it stopped
+//! cargo run --release -- fork <id> <gen>       start a new lineage from generation <gen> of <id>
+//! cargo run --release -- list                  list the saved lineages and their progress
 //! ```
 //!
-//! Runs are saved in the project folder `./xor-project`, each in `runs/<run id>/`. You
-//! can stop the program at any moment (Ctrl-C) and resume later: every generation is
-//! saved as soon as it has been evaluated.
+//! Lineages are saved in the project folder `./xor-project`, each in
+//! `lineages/<lineage id>/`. You can stop the program at any moment (Ctrl-C) and resume
+//! later: every generation is saved as soon as it has been evaluated.
 
 use std::process::ExitCode;
 
-use tyrosine::{Network, Project, Run, RunConfig, TyrosineError};
+use tyrosine::{Lineage, LineageConfig, Network, Project, TyrosineError};
 
-/// The project: a folder holding this program's runs, here next to the program.
+/// The project: a folder holding this program's lineages, here next to the program. It
+/// is created the first time.
 ///
 /// To keep it in Tyrosine's default location instead, where `tyrosine-server` sees it
-/// too, use `Project::named("xor")` in place of `Project::open_or_create(PROJECT)`.
+/// too, use `Project::named("xor")` in place of `Project::open(PROJECT)`.
 const PROJECT: &str = "xor-project";
 /// How many generations one invocation evolves at most.
 const GENERATIONS_PER_SESSION: u64 = 200;
@@ -35,7 +37,7 @@ const XOR: [([f64; 2], f64); 4] = [
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let project: Project = match Project::open_or_create(PROJECT) {
+    let project: Project = match Project::open(PROJECT) {
         Ok(project) => project,
         Err(e) => {
             eprintln!("error ({}): {e}", e.code());
@@ -43,15 +45,20 @@ fn main() -> ExitCode {
         }
     };
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["new"] => RunConfig::from_toml_file("tyrosine.toml")
-            .and_then(|config| project.create_run(config))
+        ["new"] => LineageConfig::from_toml_file("tyrosine.toml")
+            .and_then(|config| project.create_lineage(config))
             .and_then(evolve),
-        ["resume", id] => project.open_run(id).and_then(evolve),
+        ["resume", id] => project.lineage(id).and_then(evolve),
+        ["fork", id, generation] => match generation.parse() {
+            // Reading a lineage never locks it, so this works even while it is evolving.
+            Ok(generation) => project
+                .inspect_lineage(id)
+                .and_then(|source| source.fork_from(generation))
+                .and_then(evolve),
+            Err(_) => usage(),
+        },
         ["list"] => list(&project),
-        _ => {
-            eprintln!("usage: tyrosine-example-library new | resume <run id> | list");
-            return ExitCode::from(2);
-        }
+        _ => usage(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -63,13 +70,23 @@ fn main() -> ExitCode {
     }
 }
 
+fn usage() -> Result<(), TyrosineError> {
+    eprintln!("usage: tyrosine-example-library new | resume <id> | fork <id> <generation> | list");
+    std::process::exit(2);
+}
+
 /// Evolve until a network solves XOR, or for a limited number of generations.
-fn evolve(mut run: Run) -> Result<(), TyrosineError> {
-    println!("run {} (saved in {PROJECT}/runs/{})", run.id(), run.id());
+fn evolve(mut lineage: Lineage) -> Result<(), TyrosineError> {
+    println!(
+        "lineage {} (saved in {PROJECT}/lineages/{}), at generation {}",
+        lineage.id(),
+        lineage.id(),
+        lineage.current().number()
+    );
     for _ in 0..GENERATIONS_PER_SESSION {
         // Score each network on the four XOR cases (higher is better). Tyrosine saves
         // the generation with its scores, then breeds the next one.
-        let report = run.evolve_with(|network: &Network| {
+        let summary = lineage.evolve_with(|network: &Network| {
             let error: f64 = XOR
                 .iter()
                 .map(|(inputs, target)| (network.activate(inputs)[0] - target).abs())
@@ -77,51 +94,55 @@ fn evolve(mut run: Run) -> Result<(), TyrosineError> {
             (4.0 - error) * (4.0 - error)
         })?;
 
-        if solves_xor(&report.best) {
-            std::fs::write("winner.dot", report.best.to_dot()).expect("can write winner.dot");
+        if solves_xor(&summary.best) {
+            std::fs::write("winner.dot", summary.best.to_dot()).expect("can write winner.dot");
             println!(
-                "solved in generation {}; the network is in winner.dot \
+                "solved in generation {} by individual {}; the network is in winner.dot \
                  (render with `dot -Tpng winner.dot -o winner.png`)",
-                report.generation
+                summary.generation, summary.best_id
+            );
+            let ancestry = lineage.ancestry(summary.best_id)?;
+            println!(
+                "its ancestry: {} ancestors over {} generations",
+                ancestry.ancestors.len(),
+                ancestry.by_generation().len()
             );
             return Ok(());
         }
-        if report.generation.is_multiple_of(10) {
+        if summary.generation.is_multiple_of(10) {
             println!(
-                "generation {:4}: best fitness {:6.3}, {} species",
-                report.generation, report.best_fitness, report.num_species
+                "generation {:4}: best fitness {:6.3}, {} species, best species {}",
+                summary.generation, summary.best_fitness, summary.num_species, summary.best_species
             );
         }
     }
     println!(
         "not solved yet; continue with `cargo run --release -- resume {}`",
-        run.id()
+        lineage.id()
     );
     Ok(())
 }
 
-/// Read the saved runs. Reading never writes, so it is safe while a run is going.
+/// Read the saved lineages. Reading never writes, so it is safe while one is evolving.
 fn list(project: &Project) -> Result<(), TyrosineError> {
-    let runs = project.runs()?;
-    if runs.is_empty() {
-        println!("no runs in {PROJECT} yet; start one with `cargo run --release -- new`");
+    let lineages = project.lineages()?;
+    if lineages.is_empty() {
+        println!("no lineages in {PROJECT} yet; start one with `cargo run --release -- new`");
     }
-    for run in runs {
-        match run.latest_generation {
+    for lineage in lineages {
+        let origin = match &lineage.forked_from {
+            Some(f) => format!(", forked from {} at generation {}", f.lineage, f.generation),
+            None => String::new(),
+        };
+        match lineage.best_fitness {
             None => println!(
-                "{}: seed {}, nothing evaluated yet",
-                run.id, run.config.seed
+                "{}: seed {}, nothing evaluated yet{origin}",
+                lineage.id, lineage.config.seed
             ),
-            Some(latest) => {
-                let record = project.generation(&run.id, latest)?;
-                println!(
-                    "{}: seed {}, {} generations saved, latest best fitness {:.3}",
-                    run.id,
-                    run.config.seed,
-                    latest + 1,
-                    record.summary.best_fitness
-                );
-            }
+            Some(best) => println!(
+                "{}: seed {}, {} generations evaluated, latest best fitness {best:.3}{origin}",
+                lineage.id, lineage.config.seed, lineage.num_evaluated
+            ),
         }
     }
     Ok(())
