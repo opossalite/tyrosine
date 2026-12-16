@@ -8,7 +8,9 @@ NEAT machine learning library for Rust.
 NeuroEvolution of Augmenting Topologies (NEAT) is a genetic algorithm which
 evolves a population of neural networks. The population is split into
 several genetically-distinct species. NEAT aims to find an optimal set of
-weights in addition to an optimal neural network structure.
+weights in addition to an optimal neural network structure. Tyrosine is fully
+deterministic, so the same seed with the same configuration and fitness evaluation will produce
+the exact same results, on any operating system.
 
 Link to original paper <a href="https://nn.cs.utexas.edu/downloads/papers/stanley.cec02.pdf" target="_blank">here</a>.
 
@@ -16,17 +18,13 @@ Link to original paper <a href="https://nn.cs.utexas.edu/downloads/papers/stanle
 Tyrosine can be used two ways:
 
 - **From Rust**, as a library: `cargo add tyrosine`.
-- **From any other language** (Python, …), through `tyrosine-server`, a program that
-  runs on your machine and does the evolution for you: `cargo install tyrosine-server`,
-  then `tyrosine-server`. It keeps projects in your system's application-data folder,
-  or wherever `--root <dir>` says.
+- **From any other language** through `tyrosine-server`, a program that
+  runs as a server on your machine: `cargo install tyrosine-server`,
+  then `tyrosine-server`.
 
-The **[user guide](https://github.com/opossalite/tyrosine/blob/master/docs/USER_GUIDE.md)** explains both from the start: installing,
-the evolution loop, settings, projects and lineages (saving, resuming, forking, ancestry), where the files are kept and how
-to manage them, and the server protocol for writing a client.
+Check out the **[user guide](https://github.com/opossalite/tyrosine/blob/master/docs/USER_GUIDE.md)** to get started.
 
-A taste of the Rust library. You score the networks; Tyrosine breeds the next
-generation:
+Tyrosine only handles the networks and evolution, but not fitness calculation. An example program:
 
 ```rust
 use tyrosine::{GenerationSummary, Lineage, LineageConfig, Network, Project, TyrosineError};
@@ -67,24 +65,18 @@ fn main() -> Result<(), TyrosineError> {
 [Rust through the server](https://github.com/opossalite/tyrosine/blob/master/examples/rust-server-client).
 
 ## Implementation Specifics
-There are several instances where specific features are up to the implementer's choice.
-Here are some choices we made:
+
+The original paper doesn't specify every implementation detail; here are some choices we made:
 - A bias node is included in the inputs.
 - Networks are feed-forward: cyclic (recurrent) connections are not created.
-- Evolution is fully deterministic: the same seed, configuration and fitness values
-  always produce the same populations, on every operating system.
-- Fitness values may be any finite number, including negative ones; selection between
-  species is rank-based.
 
 ## Trivia
 Tyrosine is an amino acid. The word comes from the Greek "tyros", which means
 cheese.
 
 ## License
-Tyrosine is licensed under the [Mozilla Public License 2.0](LICENSE). In short: you
+Tyrosine is licensed under the [Mozilla Public License 2.0](LICENSE). You
 can use Tyrosine in any project, open or closed source, under any license. If you
 distribute modified versions of Tyrosine's own files, those files must stay under the
-MPL and their source must be available.
+MPL and their source must be available. The mascot is not covered by the MPL.
 
-The mascot image (`assets/mascot.png`) is artwork by [@Nauxe](https://github.com/nauxe)
-and is not covered by the MPL.
