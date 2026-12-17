@@ -195,6 +195,26 @@ impl Generation {
         Some(self.individual_at(position))
     }
 
+    /// Every individual, highest fitness first; on a tie, the one at the lower position
+    /// first, so `ranked()[0]` is [`best`](Generation::best). `None` for the current
+    /// generation.
+    pub fn ranked(&self) -> Option<Vec<Individual<'_>>> {
+        let fitness = self.fitness.as_ref()?;
+        let mut ranked: Vec<Individual<'_>> = self.individuals().collect();
+        // A stable sort keeps position order among equal fitness.
+        ranked.sort_by(|a, b| fitness[b.position].total_cmp(&fitness[a.position]));
+        Some(ranked)
+    }
+
+    /// The first `count` individuals of [`ranked`](Generation::ranked): the champions.
+    /// All of them if `count` is at least the population size. `None` for the current
+    /// generation.
+    pub fn champions(&self, count: usize) -> Option<Vec<Individual<'_>>> {
+        let mut ranked = self.ranked()?;
+        ranked.truncate(count);
+        Some(ranked)
+    }
+
     /// The generation as plain data, without genomes and with no network except the
     /// best one in the summary.
     pub fn info(&self) -> GenerationInfo {

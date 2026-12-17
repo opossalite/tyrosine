@@ -188,6 +188,7 @@ fn the_current_generation_describes_itself() {
     assert_eq!(current.number(), 6);
     assert_eq!(current.len(), SIZE);
     assert!(current.summary().is_none() && current.best().is_none());
+    assert!(current.ranked().is_none() && current.champions(3).is_none());
     for (position, individual) in current.individuals().enumerate() {
         assert_eq!(individual.position(), position);
         assert_eq!(
@@ -253,6 +254,19 @@ fn evaluated_generations_have_fitness_and_a_summary() {
     assert_eq!(read.summary(), Some(&summary));
     assert_eq!(read.best().unwrap().id(), summary.best_id);
     assert_eq!(read.best().unwrap().fitness(), Some(summary.best_fitness));
+
+    // Ranked: every individual once, fitness descending, position ascending on ties.
+    let ranked = read.ranked().unwrap();
+    assert_eq!(ranked.len(), read.len());
+    assert_eq!(ranked[0].id(), summary.best_id);
+    assert!(ranked.windows(2).all(|w| {
+        let (a, b) = (w[0].fitness().unwrap(), w[1].fitness().unwrap());
+        a > b || (a == b && w[0].position() < w[1].position())
+    }));
+    let champions = read.champions(3).unwrap();
+    assert_eq!(champions.len(), 3);
+    assert!(champions.iter().zip(&ranked).all(|(c, r)| c.id() == r.id()));
+    assert_eq!(read.champions(usize::MAX).unwrap().len(), read.len());
     for (i, (a, b)) in read.individuals().zip(first.individuals()).enumerate() {
         assert_eq!(a.fitness(), Some(f[i]));
         assert_eq!(

@@ -303,6 +303,8 @@ let generation = history.generation(10)?;           // everything about generati
 println!("best fitness {}", generation.summary().unwrap().best_fitness);
 let best = generation.best().unwrap();              // the individual with the best fitness
 println!("{} in species {}, fitness {:?}", best.id(), best.species(), best.fitness());
+let top5 = generation.champions(5).unwrap();        // the 5 fittest, best first
+let all = generation.ranked().unwrap();             // everyone, best first
 let genome = best.genome();                         // its nodes and connections
 let fork = history.fork_from(10)?;                  // a history can be forked too
 ```
@@ -315,8 +317,9 @@ What there is to look at:
   evaluated generation).
 - **Generation** (`lineage.current()`, or `generation(n)` for an evaluated one):
   `number()`, `len()`, `networks()`, `individuals()` and `individual(position)`,
-  `species()` and `species_by_id(id)`, and for an evaluated generation `summary()` and
-  `best()`. `info()` gives all of it as plain data (without networks).
+  `species()` and `species_by_id(id)`, and for an evaluated generation `summary()`,
+  `best()`, `ranked()` (every individual, highest fitness first; ties by position) and
+  `champions(count)` (the first `count` of `ranked()`). `info()` gives all of it as plain data (without networks).
 - **Individual**: `id()`, `position()`, `parents()` (`Parents::None` in generation 0,
   `One(id)` or `Two(a, b)`), `species()`, `fitness()` (`None` in the current
   generation), `network()`, and `genome()`: its nodes and connections, made on request.
@@ -508,7 +511,8 @@ What the client offers:
   `num_evaluated()`, `generation(n)`, `ancestry(id, generations_back=None)`,
   `descendants(id)` and `fork_from(n)` (which opens the fork). A `Lineage` also has
   `current()`, `activate`, `activate_all`, `evolve`, `evolve_with` and `close()`.
-- `Generation`: `number`, `summary`, `individuals`, `species`, `best()`, and `g[i]`,
+- `Generation`: `number`, `summary`, `individuals`, `species`, `best()`, `ranked()`,
+  `champions(count)` (as in Rust; `None` for the current generation), and `g[i]`,
   the `Individual` at position `i`, with `id`, `position`, `parents`, `species`,
   `fitness` and `genome()`. Networks stay on the server.
 

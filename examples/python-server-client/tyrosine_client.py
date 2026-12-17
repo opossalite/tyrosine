@@ -331,6 +331,20 @@ class Generation:
         """The individual with the highest fitness (None for the current generation)."""
         return self[self.summary["best_position"]] if self.summary else None
 
+    def ranked(self):
+        """Every individual, highest fitness first; on a tie, the lower position first, so
+        `ranked()[0]` is `best()`. None for the current generation."""
+        if self.summary is None:
+            return None
+        # sorted() is stable, so equal fitness keeps position order.
+        return sorted(self, key=lambda i: -i.fitness)
+
+    def champions(self, count):
+        """The first `count` individuals of `ranked()`: all of them if `count` is at least
+        the population size. None for the current generation."""
+        ranked = self.ranked()
+        return None if ranked is None else ranked[:count]
+
 
 class Individual:
     """An individual: `id`, `position`, `parents`, `species`, `fitness`."""

@@ -227,6 +227,12 @@ impl Generation {
     pub fn summary(&self) -> Option<&GenerationSummary>;
     /// The individual at summary().best_position. None for the current generation.
     pub fn best(&self) -> Option<Individual<'_>>;
+    /// Every individual, fitness descending, lower position first on a tie (so [0] is
+    /// best()). None for the current generation.
+    pub fn ranked(&self) -> Option<Vec<Individual<'_>>>;
+    /// The first `count` of ranked(); all of them if count >= len(). None for the current
+    /// generation.
+    pub fn champions(&self, count: usize) -> Option<Vec<Individual<'_>>>;
     /// Plain data without networks or genomes (what the server sends).
     pub fn info(&self) -> GenerationInfo;
 }
@@ -626,6 +632,8 @@ with Client() as c:                                   # Hello / Welcome
     history.num_evaluated()                           # Info
     g = history.generation(10)                        # Generation
     best = g.best()                                   # from g.summary.best_position
+    g.ranked()                                        # sorted client-side from g.individuals
+    g.champions(5)                                    # the first 5 of g.ranked()
     best.genome()                                     # Genome, fetched on request
     history.ancestry(best.id, generations_back=20)    # Ancestry
     history.descendants(best.id)                      # Descendants
