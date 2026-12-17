@@ -751,8 +751,9 @@ change):
   `REQUIREMENTS.md` when G1 is scheduled. Determinism is unaffected, because state updates
   happen in a fixed order. Acceptance: a double pole balancing *without* velocities example
   that reproduces P1's setting.
-- **G2 Runs/generations manager GUI** (R21). It is a separate application that reads the
-  history through `Project` or the server.
+- **G2 Lineage browser GUI** (R21). It is a separate Python application that reads
+  a project's files directly and makes changes through the server. Scheduled before G1; the draft roadmap, with the decisions
+  still open, is [`GUI_ROADMAP.md`](GUI_ROADMAP.md).
 
 ---
 
