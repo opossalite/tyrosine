@@ -26,9 +26,10 @@
 //! Each connection is a session with at most one open lineage. When the connection
 //! drops, the lineage is closed, and the session's temporary project, if any, is deleted.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use tyrosine::{
     Ancestry, GenerationSummary, GenomeView, IndividualId, IndividualView, LineageConfig,
@@ -424,6 +425,46 @@ pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, rmp_serde::encode::E
 /// Decode a message.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, rmp_serde::decode::Error> {
     rmp_serde::from_slice(bytes)
+}
+
+/// The first name in the `config` of an encoded `CreateLineage` or
+/// `CreateTemporaryLineage` request that is not a setting.
+///
+/// Decoding ignores names it does not know, so without this check a misspelled setting
+/// would silently keep its default.
+pub(crate) fn unknown_setting(request: &[u8]) -> Option<String> {
+    type Names = BTreeMap<String, IgnoredAny>;
+    #[derive(Deserialize)]
+    enum Message<C> {
+        Request { op: Create<C> },
+    }
+    #[derive(Deserialize)]
+    enum Create<C> {
+        CreateLineage { config: C },
+        CreateTemporaryLineage { config: C },
+    }
+    #[derive(Deserialize)]
+    struct Neat {
+        neat: Names,
+    }
+    fn config<C: DeserializeOwned>(request: &[u8]) -> Option<C> {
+        let Message::Request { op } = decode(request).ok()?;
+        match op {
+            Create::CreateLineage { config } | Create::CreateTemporaryLineage { config } => {
+                Some(config)
+            }
+        }
+    }
+    fn first_unknown(given: Option<Names>, known: &Names) -> Option<String> {
+        given?.into_keys().find(|name| !known.contains_key(name))
+    }
+
+    // The known names come from the types themselves, so they cannot drift.
+    let all = encode(&LineageConfig::new(1, 1)).ok()?;
+    let known: Names = decode(&all).ok()?;
+    let known_neat: Neat = decode(&all).ok()?;
+    first_unknown(config(request), &known)
+        .or_else(|| first_unknown(config::<Neat>(request).map(|c| c.neat), &known_neat.neat))
 }
 
 #[cfg(test)]

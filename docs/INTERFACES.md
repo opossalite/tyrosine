@@ -57,7 +57,7 @@ After Phase 9 the crate's public items are exactly:
 `ForkOrigin`, `Generation`, `Individual`, `Networks`, `GenerationSummary`, `SpeciesView`,
 `IndividualView`, `GenerationInfo`, `GenomeView`, `NodeView`, `ConnectionView`,
 `Ancestry`, `Ancestor`, `AncestorRef`, `Parents`, `IndividualId`, `SpeciesId`,
-`Network`, `NodeId`, `NodeKind`, `Innovation`, `NeatConfig`, `Activation`,
+`Network`, `NodeId`, `NodeKind`, `Innovation`, `NeatConfig`,
 `InitialConnectivity`, `TyrosineError`.
 
 All plain-data types (`LineageConfig`, `LineageSummary`, `ForkOrigin`,
@@ -400,6 +400,8 @@ Changes to `TyrosineError` (codes in brackets):
 - `Persistence { path, message }`: the `committed` field is removed. A persistence error
   always means nothing changed.
 - Removed: `RunFinalized` (`run_finalized`), `ProjectExists` (`project_exists`).
+- New: `UnsupportedActivation { id, activation }` (`unsupported_activation`): the lineage
+  was evolved with another activation function than `tanh` (§3.1).
 
 The exhaustive code test in `error.rs` stays.
 
@@ -417,7 +419,8 @@ The exhaustive code test in `error.rs` stays.
 ```
 
 There is **no working file**. File kinds are `tyrosine.lineage`, `tyrosine.generation`
-and `tyrosine.manifest`; the format version stays 1 (nothing was released). Encoding is
+and `tyrosine.manifest`. The format version is 2 for `tyrosine.lineage` (below) and 1 for
+the others. Encoding is
 unchanged: `lineage.msgpack` and the manifest use named fields, generation files are
 positional.
 
@@ -425,6 +428,12 @@ positional.
   `forked_from: Option<{ lineage, generation }>`, where `generation` is the last copied
   generation (§2.4 `fork_from`).
 - A generation file's summary gains `best_species`, `best_id` and `best_position`.
+- **Activation function** (maintainer decision, December 2026). Every hidden and output
+  node applies `tanh`; it is not a setting. Version 1 of `lineage.msgpack` had it as
+  `config.activation`. Version 2 has the same layout without that field; the version
+  changed so that an older Tyrosine refuses the file instead of assuming its own default.
+  A version 1 lineage opens (to evolve or to read) only if its `activation` is `Tanh`;
+  otherwise `UnsupportedActivation`. `Project::lineages` still lists it.
 
 ### 3.2 Commit protocol
 
@@ -587,6 +596,8 @@ Notes:
 - When a connection drops, its lineage is closed; its temporary project, if any, is
   deleted. A second session opening the same lineage gets `lineage_busy`.
 - New protocol error code: `no_open_lineage` (was `no_open_run`).
+- `CreateLineage` and `CreateTemporaryLineage` refuse a `config` with a name that is not a
+  setting, at either level (`invalid_config`), like the TOML readers.
 - A session has one temporary project, made by its first `CreateTemporaryLineage` and
   shared by its later temporary lineages and their forks; it is deleted when the session
   ends. A `CreateTemporaryLineage` that fails leaves no project behind. A server that is

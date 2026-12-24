@@ -46,8 +46,22 @@ is deferred until after G2.
    - Fork from a generation (already supported).
    - Delete a lineage, with a confirmation.
 7. **Cherry-picked lineages.** A "basket" you can add individuals to from any generation
-   of any lineage in the project. "New lineage from basket" creates a lineage whose
-   generation 0 is built from those genomes (§3, W2).
+   of any lineage **in any project**. "New lineage from basket" creates a lineage whose
+   generation 0 is built from those genomes (§3, W2), and they evolve anew from there.
+   The numbers of inputs and outputs and the population size are filled in from the picks.
+
+   The main use (maintainer, December 2026): take completely unrelated individuals that
+   evolved to do roughly the same task, and let them compete in one new environment. The
+   environment is the user's program, as always, and it is up to the user that it suits
+   every pick.
+8. **Founder view**, for a cherry-picked lineage. The picks are its *founders*.
+   - **Head to head:** the founders ranked by their fitness in generation 0, where they
+     are all scored unchanged in the same environment. Each shows where it came from
+     (project, lineage, generation, ID) and its fitness there. That old fitness is for
+     information only: scores from different environments are not comparable.
+   - **Who is winning:** for each generation, how many individuals descend from each
+     founder, as a stacked plot. Crossover can give an individual several founders; it
+     then counts as an equal part of each.
 
 **The GUI does not evolve lineages.** Fitness comes from the user's program, so a lineage
 created in the GUI is evolved by opening it from that program (`project.lineage(id)`). The
@@ -166,34 +180,137 @@ same picks, config and seed give the same lineage. It does **not** need to be
 reproducible from the original lineages' seeds. Its history starts at its own
 generation 0, and ancestry stops there.
 
-- Library: `Project::create_lineage_from(config, picks: &[Pick]) -> Result<Lineage, _>`,
-  where `Pick { lineage, generation, individual }` names an evaluated individual in the
-  same project. Protocol: `Op::CreateLineageFrom { project, config, picks } →
-  LineageId`. The GUI sends picks (or, with the D5 alternative, genomes) and a seed
-  (random by default, shown and editable).
+- Library: `Project::create_lineage_from(config, picks) -> Result<Lineage, _>`,
+  where `Pick { source: &LineageHistory, generation, individual }` names an evaluated
+  individual of any lineage. A `LineageHistory` already knows its project, so picks may
+  come from **different projects**. Protocol: `Op::CreateLineageFrom { project, config,
+  picks } → LineageId`, where `project` is where the new lineage goes and each pick is
+  `{ project, lineage, generation, individual }`. The GUI sends picks and a seed (random
+  by default, shown and editable). The server only sees projects under its own `--root`,
+  so all picks must come from there; the library has no such limit.
 - **Renumbering is still needed, and not for determinism.** Innovation numbers and
   hidden node IDs are assigned separately in each lineage (`innovation.rs`), so the same
   number can mean unrelated genes in two lineages. Mixed unchanged, crossover would
   line up unrelated genes and speciation would compare nonsense. The fix:
   - keep the bias, input and output node IDs;
   - give the hidden nodes of each *source lineage* new IDs, with one mapping per source,
-    so individuals from the same source still line up;
-  - give every connection its innovation number from the new lineage's tracker.
+    so individuals from the same source still line up. A source is a project *and* a
+    lineage: `000001` exists in most projects;
+  - give every connection its innovation number from the new lineage's tracker, then sort
+    each genome's connections by it again.
 
-  All picks must have the same number of inputs and outputs as `config` (otherwise a new
-  `PickShape` error).
-- **Generation 0** is the picks, in basket order, followed by filler up to
-  `population_size`. It is then speciated as usual. **[decide] D4:** what fills the rest.
-  Recommended: mutated copies of the picks in round-robin order. Alternatives: random new
-  genomes, or the picks repeated without mutation.
+  Picks from unrelated sources therefore share only their direct input-to-output genes.
+  Their hidden structure counts as different, which is correct: it evolved separately.
+- **Different numbers of inputs and outputs. Decided (maintainer), D6:** the new lineage
+  needs **at least** as many inputs as the pick with the most inputs, and at least as many
+  outputs as the pick with the most outputs. More is allowed; fewer is refused (a new
+  `PickShape` error), because removing an input would cut connections and change the
+  network. The GUI fills in the smallest allowed numbers and does not let you go below
+  them. A smaller pick's inputs become the first inputs of the new lineage, and its
+  outputs the first outputs. This moves node IDs (an output's ID depends on the number of
+  inputs), so it is part of the renumbering. Extra inputs start unconnected, and extra
+  outputs constant, until evolution connects them. The GUI notes which picks are smaller,
+  and reminds the user that input 1 must mean the same thing to every pick.
+- **Activation functions, D7: no longer an issue.** Every network uses `tanh`, and a
+  lineage evolved with another function cannot be opened, so it cannot be picked from.
+- **Generation 0** is the picks, unchanged, with the IDs `0..n`, followed by mutated
+  copies of them in round-robin order up to `population_size` (**decided, D4**). So the
+  founder of generation-0 individual `i` is pick `i % n`, and when the size does not
+  divide evenly the first picks get one copy more. Generation 0 is **not evaluated**: the
+  user's program scores it first, so the founders compete on equal terms and no fitness
+  is carried over from the sources.
+- **One species per pick. Decided (maintainer), D9.** Every pick founds its own species,
+  even when two picks are similar, and its copies join it, so the species' sizes follow
+  from the population size. From generation 1 on, speciation works as in any lineage.
+- **Population size. Decided (maintainer):** whatever the user wants. The only limit is
+  that every pick must fit, so it cannot be less than the number of picks. The GUI fills
+  in a suggestion (10 per pick, but at least 150, rounded up to a multiple of the number
+  of picks) and may show advice, but never blocks a choice. The advice worth showing is
+  for fewer than 6 individuals per pick: a species keeps its champion unchanged only if it
+  has more than `elitism_min_size` (5) members, so in smaller ones even the best network
+  is replaced by mutated children.
+- **Automatic compatibility threshold. Decided, D8, with the range still to be tested.**
+  With the default threshold (3.0), the founders' species can merge at once in generation
+  1. For genomes of 20 or more connections the distance is divided by the genome's size,
+  so two equally large genomes with *nothing* in common are only about 2.0 apart. The
+  suggested configuration uses the smallest distance between any two picks, kept between
+  1.0 and 3.0. The lower limit stops near-identical picks from splitting everything into
+  tiny species; such picks may merge. This only chooses a value for an existing setting,
+  so no evolution rule changes. Before fixing the range, measure how long founders'
+  species stay apart with real picks.
+- **Suggested configuration.** The library computes these automatic values, so that every
+  client gets the same ones: `LineageConfig::for_picks(&[Pick])`, and
+  `Op::SuggestConfig { picks } → LineageConfig`. The GUI uses the result to fill in its
+  form.
 - **Storage.** The library recomputes generation 0 when a lineage has no generation
   files yet, so the picked genomes (already renumbered) are stored in `lineage.msgpack`
-  as a new optional field. That file uses named fields, so this is a backward-compatible
-  addition. Also stored there: a plain record of where each pick came from, for display
-  only. The new lineage never reads its sources again, so deleting them changes nothing.
-  **[decide] D5:** keep that record (recommended), or drop it.
+  as a new optional field, with a record of where each came from (**decided, D5**). The
+  record is for display only: the new lineage never reads its sources again, so deleting
+  them changes nothing.
 - Picked individuals get new IDs and `Parents::None`, like any generation-0 individual.
 - Golden hash: unchanged (it doesn't use this).
+
+#### Interface draft (for the maintainer's approval)
+
+Nothing here is in `INTERFACES.md` yet.
+
+```rust
+/// An evaluated individual to found a new lineage with, from any project.
+pub struct Pick<'a> {
+    pub source: &'a LineageHistory,
+    pub generation: u64,
+    pub individual: IndividualId,
+}
+
+impl LineageConfig {
+    /// Suggested settings: the smallest allowed inputs and outputs, and the population
+    /// size and compatibility threshold described above. Every
+    /// other NEAT setting is the default, and the seed is 0.
+    pub fn for_picks(picks: &[Pick<'_>]) -> Result<LineageConfig, TyrosineError>;
+}
+
+impl Project {
+    /// Create a lineage founded by `picks`, and open it. Its generation 0 is not
+    /// evaluated yet.
+    pub fn create_lineage_from(
+        &self,
+        config: LineageConfig,
+        picks: &[Pick<'_>],
+    ) -> Result<Lineage, TyrosineError>;
+}
+
+/// Where a founder came from. Founder `i` is individual `i` of generation 0.
+#[non_exhaustive]
+pub struct Founder {
+    pub project: String,        // the name of the project's folder
+    pub lineage: LineageId,
+    pub generation: u64,
+    pub individual: IndividualId,
+    pub fitness: f64,           // in its source; not comparable between founders
+}
+
+// LineageSummary gains: pub founders: Vec<Founder>   (empty for ordinary lineages)
+```
+
+- **Errors.** New: `PickShape { pick, num_inputs, num_outputs }`, code `pick_shape`, when
+  `config` has fewer inputs or outputs than a pick. Existing ones cover the rest:
+  `InvalidConfig` (no picks, or a population smaller than the number of picks),
+  `GenerationNotFound`, and `IndividualNotFound` (not in that generation).
+- **Protocol.** Two new operations; nothing existing changes, so the version stays 2:
+  - `SuggestConfig { picks } → Config(LineageConfig)`
+  - `CreateLineageFrom { project, config, picks } → LineageId`; opens the lineage
+
+  A pick is `{ project, lineage, generation, individual }`. Lineage summaries gain
+  `founders`.
+- **File.** `lineage.msgpack` gains an optional `founders`: for each founder, its
+  `Founder` fields and its renumbered genome. These files are written with
+  `format_version` 3, and ordinary lineages keep version 2. Otherwise an older Tyrosine
+  would ignore the unknown field and silently start from random networks; this way it
+  refuses with `UnsupportedFormat`.
+- **Commit protocol.** Creating is unchanged: `lineage.msgpack` is the one write that
+  counts. *Open* with no generation files builds generation 0 from `founders` and the
+  seed if there are founders, and from the seed alone if not.
+- **Forks** of a founded lineage copy `founders`, so the founder view works for them too.
 
 ### W3 The default configuration
 
@@ -235,10 +352,23 @@ Each phase ends with something usable. Acceptance criteria follow each.
    in the GUI can be opened and evolved by the user's program at once (the GUI does not
    keep it locked); deleting a lineage that is being evolved is refused with a clear
    message.
-5. **W2, then cherry-picking** (§1 item 7). *Acceptance:* the same picks, config and seed
-   give a bit-identical lineage; generation 0 shows the picks first; two picks from the
-   same source still share their matching genes (same innovation numbers); the new
-   lineage is unaffected by deleting its sources.
+5. **W2, then cherry-picking and the founder view** (§1 items 7–8). *Acceptance:*
+   - the same picks, config and seed give a bit-identical lineage, and generation 0's
+     individuals `0..n` are the picks;
+   - two picks from the same source still share their matching genes (same innovation
+     numbers), and lineages with the same ID in two projects are kept apart;
+   - every pick, including a smaller one (D6), gives the outputs it gave in its source.
+     Compare with a small tolerance: a network
+     sums its inputs in innovation order, so renumbering can change the last bits;
+   - a lineage founded from unrelated sources keeps every genome invariant over many
+     generations;
+   - generation 0 has exactly one species per pick, holding that pick and its copies, for
+     any population size from the number of picks upwards;
+   - fewer inputs or outputs than the largest pick has is refused;
+   - with the suggested configuration, unrelated large picks do not all merge into one
+     species in generation 1;
+   - the founder shares of each generation add up to the population size;
+   - the new lineage is unaffected by deleting its sources.
 6. **Live view.** A lineage being evolved elsewhere refreshes as new generation files
    appear (polling the folder). *Acceptance:* the overview grows while `examples/xor.rs`
    runs.

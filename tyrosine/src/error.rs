@@ -87,6 +87,19 @@ pub enum TyrosineError {
         supported: u16,
     },
 
+    /// The lineage was evolved by an older Tyrosine with another activation function than
+    /// `tanh`, the only one there is now. Its networks would compute something else, so
+    /// it cannot be opened.
+    #[error(
+        "lineage {id} was evolved with the activation function {activation}, but this version of Tyrosine only has tanh"
+    )]
+    UnsupportedActivation {
+        /// The lineage ID.
+        id: String,
+        /// The activation function it was evolved with.
+        activation: String,
+    },
+
     /// There is no project with this name (only the server reports this: opening a
     /// project from the library creates it).
     #[error("{path} is not a Tyrosine project")]
@@ -160,6 +173,7 @@ impl TyrosineError {
             TyrosineError::Persistence { .. } => "persistence",
             TyrosineError::Corrupt { .. } => "corrupt",
             TyrosineError::UnsupportedFormat { .. } => "unsupported_format",
+            TyrosineError::UnsupportedActivation { .. } => "unsupported_activation",
             TyrosineError::ProjectNotFound { .. } => "project_not_found",
             TyrosineError::InvalidProjectName { .. } => "invalid_project_name",
             TyrosineError::LineageNotFound { .. } => "lineage_not_found",
@@ -219,6 +233,10 @@ mod tests {
                 found: 0,
                 supported: 0,
             },
+            TyrosineError::UnsupportedActivation {
+                id: s(),
+                activation: s(),
+            },
             TyrosineError::LineageNotFound { id: s() },
             TyrosineError::LineageBusy { id: s() },
             TyrosineError::IndividualNotFound {
@@ -255,6 +273,7 @@ mod tests {
             TyrosineError::PositionOutOfRange { .. } => 12,
             TyrosineError::ProjectNotFound { .. } => 13,
             TyrosineError::InvalidProjectName { .. } => 14,
+            TyrosineError::UnsupportedActivation { .. } => 15,
         }
     }
 

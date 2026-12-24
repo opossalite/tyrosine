@@ -14,7 +14,7 @@ const CASES: [([f64; 2], f64); 4] = [
 ];
 const POPULATION: usize = 150;
 
-/// Fitness `(4 - Σ|error|)²` for every individual, and whether any individual is correct
+/// Fitness `max(0, 4 - Σ|error|)²` for every individual, and whether any individual is correct
 /// (every output on the correct side of 0.5).
 fn evaluate(lineage: &Lineage) -> (Vec<f64>, bool) {
     let mut error = [0.0; POPULATION];
@@ -28,7 +28,7 @@ fn evaluate(lineage: &Lineage) -> (Vec<f64>, bool) {
             correct[i] &= (output[0] > 0.5) == (target > 0.5);
         }
     }
-    let fitness = error.iter().map(|e| (4.0 - e).powi(2)).collect();
+    let fitness = error.iter().map(|e| (4.0 - e).max(0.0).powi(2)).collect();
     (fitness, correct.contains(&true))
 }
 

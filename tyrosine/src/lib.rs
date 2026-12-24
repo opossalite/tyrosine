@@ -55,8 +55,8 @@
 //! # Settings
 //!
 //! [`NeatConfig`] holds how evolution behaves (mutation rates, species, ...). Its
-//! defaults are a good start; [`Activation`] and [`InitialConnectivity`] are two of
-//! its settings.
+//! defaults are a good start. The activation function is not a setting: every hidden and
+//! output node applies `tanh`, so outputs are between -1 and 1.
 //!
 //! # Looking back
 //!
@@ -93,7 +93,7 @@ mod storage;
 mod views;
 
 pub use ancestry::{Ancestor, AncestorRef, Ancestry};
-pub use config::{Activation, InitialConnectivity, NeatConfig};
+pub use config::{InitialConnectivity, NeatConfig};
 pub use error::TyrosineError;
 pub use generation::{Generation, GenerationSummary, Individual, Networks};
 pub use genome::{Innovation, NodeId, NodeKind};

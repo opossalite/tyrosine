@@ -91,7 +91,8 @@ fn evolve(mut lineage: Lineage) -> Result<(), TyrosineError> {
                 .iter()
                 .map(|(inputs, target)| (network.activate(inputs)[0] - target).abs())
                 .sum();
-            (4.0 - error) * (4.0 - error)
+            let closeness = (4.0 - error).max(0.0);
+            closeness * closeness
         })?;
 
         if solves_xor(&summary.best) {

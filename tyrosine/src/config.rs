@@ -13,41 +13,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::TyrosineError;
 
-/// The activation function applied by every hidden and output node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum Activation {
-    /// `1 / (1 + e^(-4.9x))`, the steepened sigmoid from \[P2\].
-    SteepSigmoid,
-    /// `1 / (1 + e^(-x))`.
-    Sigmoid,
-    /// `tanh(x)`.
-    Tanh,
-    /// `max(0, x)`.
-    Relu,
-    /// `x`.
-    Identity,
-}
-
-impl Activation {
-    /// Apply the function. Uses `libm`, so the result is identical on every platform.
-    pub fn apply(self, x: f64) -> f64 {
-        match self {
-            Activation::SteepSigmoid => 1.0 / (1.0 + libm::exp(-4.9 * x)),
-            Activation::Sigmoid => 1.0 / (1.0 + libm::exp(-x)),
-            Activation::Tanh => libm::tanh(x),
-            Activation::Relu => {
-                if x > 0.0 {
-                    x
-                } else {
-                    0.0
-                }
-            }
-            Activation::Identity => x,
-        }
-    }
-}
-
 /// How the genomes of generation 0 are connected.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum InitialConnectivity {
@@ -138,10 +103,6 @@ pub struct NeatConfig {
     /// The champion of a species with more than this many members is copied unchanged
     /// into the next generation. \[P2\]: 5.
     pub elitism_min_size: usize,
-
-    // --- Network ---
-    /// The activation function of hidden and output nodes. \[P2\]: steepened sigmoid.
-    pub activation: Activation,
 }
 
 impl Default for NeatConfig {
@@ -172,7 +133,6 @@ impl Default for NeatConfig {
             population_stagnation_limit: 20,
             survival_threshold: 0.2,
             elitism_min_size: 5,
-            activation: Activation::SteepSigmoid,
         }
     }
 }
@@ -186,18 +146,16 @@ impl NeatConfig {
     /// Names are the field names of this struct:
     ///
     /// ```
-    /// use tyrosine::{Activation, InitialConnectivity, NeatConfig};
+    /// use tyrosine::{InitialConnectivity, NeatConfig};
     ///
     /// let config = NeatConfig::from_toml_str(
     ///     r#"
     ///     compatibility_threshold = 4.0
-    ///     activation = "Tanh"
     ///     initial_connectivity = { Partial = 0.5 }
     ///     "#,
     /// )
     /// .unwrap();
     /// assert_eq!(config.compatibility_threshold, 4.0);
-    /// assert_eq!(config.activation, Activation::Tanh);
     /// assert_eq!(config.initial_connectivity, InitialConnectivity::Partial(0.5));
     /// assert_eq!(config.add_node_rate, NeatConfig::default().add_node_rate);
     /// ```
@@ -331,10 +289,5 @@ mod tests {
             ..NeatConfig::default()
         };
         assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn steep_sigmoid_midpoint() {
-        assert_eq!(Activation::SteepSigmoid.apply(0.0), 0.5);
     }
 }

@@ -58,11 +58,11 @@ operating system.
   rule), update the hash and explain why in the commit message. If it was not intended,
   find the cause; never update the hash just to make the test pass.
 - **`tests/xor.rs`** needs at least 18 of 20 seeded runs to solve XOR within 100
-  generations; it currently gets 19. Any intended change to results reshuffles which
+  generations; it currently gets 20. Any intended change to results reshuffles which
   seeds succeed, so this test can fail by bad luck. If it fails:
   1. Measure the real rate: `cargo run --release --example xor_sweep`. The reference is
-     about 97% (194/200), median generation about 43.
-  2. If the rate is still about 97%, it was bad luck. Say so to the maintainer and
+     100% (200/200), median generation about 22.
+  2. If the rate is still close to 100%, it was bad luck. Say so to the maintainer and
      propose a fix to the test, such as more seeds or a different seed range. Do **not**
      tune `NeatConfig` defaults to make it pass.
   3. If the rate really dropped, the change made evolution worse. Stop and report it.

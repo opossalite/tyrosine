@@ -144,7 +144,7 @@ fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError
                 correct[i] &= (*out > 0.5) == (target > 0.5);
             }
         }
-        let fitness: Vec<f64> = error.iter().map(|e| (4.0 - e) * (4.0 - e)).collect();
+        let fitness: Vec<f64> = error.iter().map(|e| (4.0 - e).max(0.0).powi(2)).collect();
         // Evolve saves this generation with its fitness, and summarizes it.
         let Reply::Summary(summary) = client.call(Op::Evolve { fitness })? else {
             unreachable!("Evolve answers with Summary")

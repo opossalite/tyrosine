@@ -537,6 +537,7 @@ impl Lineage {
         temp: Option<Arc<TempDir>>,
     ) -> Result<Lineage, TyrosineError> {
         let core = Core::open(storage, id, temp)?;
+        core.check_activation()?;
         let lock = lock_lineage(core.storage.as_ref(), id)?;
         for dir in [core.dir(), format!("{}/generations", core.dir())] {
             core.storage
@@ -566,9 +567,9 @@ impl LineageHistory {
         id: &str,
         temp: Option<Arc<TempDir>>,
     ) -> Result<LineageHistory, TyrosineError> {
-        Ok(LineageHistory {
-            core: Core::open(storage, id, temp)?,
-        })
+        let core = Core::open(storage, id, temp)?;
+        core.check_activation()?;
+        Ok(LineageHistory { core })
     }
 }
 
@@ -590,6 +591,31 @@ impl Core {
             storage,
             temp,
         })
+    }
+
+    /// Refuse a lineage whose networks used another activation function than `tanh`.
+    /// Not part of [`Core::open`], so [`Project::lineages`](crate::Project::lineages)
+    /// still lists such a lineage, and one of them does not hide all the others.
+    fn check_activation(&self) -> Result<(), TyrosineError> {
+        let path = format!("{}/lineage.msgpack", self.dir());
+        let bytes = self.storage.read(&path).map_err(|e| io_error(&path, e))?;
+        let bytes = bytes.ok_or_else(|| TyrosineError::LineageNotFound {
+            id: self.id.clone(),
+        })?;
+        match persist::v1_activation(&bytes) {
+            Ok(None) => Ok(()),
+            Ok(Some(name)) if name == "Tanh" => Ok(()),
+            Ok(Some(activation)) => Err(TyrosineError::UnsupportedActivation {
+                id: self.id.clone(),
+                activation,
+            }),
+            Err(DecodeError::Corrupt(message)) => Err(TyrosineError::Corrupt { path, message }),
+            Err(DecodeError::UnsupportedVersion(found)) => Err(TyrosineError::UnsupportedFormat {
+                path,
+                found,
+                supported: persist::format_version(persist::KIND_LINEAGE),
+            }),
+        }
     }
 
     /// `lineages/<id>`
@@ -919,7 +945,7 @@ pub(crate) fn read_file<T: serde::de::DeserializeOwned>(
         Err(DecodeError::UnsupportedVersion(found)) => Err(TyrosineError::UnsupportedFormat {
             path: path.to_owned(),
             found,
-            supported: persist::FORMAT_VERSION,
+            supported: persist::format_version(kind),
         }),
         Err(DecodeError::Corrupt(message)) => Err(TyrosineError::Corrupt {
             path: path.to_owned(),
@@ -1457,6 +1483,43 @@ mod tests {
             p.lineage("000001"),
             Err(TyrosineError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn lineages_with_another_activation_function_are_refused_but_listed() {
+        let storage = evolved_lineage(2);
+        let p = project(&storage);
+        drop(p.create_lineage(config()).unwrap()); // 000002, a current one
+        let before = state(&p.lineage("000001").unwrap());
+        let file = read_lineage_file(storage.as_ref(), "000001").unwrap();
+        let save_as_v1 = |activation: &str| {
+            let bytes = persist::encode_v1_lineage(&file, activation);
+            storage
+                .write_atomic("lineages/000001/lineage.msgpack", &bytes)
+                .unwrap();
+        };
+
+        save_as_v1("SteepSigmoid");
+        let refused = |e: TyrosineError| {
+            assert_eq!(e.code(), "unsupported_activation");
+            assert!(e.to_string().contains("SteepSigmoid"), "{e}");
+        };
+        refused(p.lineage("000001").err().unwrap());
+        refused(p.inspect_lineage("000001").err().unwrap());
+        // It is still listed, and does not get in the way of the others.
+        assert_eq!(p.lineages().unwrap().len(), 2);
+        p.lineage("000002").unwrap();
+
+        // The same file with tanh continues exactly as before.
+        save_as_v1("Tanh");
+        assert_eq!(state(&p.lineage("000001").unwrap()), before);
+        assert_eq!(
+            p.inspect_lineage("000001")
+                .unwrap()
+                .num_evaluated()
+                .unwrap(),
+            2
+        );
     }
 
     /// Simulate a crash at every storage operation of a session, restart, finish the

@@ -83,9 +83,9 @@ fn rk4(s: &State, force: f64) -> State {
     next
 }
 
-/// Advance one control step (two integration steps) under the network's output in 0..1.
+/// Advance one control step (two integration steps) under the network's output in -1..1.
 fn advance(s: &State, output: f64) -> State {
-    let force = (output - 0.5) * 2.0 * FORCE;
+    let force = output * FORCE;
     rk4(&rk4(s, force), force)
 }
 
@@ -182,7 +182,7 @@ mod tests {
         let omega = (0.75 * 9.8 / POLE_LENGTH[0]).sqrt();
         let mut s = [0.0, 0.0, START_ANGLE, 0.0, 0.0, 0.0];
         for step in 1..=12 {
-            s = advance(&s, 0.5);
+            s = advance(&s, 0.0);
             let t = f64::from(step) * 2.0 * DT;
             let predicted = START_ANGLE * (omega * t).cosh();
             assert!(
@@ -199,7 +199,7 @@ mod tests {
         let mut s = [0.0, 0.0, START_ANGLE, 0.0, 0.0, 0.0];
         let mut steps = 0;
         while standing(&s) && steps < 1000 {
-            s = advance(&s, 0.5);
+            s = advance(&s, 0.0);
             steps += 1;
         }
         // The short pole is whipped by the cart's motion and goes first.
@@ -216,10 +216,10 @@ mod tests {
         assert!(pushed[0] > 0.0 && pushed[1] > 0.0);
         assert!(pushed[3] < 0.0 && pushed[5] < 0.0);
         // And left for the opposite.
-        let pushed = advance(&at_rest, 0.0);
+        let pushed = advance(&at_rest, -1.0);
         assert!(pushed[0] < 0.0 && pushed[3] > 0.0);
 
         // Standing upright and still, nothing happens.
-        assert_eq!(advance(&at_rest, 0.5), at_rest);
+        assert_eq!(advance(&at_rest, 0.0), at_rest);
     }
 }

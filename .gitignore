@@ -9,3 +9,6 @@ examples/*/winner.dot
 __pycache__/
 examples/python-server-client/build/
 examples/python-server-client/*.egg-info/
+examples/elixir-server-client/_build/
+examples/elixir-server-client/deps/
+examples/elixir-server-client/mix.lock

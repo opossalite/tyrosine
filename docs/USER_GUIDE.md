@@ -9,14 +9,15 @@ There are two ways to use it:
 | | Use it when |
 |---|---|
 | **The Rust library** (`tyrosine`) | your program is written in Rust. |
-| **The server** (`tyrosine-server`) | your program is in Python or any other language, or several programs should share one store of lineages. The server runs on the same machine and does the evolution; your program talks to it over a local socket. |
+| **The server** (`tyrosine-server`) | your program is in Python, Elixir or any other language, or several programs should share one store of lineages. The server runs on the same machine and does the evolution; your program talks to it over a local socket. |
 
 Both give the same results: the same seed, settings and fitness values produce the same
 networks, on every operating system.
 
 Complete, runnable example projects are in [`examples/`](../examples/):
 [`rust-library`](../examples/rust-library/),
-[`python-server-client`](../examples/python-server-client/) and
+[`python-server-client`](../examples/python-server-client/),
+[`elixir-server-client`](../examples/elixir-server-client/) and
 [`rust-server-client`](../examples/rust-server-client/).
 
 Contents:
@@ -63,8 +64,9 @@ Some terms:
   fitness values always give the same lineage.
 - **Inputs and outputs**: every network has `num_inputs` inputs plus one extra *bias*
   input that is always 1 (Tyrosine adds it; don't include it yourself), and
-  `num_outputs` outputs. With the default activation function, outputs are between 0
-  and 1.
+  `num_outputs` outputs. Every hidden and output node applies `tanh` to the weighted sum
+  of its inputs, so outputs are between -1 and 1; multiply them if you need a larger
+  range. An output that nothing connects to is 0.
 
 Networks are feed-forward: they have no memory between activations. If a task needs
 memory (for example, it hides velocities and the network must infer them), give the
@@ -228,7 +230,6 @@ ones you are most likely to touch:
 | `add_connection_rate` | 0.05 | Chance per offspring of gaining a connection. |
 | `weight_mutation_rate` | 0.8 | Chance per offspring that its weights are changed. |
 | `species_stagnation_limit` | 15 | Generations without improvement before a species stops reproducing (0: never). |
-| `activation` | `SteepSigmoid` | The activation function: `SteepSigmoid`, `Sigmoid`, `Tanh`, `Relu` or `Identity`. |
 
 Settings can also come from a TOML file, which is convenient for experiments:
 
@@ -532,7 +533,44 @@ program, or several programs share one store of lineages. Depend on `tyrosine-se
 the messages). See [`examples/rust-server-client`](../examples/rust-server-client/) for
 a complete client.
 
-### 3.5 Sessions
+### 3.5 Connect from Elixir
+
+Copy [`tyrosine_client.ex`](../examples/elixir-server-client/lib/tyrosine_client.ex)
+into your project's `lib/` and add its only dependency, `{:msgpax, "~> 2.4"}`, to
+`mix.exs`. It needs Elixir 1.14 or newer, on Linux or macOS (Erlang cannot connect to
+the named pipe the server uses on Windows).
+
+```elixir
+client = TyrosineClient.connect()             # connects on the default socket
+# population (150), seed (0) and neat (a map of NEAT settings by name) are optional.
+lineage = TyrosineClient.create_lineage(client, "my-project", 2, 1, seed: 1)
+
+inputs = [[0, 0], [0, 1], [1, 0], [1, 1]]     # XOR
+targets = [0, 1, 1, 0]
+
+score = fn outputs ->                         # one network's outputs, one list per input
+  4 - Enum.sum(Enum.zip_with(outputs, targets, fn [out], target -> abs(out - target) end))
+end
+
+for _ <- 1..100 do
+  summary = TyrosineClient.evolve_with(lineage, inputs, score)
+  IO.puts("#{summary["generation"]} #{summary["best_fitness"]}")
+end
+
+# Read a saved lineage without opening it.
+history = TyrosineClient.inspect_lineage(client, "my-project", lineage.id)
+best = history |> TyrosineClient.generation(10) |> TyrosineClient.best()
+TyrosineClient.genome(history, 10, best["position"])
+```
+
+It offers the same operations as the Python client, as functions of one module. Replies
+are maps with string keys, named as in [section 5.4](#54-requests). Failures raise
+`TyrosineClient.Error`, whose `code` names the problem (see [section 5.5](#55-errors)).
+
+The complete example, [`examples/elixir-server-client`](../examples/elixir-server-client/),
+evolves XOR; its README has the steps to install Elixir and run it.
+
+### 3.6 Sessions
 
 Each connection is a **session**:
 
@@ -620,7 +658,7 @@ server use the same format, so a lineage made with one can be opened with the ot
 
 ## 5. The server protocol, for writing a client
 
-Use this section to write a client in a language other than Python or Rust.
+Use this section to write a client in a language other than Python, Elixir or Rust.
 [`tyrosine_client.py`](../examples/python-server-client/tyrosine_client.py) is a
 complete reference implementation in about 350 lines.
 
@@ -762,6 +800,7 @@ An error is `{"layer", "code", "message"}`. Match on `code`; `message` is for pe
 | `individual_not_found` | Application | No individual with that ID in an evaluated generation. |
 | `corrupt` | Application | A saved file is damaged. |
 | `unsupported_format` | Application | A saved file is from a newer Tyrosine. |
+| `unsupported_activation` | Application | The lineage was evolved by an older Tyrosine with another activation function than `tanh`, so it cannot be opened. It is still listed. |
 | `persistence` | Application | Saving or reading failed (disk full, permissions). See below. |
 
 A failed `Evolve` never changes anything: after any error, including `persistence`, the

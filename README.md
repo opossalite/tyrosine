@@ -61,7 +61,8 @@ fn main() -> Result<(), TyrosineError> {
 
 **Example projects** ([`examples/`](https://github.com/opossalite/tyrosine/blob/master/examples)), each a complete program to copy:
 [Rust using the library](https://github.com/opossalite/tyrosine/blob/master/examples/rust-library),
-[Python through the server](https://github.com/opossalite/tyrosine/blob/master/examples/python-server-client) and
+[Python through the server](https://github.com/opossalite/tyrosine/blob/master/examples/python-server-client),
+[Elixir through the server](https://github.com/opossalite/tyrosine/blob/master/examples/elixir-server-client) and
 [Rust through the server](https://github.com/opossalite/tyrosine/blob/master/examples/rust-server-client).
 
 ## Implementation Specifics

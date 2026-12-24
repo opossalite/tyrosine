@@ -214,6 +214,87 @@ fn rmp_value_request(id: u64, op: &str) -> Vec<u8> {
 }
 
 #[test]
+fn unknown_settings_are_refused_by_name() {
+    /// A framed creation request whose `config` has two extra names, if given.
+    fn create(id: u64, temporary: bool, extra: Option<&str>, extra_neat: Option<&str>) -> Vec<u8> {
+        use std::collections::BTreeMap;
+        #[derive(serde::Serialize)]
+        struct Config<'a> {
+            num_inputs: u32,
+            num_outputs: u32,
+            population_size: u32,
+            seed: u32,
+            neat: BTreeMap<&'a str, f64>,
+            #[serde(flatten)]
+            extra: BTreeMap<&'a str, f64>,
+        }
+        #[derive(serde::Serialize)]
+        enum Op<'a> {
+            CreateLineage {
+                project: &'a str,
+                config: Config<'a>,
+            },
+            CreateTemporaryLineage {
+                config: Config<'a>,
+            },
+        }
+        #[derive(serde::Serialize)]
+        enum Message<'a> {
+            Request { id: u64, op: Op<'a> },
+        }
+        let mut neat = BTreeMap::from([("add_node_rate", 0.1)]);
+        neat.extend(extra_neat.map(|name| (name, 0.2)));
+        let config = Config {
+            num_inputs: 2,
+            num_outputs: 1,
+            population_size: 10,
+            seed: 1,
+            neat,
+            extra: extra.map(|name| (name, 1.0)).into_iter().collect(),
+        };
+        let op = if temporary {
+            Op::CreateTemporaryLineage { config }
+        } else {
+            Op::CreateLineage {
+                project: PROJECT,
+                config,
+            }
+        };
+        let bytes = rmp_serde::to_vec_named(&Message::Request { id, op }).unwrap();
+        let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
+        framed.extend(bytes);
+        framed
+    }
+
+    let server = TestServer::start();
+    let mut client = server.client();
+    let mut request = |bytes: Vec<u8>, expected_id: u64| {
+        client.write_raw(&bytes);
+        match client.read() {
+            Some(ServerMessage::Response { id, result }) => {
+                assert_eq!(id, expected_id);
+                result
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    for temporary in [false, true] {
+        for (id, extra, extra_neat, name) in [
+            (7, None, Some("add_nod_rate"), "add_nod_rate"),
+            (8, None, Some("activation"), "activation"),
+            (9, Some("popluation"), None, "popluation"),
+        ] {
+            let result = request(create(id, temporary, extra, extra_neat), id);
+            let error = assert_error(result, Application, "invalid_config");
+            assert!(error.message.contains(name), "{}", error.message);
+        }
+        // Nothing was created by the refused requests, and a correct one still works.
+        let id = lineage_id(request(create(10, temporary, None, None), 10));
+        assert_eq!(id, "000001");
+    }
+}
+
+#[test]
 fn a_second_hello_is_refused_but_harmless() {
     let server = TestServer::start();
     let mut client = server.client();

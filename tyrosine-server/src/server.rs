@@ -18,7 +18,8 @@ use tyrosine::{Generation, Lineage, LineageHistory, Project, TyrosineError};
 
 use crate::protocol::{
     ClientMessage, ErrorPayload, FrameError, GenerationInfo, LineageRef, MAX_FRAME_BYTES, Op,
-    PROTOCOL_VERSION, Reply, ServerMessage, SummaryInfo, decode, encode, read_frame, write_frame,
+    PROTOCOL_VERSION, Reply, ServerMessage, SummaryInfo, decode, encode, read_frame,
+    unknown_setting, write_frame,
 };
 
 /// A server for one Tyrosine root: a folder of named projects, `root/projects/<name>`.
@@ -88,6 +89,7 @@ impl Server {
         let hello = match read_message(stream)? {
             Incoming::Closed => return Ok(()),
             Incoming::Message(m) => m,
+            Incoming::Invalid { id, .. } => return expected_hello(stream, id),
             Incoming::Rejected(error) => return respond(stream, 0, Err(error)),
         };
         match hello {
@@ -114,13 +116,7 @@ impl Server {
                 );
                 return respond(stream, 0, Err(error));
             }
-            ClientMessage::Request { id, .. } => {
-                let error = ErrorPayload::protocol(
-                    "expected_hello",
-                    "the first message of a connection must be Hello",
-                );
-                return respond(stream, id, Err(error));
-            }
+            ClientMessage::Request { id, .. } => return expected_hello(stream, id),
         }
 
         // --- Requests, one at a time ---
@@ -136,6 +132,7 @@ impl Server {
                     return respond(stream, 0, Err(error));
                 }
                 Incoming::Rejected(error) => respond(stream, 0, Err(error))?,
+                Incoming::Invalid { id, error } => respond(stream, id, Err(error))?,
                 Incoming::Message(ClientMessage::Hello { .. }) => {
                     let error = ErrorPayload::protocol("unexpected_hello", "already greeted");
                     respond(stream, 0, Err(error))?;
@@ -146,6 +143,14 @@ impl Server {
             }
         }
     }
+}
+
+fn expected_hello<W: Write>(writer: &mut W, id: u64) -> io::Result<()> {
+    let error = ErrorPayload::protocol(
+        "expected_hello",
+        "the first message of a connection must be Hello",
+    );
+    respond(writer, id, Err(error))
 }
 
 /// Errors from `accept` that do not mean the listener is broken.
@@ -168,6 +173,11 @@ enum Incoming {
     /// The client closed the connection between messages.
     Closed,
     Message(ClientMessage),
+    /// A valid request, refused before it is handled.
+    Invalid {
+        id: u64,
+        error: ErrorPayload,
+    },
     /// The frame was read but is not a valid message (or is too large).
     Rejected(ErrorPayload),
 }
@@ -177,6 +187,16 @@ fn read_message<R: Read>(reader: &mut R) -> io::Result<Incoming> {
     match read_frame(reader) {
         Ok(None) => Ok(Incoming::Closed),
         Ok(Some(bytes)) => Ok(match decode::<ClientMessage>(&bytes) {
+            Ok(ClientMessage::Request {
+                id,
+                op: op @ (Op::CreateLineage { .. } | Op::CreateTemporaryLineage { .. }),
+            }) => match unknown_setting(&bytes) {
+                Some(name) => Incoming::Invalid {
+                    id,
+                    error: TyrosineError::InvalidConfig(format!("unknown setting `{name}`")).into(),
+                },
+                None => Incoming::Message(ClientMessage::Request { id, op }),
+            },
             Ok(message) => Incoming::Message(message),
             Err(e) => Incoming::Rejected(ErrorPayload::protocol(
                 "bad_message",

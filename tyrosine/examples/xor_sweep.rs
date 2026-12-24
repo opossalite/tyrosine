@@ -6,8 +6,8 @@
 //!
 //! Run with `cargo run --release --example xor_sweep [first_seed] [count] [limit]`
 //! (defaults: 200, 200, 100). Use seeds that the regression test (0..20) does not use.
-//! Reference at the time of writing (seeds 200..400, limit 100): 97% solved, median
-//! generation about 44; all solved within 300 generations.
+//! Reference at the time of writing (seeds 200..400, limit 100): all solved, median
+//! generation about 22.
 
 use tyrosine::{Lineage, LineageConfig, Project};
 
@@ -19,7 +19,7 @@ const CASES: [([f64; 2], f64); 4] = [
 ];
 const POPULATION: usize = 150;
 
-/// Fitness `(4 - Σ|error|)²` for every individual, and whether any individual is correct.
+/// Fitness `max(0, 4 - Σ|error|)²` for every individual, and whether any individual is correct.
 fn evaluate(lineage: &Lineage) -> (Vec<f64>, bool) {
     let mut error = [0.0; POPULATION];
     let mut correct = [true; POPULATION];
@@ -32,7 +32,7 @@ fn evaluate(lineage: &Lineage) -> (Vec<f64>, bool) {
             correct[i] &= (output[0] > 0.5) == (target > 0.5);
         }
     }
-    let fitness = error.iter().map(|e| (4.0 - e).powi(2)).collect();
+    let fitness = error.iter().map(|e| (4.0 - e).max(0.0).powi(2)).collect();
     (fitness, correct.contains(&true))
 }
 

@@ -540,9 +540,7 @@ impl Population {
             }
             for o in bucket {
                 s.members.push(individuals.len());
-                let network = o
-                    .network
-                    .unwrap_or_else(|| Network::from_genome(&o.genome, self.config.activation));
+                let network = o.network.unwrap_or_else(|| Network::from_genome(&o.genome));
                 individuals.push(Individual {
                     id: o.id,
                     parents: o.parents,
@@ -639,7 +637,7 @@ impl Population {
                 _ => return Err(format!("individual {} has more than two parents", r.id)),
             };
             let genome = genome(&r.genome).map_err(|e| format!("individual {}: {e}", r.id))?;
-            let network = Network::from_genome(&genome, config.activation);
+            let network = Network::from_genome(&genome);
             individuals.push(Individual {
                 id: r.id,
                 parents,
@@ -1287,7 +1285,11 @@ mod tests {
     ///   valid pairs is unchanged (tests: `add_connection_is_uniform_over_the_valid_pairs`),
     ///   only the random numbers consumed differ. XOR on 1000 seeds (2000..3000), within
     ///   100 generations: 93.6% before, 94.7% after, median generation 42 both times.
-    const GOLDEN_HASH: &str = "e369a41d30e57c5e92c61745f8adc1e113ae1c9a6bd0f82aa4fcbfcee1b4ac0d";
+    /// - `95cd3434…`: every hidden and output node uses `tanh` instead of the steepened
+    ///   sigmoid, and the activation function is no longer a setting (maintainer decision,
+    ///   December 2026). XOR on the same 1000 seeds, within 100 generations: 94.7% before,
+    ///   100% after, median generation 42 before, 22 after.
+    const GOLDEN_HASH: &str = "95cd34340305316f2ff89e75cd2e04a0df5696c2bde8385f6fb3c327401f3280";
 
     #[test]
     fn invariants_hold_over_many_generations() {

@@ -42,7 +42,7 @@ jobs:
 
   examples:
     # The example projects in examples/ must work as a user would run them: the library
-    # directly, and the server from Rust and from Python.
+    # directly, and the server from Rust, Python and Elixir.
     strategy:
       fail-fast: false
       matrix:
@@ -86,3 +86,18 @@ jobs:
         run: |
           pip install .
           python xor.py --server "$CARGO_TARGET_DIR/release/tyrosine-server"
+      # Erlang cannot connect to Windows named pipes, so the Elixir client is Unix-only.
+      - uses: erlef/setup-beam@v1
+        if: runner.os == 'Linux'
+        with:
+          otp-version: "27"
+          elixir-version: "1.18"
+      - name: Elixir, through the server
+        if: runner.os == 'Linux'
+        working-directory: examples/elixir-server-client
+        run: |
+          mix local.hex --force
+          mix deps.get
+          mix format --check-formatted
+          mix compile --warnings-as-errors
+          mix run xor.exs --server "$CARGO_TARGET_DIR/release/tyrosine-server"

@@ -9,7 +9,6 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Activation;
 use crate::error::TyrosineError;
 use crate::genome::{Genome, NodeId, NodeKind};
 
@@ -31,12 +30,17 @@ struct Step {
 
 /// A neural network compiled from a genome, ready to be activated.
 ///
+/// Every hidden and output node is `tanh` of the weighted sum of its inputs, so outputs
+/// are between -1 and 1, and an output that nothing connects to is 0.
+///
 /// Activation is stateless: every call starts from fresh node values. A `Network` is an
 /// owned, standalone value, so it can be kept and used after the population evolves.
+// Networks saved when the activation function was still a setting have an `activation`
+// field. Refusing it keeps them from silently computing something else.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Network {
     num_inputs: usize,
-    activation: Activation,
     num_slots: usize,
     /// Hidden and output nodes in topological order.
     steps: Vec<Step>,
@@ -51,7 +55,7 @@ impl Network {
     /// Slots: `0` is the bias, `1..=num_inputs` the inputs, then every hidden and output
     /// node in topological order. Among nodes that are ready at the same time, the lower
     /// node id comes first, so the order is deterministic.
-    pub(crate) fn from_genome(genome: &Genome, activation: Activation) -> Network {
+    pub(crate) fn from_genome(genome: &Genome) -> Network {
         let nodes = genome.nodes();
         let num_inputs = genome.num_inputs() as usize;
         let enabled: Vec<_> = genome.connections().iter().filter(|c| c.enabled).collect();
@@ -127,7 +131,6 @@ impl Network {
 
         Network {
             num_inputs,
-            activation,
             num_slots: next_slot as usize,
             steps,
             links,
@@ -282,7 +285,7 @@ impl Network {
             {
                 sum += scratch[source as usize] * weight;
             }
-            scratch[step.slot as usize] = self.activation.apply(sum);
+            scratch[step.slot as usize] = libm::tanh(sum);
         }
         for (out, &slot) in outputs.iter_mut().zip(&self.output_slots) {
             *out = scratch[slot as usize];
@@ -316,15 +319,16 @@ mod tests {
                 (4, 2, 3, 100.0, false),
             ],
         );
-        let net = Network::from_genome(&g, Activation::Identity);
-        let out = net.activate(&[0.5, 2.0]);
-        // hidden = 2*2 - 1 = 3; output = 0.5 + 3*3 = 9.5 (the disabled link is ignored)
-        assert_eq!(out, vec![9.5]);
+        let net = Network::from_genome(&g);
+        let out = net.activate(&[0.5, 0.6]);
+        // The disabled link is ignored.
+        let hidden = libm::tanh(2.0 * 0.6 - 1.0);
+        assert_eq!(out, vec![libm::tanh(0.5 + 3.0 * hidden)]);
     }
 
     #[test]
     fn wrong_input_length_is_an_error_with_try_activate() {
-        let net = Network::from_genome(&Genome::empty(3, 1), Activation::SteepSigmoid);
+        let net = Network::from_genome(&Genome::empty(3, 1));
         assert_eq!(
             net.try_activate(&[1.0]),
             Err(TyrosineError::InputLength {
@@ -338,13 +342,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "expected 3 input values")]
     fn wrong_input_length_panics_with_activate() {
-        let net = Network::from_genome(&Genome::empty(3, 1), Activation::SteepSigmoid);
+        let net = Network::from_genome(&Genome::empty(3, 1));
         let _ = net.activate(&[1.0]);
     }
 
     #[test]
     fn wrong_output_buffer_is_an_error() {
-        let net = Network::from_genome(&Genome::empty(2, 2), Activation::Identity);
+        let net = Network::from_genome(&Genome::empty(2, 2));
         let mut out = [0.0; 3];
         assert_eq!(
             net.try_activate_into(&[0.0, 0.0], &mut out),
@@ -370,7 +374,7 @@ mod tests {
                 (4, 2, 3, 5.0, false),
             ],
         );
-        let dot = Network::from_genome(&g, Activation::Identity).to_dot();
+        let dot = Network::from_genome(&g).to_dot();
         // Slots: bias 0, inputs 1 and 2, then hidden 4 (slot 3), then the output (slot 4).
         assert!(dot.contains("n3 [label=\"h1\"]"), "{dot}");
         assert!(
@@ -386,12 +390,12 @@ mod tests {
             4,
             "the disabled connection is left out"
         );
-        assert_eq!(dot, Network::from_genome(&g, Activation::Identity).to_dot());
+        assert_eq!(dot, Network::from_genome(&g).to_dot());
     }
 
     #[test]
-    fn unconnected_output_is_activation_of_zero() {
-        let net = Network::from_genome(&Genome::empty(2, 2), Activation::SteepSigmoid);
-        assert_eq!(net.activate(&[1.0, 1.0]), vec![0.5, 0.5]);
+    fn unconnected_output_is_zero() {
+        let net = Network::from_genome(&Genome::empty(2, 2));
+        assert_eq!(net.activate(&[1.0, 1.0]), vec![0.0, 0.0]);
     }
 }

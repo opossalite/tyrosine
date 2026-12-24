@@ -44,7 +44,7 @@ def solve_xor(client, seed, max_generations, persistent):
     def score(outputs):
         """One network's fitness. outputs[k] is its output list for CASES[k]."""
         error = sum(abs(out[0] - target) for out, (_, target) in zip(outputs, CASES))
-        return (4.0 - error) ** 2
+        return max(0.0, 4.0 - error) ** 2
 
     for _ in range(max_generations):
         # Try every network on the four cases, score them, and breed the next generation.

@@ -4,7 +4,7 @@
 
 //! Tests of the TOML configuration readers.
 
-use tyrosine::{Activation, InitialConnectivity, LineageConfig, NeatConfig, TyrosineError};
+use tyrosine::{InitialConnectivity, LineageConfig, NeatConfig, TyrosineError};
 
 fn invalid(result: Result<impl std::fmt::Debug, TyrosineError>) -> String {
     match result {
@@ -70,7 +70,6 @@ fn every_setting_round_trips_through_toml() {
         population_stagnation_limit: 30,
         survival_threshold: 0.5,
         elitism_min_size: 3,
-        activation: Activation::Relu,
     };
     let text = toml::to_string(&config).unwrap();
     assert_eq!(NeatConfig::from_toml_str(&text).unwrap(), config);
@@ -81,24 +80,19 @@ fn every_setting_round_trips_through_toml() {
 }
 
 #[test]
-fn activations_and_connectivity() {
-    for (name, expected) in [
-        ("SteepSigmoid", Activation::SteepSigmoid),
-        ("Sigmoid", Activation::Sigmoid),
-        ("Tanh", Activation::Tanh),
-        ("Relu", Activation::Relu),
-        ("Identity", Activation::Identity),
-    ] {
-        let config = NeatConfig::from_toml_str(&format!("activation = \"{name}\"")).unwrap();
-        assert_eq!(config.activation, expected);
-    }
+fn connectivity() {
     assert_eq!(
         NeatConfig::from_toml_str("initial_connectivity = \"None\"")
             .unwrap()
             .initial_connectivity,
         InitialConnectivity::None
     );
-    invalid(NeatConfig::from_toml_str("activation = \"Swish\""));
+}
+
+#[test]
+fn the_activation_function_is_not_a_setting() {
+    let message = invalid(NeatConfig::from_toml_str("activation = \"Tanh\""));
+    assert!(message.contains("activation"), "{message}");
 }
 
 #[test]
@@ -133,11 +127,9 @@ fn lineage_config_from_toml() {
     );
     assert_eq!(config.neat, NeatConfig::default());
 
-    let with_neat = LineageConfig::from_toml_str(&format!(
-        "{LINEAGE}\n[neat]\nactivation = \"Tanh\"\nadd_connection_rate = 0.3\n"
-    ))
-    .unwrap();
-    assert_eq!(with_neat.neat.activation, Activation::Tanh);
+    let with_neat =
+        LineageConfig::from_toml_str(&format!("{LINEAGE}\n[neat]\nadd_connection_rate = 0.3\n"))
+            .unwrap();
     assert_eq!(with_neat.neat.add_connection_rate, 0.3);
     assert_eq!(
         with_neat.neat.add_node_rate,

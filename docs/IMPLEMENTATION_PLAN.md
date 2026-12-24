@@ -32,9 +32,9 @@ still work. Severity: 🔴 critical · 🟠 major · 🟡 minor.
 
 - Builds as a Cargo workspace. SQLite is gone. CI checks formatting, clippy (warnings are
   errors), rustdoc and the tests, and runs the tests on Linux, macOS and Windows.
-- **It learns.** XOR (P = 150) is solved in 19 of 20 seeded runs within 100 generations,
-  at 33.8 generations on average; the paper reports about 32. On 200 other seeds, 97%
-  solve within 100 generations and 100% within 300.
+- **It learns.** XOR (P = 150) is solved in 20 of 20 seeded runs within 100 generations,
+  at 30.0 generations on average; the paper reports about 32. On 1200 other seeds, 100%
+  solve within 100 generations.
 - **It is deterministic.** One ChaCha8 stream per run. All sampling is our own code on
   raw 64-bit values, and maths functions come from `libm`. Clippy forbids `HashMap`,
   `HashSet` and the platform's float functions. A golden hash test catches any change in
@@ -340,7 +340,7 @@ See §4.
 | D11 | 🟡 | Mutating crossover children | Make it configurable | 4 |
 | D12 | 🟡 | Weight mutation | Use the paper's defaults (80% per genome; 90% perturb, 10% replace), set in config | 4 |
 | D13 | 🟡 | Structural rates | Node 0.03, link 0.05 for P = 150, set in config | 4 |
-| D14 | 🟡 | Activation function | `Activation::{SteepSigmoid (default), Tanh, ReLU, Identity}`, computed with `libm` (Q4) | 4 |
+| D14 | 🟡 | Activation function | `Activation::{SteepSigmoid (default), Tanh, ReLU, Identity}`, computed with `libm` (Q4). **Replaced, December 2026 (maintainer):** `tanh` for every hidden and output node, not a setting | 4 |
 | D15 | 🟠 | Recurrence | Future goal G1 (Q3). Until then, document that networks are feed-forward only | G1 |
 | D16 | 🟡 | Enable-toggle mutation | Keep it as an extension with a low default rate and a cycle check | 4 |
 | D17 | 🟡 | Survival fraction | Config field `survival_threshold`, default 0.2 | 4 |
