@@ -100,6 +100,20 @@ pub enum TyrosineError {
         activation: String,
     },
 
+    /// A new lineage has fewer inputs or outputs than one of the individuals it should
+    /// start from. More are allowed.
+    #[error(
+        "individual {pick} of the chosen ones has {num_inputs} inputs and {num_outputs} outputs; the new lineage needs at least as many"
+    )]
+    PickShape {
+        /// Which of the chosen individuals, counted from 0.
+        pick: usize,
+        /// Its number of inputs.
+        num_inputs: usize,
+        /// Its number of outputs.
+        num_outputs: usize,
+    },
+
     /// There is no project with this name (only the server reports this: opening a
     /// project from the library creates it).
     #[error("{path} is not a Tyrosine project")]
@@ -174,6 +188,7 @@ impl TyrosineError {
             TyrosineError::Corrupt { .. } => "corrupt",
             TyrosineError::UnsupportedFormat { .. } => "unsupported_format",
             TyrosineError::UnsupportedActivation { .. } => "unsupported_activation",
+            TyrosineError::PickShape { .. } => "pick_shape",
             TyrosineError::ProjectNotFound { .. } => "project_not_found",
             TyrosineError::InvalidProjectName { .. } => "invalid_project_name",
             TyrosineError::LineageNotFound { .. } => "lineage_not_found",
@@ -237,6 +252,11 @@ mod tests {
                 id: s(),
                 activation: s(),
             },
+            TyrosineError::PickShape {
+                pick: 0,
+                num_inputs: 0,
+                num_outputs: 0,
+            },
             TyrosineError::LineageNotFound { id: s() },
             TyrosineError::LineageBusy { id: s() },
             TyrosineError::IndividualNotFound {
@@ -274,6 +294,7 @@ mod tests {
             TyrosineError::ProjectNotFound { .. } => 13,
             TyrosineError::InvalidProjectName { .. } => 14,
             TyrosineError::UnsupportedActivation { .. } => 15,
+            TyrosineError::PickShape { .. } => 16,
         }
     }
 

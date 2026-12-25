@@ -33,6 +33,12 @@ pub(crate) trait Storage: Send + Sync {
     /// `None` means someone else holds it. The lock lasts until the guard is dropped, and
     /// is also released if the process dies.
     fn try_lock(&self, path: &str) -> io::Result<Option<LockGuard>>;
+    /// Delete a file. Nothing happens if it does not exist.
+    fn remove_file(&self, path: &str) -> io::Result<()>;
+    /// Delete a directory and everything in it. Nothing happens if it does not exist.
+    fn remove_dir_all(&self, path: &str) -> io::Result<()>;
+    /// The root folder: the same for every storage of the same folder.
+    fn location(&self) -> PathBuf;
     /// Delete leftover temporary files in `dir` from interrupted writes. Only call this
     /// while holding the lock of the lineage that owns `dir`.
     fn remove_stale_temp_files(&self, dir: &str) -> io::Result<()>;
@@ -190,6 +196,29 @@ impl Storage for DirStorage {
         Ok(())
     }
 
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        let target = self.full(path)?;
+        match fs::remove_file(&target) {
+            Ok(()) => match target.parent() {
+                Some(parent) if self.durable => sync_dir(parent),
+                _ => Ok(()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn remove_dir_all(&self, path: &str) -> io::Result<()> {
+        match fs::remove_dir_all(self.full(path)?) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn location(&self) -> PathBuf {
+        fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone())
+    }
+
     fn create_dir(&self, path: &str) -> io::Result<bool> {
         let target = self.full(path)?;
         if let Some(parent) = target.parent() {
@@ -325,6 +354,25 @@ impl Storage for MemStorage {
         Ok(names.into_iter().collect())
     }
 
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        self.mutate(|s| {
+            s.files.remove(path);
+        })
+    }
+
+    fn remove_dir_all(&self, path: &str) -> io::Result<()> {
+        let inside = format!("{path}/");
+        self.mutate(|s| {
+            s.files.retain(|name, _| !name.starts_with(&inside));
+            s.dirs
+                .retain(|name| name != path && !name.starts_with(&inside));
+        })
+    }
+
+    fn location(&self) -> PathBuf {
+        PathBuf::from(format!("/memory-{:p}", Arc::as_ptr(&self.state)))
+    }
+
     fn create_dir(&self, path: &str) -> io::Result<bool> {
         self.mutate(|s| s.dirs.insert(path.to_owned()))
     }
@@ -369,6 +417,17 @@ mod tests {
         assert!(!storage.create_dir("lineages/1").unwrap());
         assert_eq!(storage.list("lineages").unwrap(), vec!["1".to_owned()]);
         assert_eq!(storage.list("missing").unwrap(), Vec::<String>::new());
+        for _ in 0..2 {
+            storage.remove_file("a/b.bin").unwrap(); // the second time it is gone
+            assert_eq!(storage.list("a").unwrap(), vec!["c".to_owned()]);
+        }
+        storage.write_atomic("lineages/1/x/y.bin", b"x").unwrap();
+        storage.write_atomic("lineages/10.bin", b"x").unwrap();
+        for _ in 0..2 {
+            storage.remove_dir_all("lineages/1").unwrap();
+            assert_eq!(storage.list("lineages").unwrap(), vec!["10.bin".to_owned()]);
+        }
+        storage.write_atomic("a/b.bin", b"two").unwrap();
     }
 
     fn exercise_locks(storage: &dyn Storage) {

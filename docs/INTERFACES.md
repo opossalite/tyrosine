@@ -15,7 +15,7 @@
 > phase.
 
 Contents: §1 concepts · §2 Rust API · §3 files and the commit protocol · §4 server
-protocol · §5 Python client · §6 what is removed.
+protocol · §5 Python client · §6 what is removed · §7 lineage manager additions.
 
 ---
 
@@ -58,7 +58,7 @@ After Phase 9 the crate's public items are exactly:
 `IndividualView`, `GenerationInfo`, `GenomeView`, `NodeView`, `ConnectionView`,
 `Ancestry`, `Ancestor`, `AncestorRef`, `Parents`, `IndividualId`, `SpeciesId`,
 `Network`, `NodeId`, `NodeKind`, `Innovation`, `NeatConfig`,
-`InitialConnectivity`, `TyrosineError`.
+`InitialConnectivity`, `TyrosineError`, and since §7 `Pick` and `Founder`.
 
 All plain-data types (`LineageConfig`, `LineageSummary`, `ForkOrigin`,
 `GenerationSummary`, `SpeciesView`, `IndividualView`, `GenerationInfo`, the genome views,
@@ -414,13 +414,14 @@ The exhaustive code test in `error.rs` stays.
 ```text
 <project>/manifest.msgpack                                    cache, rebuildable
 <project>/lineages/<id>/lineage.msgpack                       static metadata and configuration
+<project>/lineages/<id>/label.msgpack                         name and notes, if set (§7.2)
 <project>/lineages/<id>/lineage.lock                          held while a Lineage is open
 <project>/lineages/<id>/generations/generation-NNNNNN.msgpack evaluated generations
 ```
 
 There is **no working file**. File kinds are `tyrosine.lineage`, `tyrosine.generation`
 and `tyrosine.manifest`. The format version is 2 for `tyrosine.lineage` (below) and 1 for
-the others. Encoding is
+the others; a lineage with founders has version 3 (§7.3). Encoding is
 unchanged: `lineage.msgpack` and the manifest use named fields, generation files are
 positional.
 
@@ -670,3 +671,155 @@ sends `LineageRef.Open`. `Generation` objects hold `GenerationInfo` data; `g[i]`
 - `working.msgpack`, the `finalized` state and manifest field, the `committed` flag.
 - Server: `CreateProject`, `CreateRunInMemory`, `Finish`, `Individuals`, `Individual`,
   `Species`, `ListGenerations`, and every `*Run` operation (replaced as in §4.2).
+
+---
+
+## 7. Lineage manager additions
+
+Approved by the maintainer and implemented in December 2026
+([`GUI_ROADMAP.md`](GUI_ROADMAP.md) §3 gives the reasons). They add to §2–§5. No existing
+operation changes, so the protocol version stays 2. The Python client has a method for each
+operation: `docs/USER_GUIDE.md` §3.3.
+
+### 7.1 Deleting a lineage
+
+```rust
+impl Project {
+    /// Delete a lineage for good. LineageBusy if it is open in a `Lineage` (any process).
+    pub fn delete_lineage(&self, id: impl AsRef<str>) -> Result<(), TyrosineError>;
+}
+```
+
+- Protocol: `DeleteLineage { project, lineage } → Done`.
+- Commit protocol: take the lock and delete `lineage.msgpack` (the commit), then delete
+  the rest of the folder and update the manifest. *Open* checks that `lineage.msgpack`
+  still exists after taking the lock.
+- The ID may be used again by a later lineage.
+
+### 7.2 Creation date, name and notes
+
+```rust
+// LineageSummary gains:
+pub created_at: Option<u64>,   // seconds since 1970, UTC; None for older files
+pub name: String,              // "" if not set
+pub notes: String,             // "" if not set
+
+impl Project {
+    /// Set a lineage's name and notes. Works while it is being evolved.
+    pub fn set_label(&self, id: impl AsRef<str>, name: &str, notes: &str)
+        -> Result<(), TyrosineError>;
+}
+```
+
+- Protocol: `SetLabel { project, lineage, name, notes } → Done`.
+- `lineage.msgpack` gains an optional `created_at`, written by *create* and *fork*. Older
+  versions ignore it, so the format version does not change for it. It never affects
+  evolution.
+- `lineages/<id>/label.msgpack` (kind `tyrosine.label`, version 1, named fields) holds
+  `name` and `notes`. Missing means both are empty.
+
+### 7.3 Cherry-picked lineages
+
+```rust
+/// An evaluated individual to found a new lineage with, from any project.
+pub struct Pick<'a> {
+    pub source: &'a LineageHistory,
+    pub generation: u64,
+    pub individual: IndividualId,
+}
+
+impl LineageConfig {
+    /// Suggested settings: the smallest allowed inputs and outputs, and the population
+    /// size and compatibility threshold described in GUI_ROADMAP.md, W2. Every other
+    /// NEAT setting is the default, and the seed is 0.
+    pub fn for_picks(picks: &[Pick<'_>]) -> Result<LineageConfig, TyrosineError>;
+}
+
+impl Project {
+    /// Create a lineage founded by `picks`, and open it. Its generation 0 is not
+    /// evaluated yet.
+    pub fn create_lineage_from(
+        &self,
+        config: LineageConfig,
+        picks: &[Pick<'_>],
+    ) -> Result<Lineage, TyrosineError>;
+}
+
+/// Where a founder came from. Founder `i` is individual `i` of generation 0.
+#[non_exhaustive]
+pub struct Founder {
+    pub project: String,        // the name of the project's folder
+    pub lineage: LineageId,
+    pub generation: u64,
+    pub individual: IndividualId,
+    pub fitness: f64,           // in its source; not comparable between founders
+}
+
+// LineageSummary gains: pub founders: Vec<Founder>   (empty for ordinary lineages)
+```
+
+- **Errors.** New: `PickShape { pick, num_inputs, num_outputs }`, code `pick_shape`, when
+  `config` has fewer inputs or outputs than a pick. Existing ones cover the rest:
+  `InvalidConfig` (no picks, or a population smaller than the number of picks),
+  `GenerationNotFound`, and `IndividualNotFound` (not in that generation).
+- **Protocol.** Two new operations; nothing existing changes, so the version stays 2:
+  - `SuggestConfig { picks } → Config(LineageConfig)`
+  - `CreateLineageFrom { project, config, picks } → LineageId`; opens the lineage
+
+  A pick is `{ project, lineage, generation, individual }`. Lineage summaries gain
+  `founders`.
+- **File.** `lineage.msgpack` gains an optional `founders`: for each founder, its
+  `Founder` fields and its renumbered genome. These files are written with
+  `format_version` 3, and ordinary lineages keep version 2. Otherwise an older Tyrosine
+  would ignore the unknown field and silently start from random networks; this way it
+  refuses with `UnsupportedFormat`.
+- **Commit protocol.** Creating is unchanged: `lineage.msgpack` is the one write that
+  counts. *Open* with no generation files builds generation 0 from `founders` and the
+  seed if there are founders, and from the seed alone if not.
+- **Forks** of a founded lineage copy `founders`, so the founder view works for them too.
+
+### 7.4 The default configuration
+
+Protocol: `DefaultConfig → Config(LineageConfig)`: 1 input, 1 output, and the defaults of
+`LineageConfig::new` for the rest.
+
+### 7.5 Sharing
+
+```rust
+impl Lineage /* and LineageHistory */ {
+    /// An evaluated generation as a file to give to someone else.
+    pub fn share_generation(&self, n: u64) -> Result<Vec<u8>, TyrosineError>;
+    /// One individual of generation `n`.
+    pub fn share_individual(&self, n: u64, id: IndividualId) -> Result<Vec<u8>, TyrosineError>;
+}
+
+impl Project {
+    /// Create a lineage from a shared file, and open it.
+    pub fn import(&self, data: &[u8]) -> Result<Lineage, TyrosineError>;
+    /// The same with other settings than those in the file.
+    pub fn import_with(&self, data: &[u8], config: LineageConfig)
+        -> Result<Lineage, TyrosineError>;
+}
+
+impl LineageConfig {
+    /// The settings in a shared file.
+    pub fn from_shared(data: &[u8]) -> Result<LineageConfig, TyrosineError>;
+}
+```
+
+- **Protocol.** `Share { lineage: LineageRef, generation, individual: Option } →
+  Shared(bytes)`, `SharedConfig { data } → Config(LineageConfig)`, and `Import { project,
+  data, config: Option } → LineageId`, which opens the lineage. Bytes are MessagePack
+  `bin`. Clients read and write the file themselves: they never send paths.
+- **File.** Kind `tyrosine.shared`, version 1, named fields; files are called
+  `*.tyrosine`. It holds `num_inputs`, `num_outputs`, `population_size`, `seed`, `config`,
+  the `lineage` and `generation` it came from, and `individuals`: for each its `id`,
+  `fitness`, `species` (an index, the oldest species first) and `genome`. For a whole
+  generation they are in population order. Nothing else about the sender is in it.
+- **Import** makes a founded lineage (§7.3). Its founders are the shared individuals, with
+  an empty `project`. Those that shared a species found one species together. So a shared
+  generation gets the same individuals at the same positions in the same species, not
+  evaluated, with new species records. With one individual, or a larger population, the
+  rest is mutated copies.
+- **Checks.** Sizes that would use up the memory are refused before anything is allocated
+  (`InvalidConfig`), and every genome is validated (`Corrupt`).

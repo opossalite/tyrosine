@@ -23,6 +23,8 @@ Tyrosine can be used two ways:
   then `tyrosine-server`.
 
 Check out the **[user guide](https://github.com/opossalite/tyrosine/blob/master/docs/USER_GUIDE.md)** to get started.
+To browse, manage and share saved lineages in a window, there is
+[`tyrosine-manager`](https://github.com/opossalite/tyrosine/tree/master/tyrosine-manager).
 
 Tyrosine only handles the networks and evolution, but not fitness calculation. An example program:
 

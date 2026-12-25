@@ -16,7 +16,7 @@ use crate::rng::{self, Rng};
 use crate::selection::{apportion, rank_scores};
 use crate::species::{Species, SpeciesId};
 
-fn genome_record(genome: &Genome) -> v1::GenomeRecord {
+pub(crate) fn genome_record(genome: &Genome) -> v1::GenomeRecord {
     let (hidden_nodes, connections) = genome.to_record();
     v1::GenomeRecord {
         hidden_nodes,
@@ -101,6 +101,32 @@ pub(crate) struct Population {
     compatibility_threshold: f64,
 }
 
+/// Check the size and configuration of a new population, and narrow the counts.
+fn checked_shape(
+    num_inputs: usize,
+    num_outputs: usize,
+    size: usize,
+    config: &NeatConfig,
+) -> Result<(u32, u32), TyrosineError> {
+    config.validate()?;
+    if size == 0 {
+        return Err(TyrosineError::InvalidConfig(
+            "population size must be at least 1".into(),
+        ));
+    }
+    if num_outputs == 0 {
+        return Err(TyrosineError::InvalidConfig(
+            "a network needs at least one output".into(),
+        ));
+    }
+    match (u32::try_from(num_inputs), u32::try_from(num_outputs)) {
+        (Ok(i), Ok(o)) if i.checked_add(o).is_some_and(|s| s < u32::MAX / 2) => Ok((i, o)),
+        _ => Err(TyrosineError::InvalidConfig(
+            "too many inputs or outputs".into(),
+        )),
+    }
+}
+
 impl Population {
     /// Create generation 0: `size` random genomes with `num_inputs` inputs (plus a bias)
     /// and `num_outputs` outputs.
@@ -111,27 +137,7 @@ impl Population {
         seed: u64,
         config: NeatConfig,
     ) -> Result<Self, TyrosineError> {
-        config.validate()?;
-        if size == 0 {
-            return Err(TyrosineError::InvalidConfig(
-                "population size must be at least 1".into(),
-            ));
-        }
-        if num_outputs == 0 {
-            return Err(TyrosineError::InvalidConfig(
-                "a network needs at least one output".into(),
-            ));
-        }
-        let (num_inputs, num_outputs) =
-            match (u32::try_from(num_inputs), u32::try_from(num_outputs)) {
-                (Ok(i), Ok(o)) if i.checked_add(o).is_some_and(|s| s < u32::MAX / 2) => (i, o),
-                _ => {
-                    return Err(TyrosineError::InvalidConfig(
-                        "too many inputs or outputs".into(),
-                    ));
-                }
-            };
-
+        let (num_inputs, num_outputs) = checked_shape(num_inputs, num_outputs, size, &config)?;
         let mut rng = rng::from_seed(seed);
         let mut innovations =
             InnovationTracker::new(Genome::first_hidden_id(num_inputs, num_outputs));
@@ -169,6 +175,95 @@ impl Population {
         let (individuals, species) = population.speciate(offspring, Vec::new(), 0);
         population.individuals = individuals;
         population.species = species;
+        population.adjust_threshold();
+        Ok(population)
+    }
+
+    /// Create generation 0 from chosen genomes, each with the index of its species.
+    ///
+    /// The founders come first, unchanged, with the IDs `0..n`. The rest of the
+    /// population is mutated copies of them in turn, so individual `i` comes from founder
+    /// `i % n` and belongs to the same species. The genomes must already have the shape
+    /// and the innovation numbers of the new lineage (see `founders::merge`).
+    pub(crate) fn founded(
+        num_inputs: usize,
+        num_outputs: usize,
+        size: usize,
+        seed: u64,
+        config: NeatConfig,
+        founders: &[(Genome, u32)],
+    ) -> Result<Self, TyrosineError> {
+        let (num_inputs, num_outputs) = checked_shape(num_inputs, num_outputs, size, &config)?;
+        let n = founders.len();
+        if n == 0 || n > size {
+            return Err(TyrosineError::InvalidConfig(format!(
+                "a population of {size} cannot start from {n} individuals"
+            )));
+        }
+        let mut rng = rng::from_seed(seed);
+        let mut innovations = InnovationTracker::from_genomes(
+            Genome::first_hidden_id(num_inputs, num_outputs),
+            founders.iter().map(|(genome, _)| genome),
+        )
+        .map_err(TyrosineError::InvalidConfig)?;
+
+        let num_species = founders
+            .iter()
+            .map(|&(_, s)| s as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut groups: Vec<Vec<(IndividualId, Genome)>> = Vec::new();
+        if num_species <= n {
+            groups.resize(num_species, Vec::new());
+        }
+        for i in 0..size {
+            let (genome, species) = &founders[i % n];
+            let mut genome = genome.clone();
+            if i >= n {
+                genome.mutate(&config, &mut innovations, &mut rng);
+            }
+            if let Some(group) = groups.get_mut(*species as usize) {
+                group.push((i as u64, genome));
+            }
+        }
+        if groups.is_empty() || groups.iter().any(Vec::is_empty) {
+            return Err(TyrosineError::InvalidConfig(
+                "the species of the founders are not numbered without gaps".into(),
+            ));
+        }
+
+        let mut individuals = Vec::with_capacity(size);
+        let mut species = Vec::with_capacity(num_species);
+        for (k, group) in groups.into_iter().enumerate() {
+            let mut s = Species::new(k as u64, group[0].1.clone(), 0);
+            for (id, genome) in group {
+                s.members.push(individuals.len());
+                individuals.push(Individual {
+                    id,
+                    parents: Parents::None,
+                    species: s.id,
+                    network: Network::from_genome(&genome),
+                    genome,
+                });
+            }
+            species.push(s);
+        }
+        let mut population = Population {
+            compatibility_threshold: config.compatibility_threshold,
+            config,
+            num_inputs,
+            num_outputs,
+            size,
+            generation: 0,
+            rng,
+            innovations,
+            next_species_id: num_species as u64,
+            next_individual_id: size as u64,
+            individuals,
+            species,
+            best_fitness: None,
+            last_improved_generation: 0,
+        };
         population.adjust_threshold();
         Ok(population)
     }

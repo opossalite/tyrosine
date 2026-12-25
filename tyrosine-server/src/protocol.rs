@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::{DeserializeOwned, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use tyrosine::{
     Ancestry, GenerationSummary, GenomeView, IndividualId, IndividualView, LineageConfig,
@@ -103,6 +103,60 @@ pub enum LineageRef {
     },
 }
 
+/// An evaluated individual of a saved lineage, to start a new lineage with: see
+/// [`Pick`](tyrosine::Pick).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickRef {
+    /// The project's name.
+    pub project: String,
+    /// The lineage's ID.
+    pub lineage: String,
+    /// An evaluated generation the individual is in.
+    pub generation: u64,
+    /// Its ID.
+    pub individual: IndividualId,
+}
+
+/// Bytes, sent as MessagePack `bin`. A list of numbers is accepted too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+impl Serialize for Bytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Bytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+        struct BytesVisitor;
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = Bytes;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Bytes, E> {
+                Ok(Bytes(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Bytes, E> {
+                Ok(Bytes(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Bytes, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element()? {
+                    bytes.push(byte);
+                }
+                Ok(Bytes(bytes))
+            }
+        }
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
 /// What a client can ask for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
@@ -113,6 +167,38 @@ pub enum Op {
     ListLineages {
         /// The project's name.
         project: String,
+    },
+    /// Delete a saved lineage for good. `lineage_busy` if it is open in any session or
+    /// program, including this session. → `Reply::Done`
+    DeleteLineage {
+        /// The project's name.
+        project: String,
+        /// The lineage's ID.
+        lineage: String,
+    },
+    /// Set the name and notes of a saved lineage. → `Reply::Done`
+    SetLabel {
+        /// The project's name.
+        project: String,
+        /// The lineage's ID.
+        lineage: String,
+        /// The name; may be empty.
+        name: String,
+        /// The notes; may be empty.
+        notes: String,
+    },
+    /// The default configuration, for 1 input and 1 output. → `Reply::Config`
+    DefaultConfig,
+    /// Suggested settings for a lineage that starts from these individuals.
+    /// → `Reply::Config`
+    SuggestConfig {
+        /// The individuals.
+        picks: Vec<PickRef>,
+    },
+    /// The settings in a shared file. → `Reply::Config`
+    SharedConfig {
+        /// The contents of the file.
+        data: Bytes,
     },
 
     // --- Session: at most one open lineage; opening one closes the previous one ---
@@ -129,6 +215,27 @@ pub enum Op {
     CreateTemporaryLineage {
         /// The configuration of the lineage.
         config: LineageConfig,
+    },
+    /// Create a lineage that starts from evolved individuals, and open it. The project is
+    /// created if there is none. → `Reply::LineageId`
+    CreateLineageFrom {
+        /// The project the new lineage goes in.
+        project: String,
+        /// Its configuration; `SuggestConfig` gives a suitable one.
+        config: LineageConfig,
+        /// The individuals, from any project of this server.
+        picks: Vec<PickRef>,
+    },
+    /// Create a lineage from a shared file, and open it. The project is created if there
+    /// is none. → `Reply::LineageId`
+    Import {
+        /// The project the new lineage goes in.
+        project: String,
+        /// The contents of the file, as `Share` gave them.
+        data: Bytes,
+        /// Other settings than those in the file, if present.
+        #[serde(default)]
+        config: Option<LineageConfig>,
     },
     /// Open a saved lineage to continue it. → `Reply::Done`
     OpenLineage {
@@ -205,6 +312,17 @@ pub enum Op {
         #[serde(default)]
         generations_back: Option<u64>,
     },
+    /// An evaluated generation, or one individual of it, as the contents of a file to give
+    /// to someone else. → `Reply::Shared`
+    Share {
+        /// Which lineage.
+        lineage: LineageRef,
+        /// The generation number.
+        generation: u64,
+        /// The individual's ID; the whole generation if absent.
+        #[serde(default)]
+        individual: Option<IndividualId>,
+    },
     /// The descendants of an individual, in order of first appearance.
     /// → `Reply::Descendants`
     Descendants {
@@ -232,6 +350,10 @@ pub enum Reply {
     Lineages(Vec<LineageSummary>),
     /// One lineage.
     Lineage(LineageSummary),
+    /// The configuration of a lineage.
+    Config(LineageConfig),
+    /// The contents of a shared file.
+    Shared(Bytes),
     /// Activation results, flat and row-major.
     Outputs {
         /// The number of rows.
@@ -427,8 +549,8 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, rmp_serde::decode:
     rmp_serde::from_slice(bytes)
 }
 
-/// The first name in the `config` of an encoded `CreateLineage` or
-/// `CreateTemporaryLineage` request that is not a setting.
+/// The first name in the `config` of an encoded request that creates a lineage that is not
+/// a setting.
 ///
 /// Decoding ignores names it does not know, so without this check a misspelled setting
 /// would silently keep its default.
@@ -436,12 +558,14 @@ pub(crate) fn unknown_setting(request: &[u8]) -> Option<String> {
     type Names = BTreeMap<String, IgnoredAny>;
     #[derive(Deserialize)]
     enum Message<C> {
-        Request { op: Create<C> },
+        Request { op: HasConfig<C> },
     }
     #[derive(Deserialize)]
-    enum Create<C> {
+    enum HasConfig<C> {
         CreateLineage { config: C },
         CreateTemporaryLineage { config: C },
+        CreateLineageFrom { config: C },
+        Import { config: C },
     }
     #[derive(Deserialize)]
     struct Neat {
@@ -450,9 +574,10 @@ pub(crate) fn unknown_setting(request: &[u8]) -> Option<String> {
     fn config<C: DeserializeOwned>(request: &[u8]) -> Option<C> {
         let Message::Request { op } = decode(request).ok()?;
         match op {
-            Create::CreateLineage { config } | Create::CreateTemporaryLineage { config } => {
-                Some(config)
-            }
+            HasConfig::CreateLineage { config }
+            | HasConfig::CreateTemporaryLineage { config }
+            | HasConfig::CreateLineageFrom { config }
+            | HasConfig::Import { config } => Some(config),
         }
     }
     fn first_unknown(given: Option<Names>, known: &Names) -> Option<String> {

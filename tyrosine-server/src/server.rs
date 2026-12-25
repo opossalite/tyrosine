@@ -14,11 +14,11 @@ use std::sync::Arc;
 
 use interprocess::local_socket::Listener;
 use interprocess::local_socket::traits::Listener as _;
-use tyrosine::{Generation, Lineage, LineageHistory, Project, TyrosineError};
+use tyrosine::{Generation, Lineage, LineageConfig, LineageHistory, Pick, Project, TyrosineError};
 
 use crate::protocol::{
-    ClientMessage, ErrorPayload, FrameError, GenerationInfo, LineageRef, MAX_FRAME_BYTES, Op,
-    PROTOCOL_VERSION, Reply, ServerMessage, SummaryInfo, decode, encode, read_frame,
+    Bytes, ClientMessage, ErrorPayload, FrameError, GenerationInfo, LineageRef, MAX_FRAME_BYTES,
+    Op, PROTOCOL_VERSION, PickRef, Reply, ServerMessage, SummaryInfo, decode, encode, read_frame,
     unknown_setting, write_frame,
 };
 
@@ -189,7 +189,13 @@ fn read_message<R: Read>(reader: &mut R) -> io::Result<Incoming> {
         Ok(Some(bytes)) => Ok(match decode::<ClientMessage>(&bytes) {
             Ok(ClientMessage::Request {
                 id,
-                op: op @ (Op::CreateLineage { .. } | Op::CreateTemporaryLineage { .. }),
+                op:
+                    op @ (Op::CreateLineage { .. }
+                    | Op::CreateTemporaryLineage { .. }
+                    | Op::CreateLineageFrom { .. }
+                    | Op::Import {
+                        config: Some(_), ..
+                    }),
             }) => match unknown_setting(&bytes) {
                 Some(name) => Incoming::Invalid {
                     id,
@@ -280,6 +286,32 @@ impl Session<'_> {
                 self.server.existing_project(&project)?.lineages()?,
             )),
 
+            Op::DeleteLineage { project, lineage } => {
+                self.server
+                    .existing_project(&project)?
+                    .delete_lineage(&lineage)?;
+                Ok(Reply::Done)
+            }
+            Op::SetLabel {
+                project,
+                lineage,
+                name,
+                notes,
+            } => {
+                self.server
+                    .existing_project(&project)?
+                    .set_label(&lineage, &name, &notes)?;
+                Ok(Reply::Done)
+            }
+            Op::DefaultConfig => Ok(Reply::Config(LineageConfig::new(1, 1))),
+            Op::SuggestConfig { picks } => {
+                let sources = self.sources(&picks)?;
+                Ok(Reply::Config(LineageConfig::for_picks(&library_picks(
+                    &picks, &sources,
+                ))?))
+            }
+            Op::SharedConfig { data } => Ok(Reply::Config(LineageConfig::from_shared(&data.0)?)),
+
             // --- Session ---
             Op::CreateLineage { project, config } => {
                 self.lineage = None;
@@ -299,6 +331,32 @@ impl Session<'_> {
                     self.temporary = Some(project);
                 }
                 Ok(self.open(lineage?))
+            }
+            Op::CreateLineageFrom {
+                project,
+                config,
+                picks,
+            } => {
+                self.lineage = None;
+                let sources = self.sources(&picks)?;
+                let lineage = self
+                    .server
+                    .project(&project)?
+                    .create_lineage_from(config, &library_picks(&picks, &sources))?;
+                Ok(self.open(lineage))
+            }
+            Op::Import {
+                project,
+                data,
+                config,
+            } => {
+                self.lineage = None;
+                let project = self.server.project(&project)?;
+                let lineage = match config {
+                    Some(config) => project.import_with(&data.0, config)?,
+                    None => project.import(&data.0)?,
+                };
+                Ok(self.open(lineage))
             }
             Op::OpenLineage { project, lineage } => {
                 self.lineage = None;
@@ -384,6 +442,18 @@ impl Session<'_> {
                 };
                 Ok(Reply::Ancestry(ancestry))
             }
+            Op::Share {
+                lineage,
+                generation,
+                individual,
+            } => {
+                let source = self.source(&lineage)?;
+                let data = match individual {
+                    None => read!(source, share_generation(generation))?,
+                    Some(id) => read!(source, share_individual(generation, id))?,
+                };
+                Ok(Reply::Shared(Bytes(data)))
+            }
             Op::Descendants {
                 lineage,
                 individual,
@@ -407,6 +477,17 @@ impl Session<'_> {
             .ok_or_else(ErrorPayload::no_open_lineage)
     }
 
+    /// The lineage of each pick.
+    fn sources(&self, picks: &[PickRef]) -> Result<Vec<LineageHistory>, ErrorPayload> {
+        picks
+            .iter()
+            .map(|p| {
+                let project = self.server.existing_project(&p.project)?;
+                Ok(project.inspect_lineage(&p.lineage)?)
+            })
+            .collect()
+    }
+
     fn source(&self, lineage: &LineageRef) -> Result<Source<'_>, ErrorPayload> {
         Ok(match lineage {
             LineageRef::Open => Source::Open(self.open_lineage()?),
@@ -417,6 +498,19 @@ impl Session<'_> {
             ),
         })
     }
+}
+
+/// The picks for the library; `sources` holds the lineage of each.
+fn library_picks<'a>(picks: &[PickRef], sources: &'a [LineageHistory]) -> Vec<Pick<'a>> {
+    picks
+        .iter()
+        .zip(sources)
+        .map(|(p, source)| Pick {
+            source,
+            generation: p.generation,
+            individual: p.individual,
+        })
+        .collect()
 }
 
 /// The network at a position from the wire.

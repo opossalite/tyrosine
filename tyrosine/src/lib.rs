@@ -64,7 +64,14 @@
 //! [`Lineage::generation`]) has its [`Individual`]s, [`SpeciesView`]s and, once
 //! evaluated, a [`GenerationSummary`]. [`Lineage::ancestry`] gives an individual's
 //! [`Ancestry`]. To read a lineage that is being evolved elsewhere, open it with
-//! [`Project::inspect_lineage`], which returns a read-only [`LineageHistory`]. The other
+//! [`Project::inspect_lineage`], which returns a read-only [`LineageHistory`].
+//!
+//! # Starting from evolved networks
+//!
+//! [`Project::create_lineage_from`] starts a new lineage from individuals you choose
+//! ([`Pick`]), from any lineages of any projects. To give an individual or a generation to
+//! someone else, turn it into a file with [`Lineage::share_individual`] or
+//! [`Lineage::share_generation`]; [`Project::import`] makes a lineage from it. The other
 //! exported types are the pieces of these.
 //!
 //! ```compile_fail
@@ -77,6 +84,7 @@
 mod ancestry;
 mod config;
 mod error;
+mod founders;
 mod generation;
 mod genome;
 mod innovation;
@@ -95,6 +103,7 @@ mod views;
 pub use ancestry::{Ancestor, AncestorRef, Ancestry};
 pub use config::{InitialConnectivity, NeatConfig};
 pub use error::TyrosineError;
+pub use founders::{Founder, Pick};
 pub use generation::{Generation, GenerationSummary, Individual, Networks};
 pub use genome::{Innovation, NodeId, NodeKind};
 pub use lineage::{ForkOrigin, Lineage, LineageConfig, LineageHistory, LineageId};

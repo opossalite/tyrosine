@@ -8,6 +8,7 @@
 //!
 //! ```text
 //! <project>/lineages/<id>/lineage.msgpack                       metadata and configuration
+//! <project>/lineages/<id>/label.msgpack                         name and notes, if set
 //! <project>/lineages/<id>/lineage.lock                          held while a `Lineage` is open
 //! <project>/lineages/<id>/generations/generation-NNNNNN.msgpack evaluated generations
 //! <project>/manifest.msgpack                                    rebuildable index (a cache)
@@ -32,6 +33,12 @@
 //! - `open`: if the newest generation file is `L`, evolve it again with its saved
 //!   fitness to get generation `L + 1`; with no generation files, make generation 0
 //!   from the seed.
+//! - `create_lineage_from` and `import`: the same as `create`, but `lineage.msgpack` also
+//!   holds the founders, and generation 0 is made from them and the seed.
+//! - `delete`: take the lock, then delete `lineage.msgpack`. That is the commit: without it
+//!   the folder is not a lineage. Then delete the rest of the folder.
+//! - `set_label` replaces `label.msgpack`. It needs no lock, because nothing else is in
+//!   that file and nothing depends on it.
 //! - `fork_from(n)`: claim an ID, take its lock, copy generation files `0..=n`, then
 //!   write `lineage.msgpack`. Until that last write the folder is not a lineage, and
 //!   listings skip it.
@@ -48,11 +55,13 @@ use serde::{Deserialize, Serialize};
 use crate::ancestry::{self, Ancestry, GenerationIds};
 use crate::config::NeatConfig;
 use crate::error::TyrosineError;
+use crate::founders::{Candidate, Founder, Pick};
 use crate::generation::{Generation, GenerationSummary, summary_of};
+use crate::genome::Genome;
 use crate::manifest;
 use crate::network::Network;
 use crate::persist::{self, DecodeError, v1};
-use crate::population::{IndividualId, Parents, Population};
+use crate::population::{IndividualId, Parents, Population, genome_record};
 use crate::project::TempDir;
 use crate::storage::{LockGuard, Storage};
 use crate::views::LineageSummary;
@@ -216,6 +225,9 @@ struct Core {
     id: LineageId,
     config: LineageConfig,
     forked_from: Option<ForkOrigin>,
+    created_at: Option<u64>,
+    /// What generation 0 is made from, if not from random networks.
+    founders: Vec<v1::FounderRecord>,
     /// Keeps a temporary project's folder alive.
     temp: Option<Arc<TempDir>>,
 }
@@ -324,6 +336,24 @@ macro_rules! read_methods {
         /// appearance.
         pub fn descendants(&self, id: IndividualId) -> Result<Vec<IndividualId>, TyrosineError> {
             self.core.descendants(self.num_evaluated()?, id)
+        }
+
+        /// An evaluated generation as a file to give to someone else, who makes a
+        /// lineage from it with [`Project::import`](crate::Project::import).
+        ///
+        /// The new lineage starts with this generation's networks, at the same positions
+        /// and in the same species, but not yet scored. The file holds the networks, the
+        /// configuration, and the lineage ID, generation, individual IDs and fitness for
+        /// information. It does not say what the inputs and outputs mean: tell the other
+        /// person.
+        pub fn share_generation(&self, n: u64) -> Result<Vec<u8>, TyrosineError> {
+            self.core.share(self.num_evaluated()?, n, None)
+        }
+
+        /// The same for one individual of generation `n`. The new lineage starts with it
+        /// at position 0, and mutated copies of it.
+        pub fn share_individual(&self, n: u64, id: IndividualId) -> Result<Vec<u8>, TyrosineError> {
+            self.core.share(self.num_evaluated()?, n, Some(id))
         }
 
         /// A new lineage, opened for evolving, whose history is a copy of generations
@@ -509,9 +539,10 @@ impl Lineage {
     pub(crate) fn create_in(
         storage: Arc<dyn Storage>,
         config: LineageConfig,
+        founders: Vec<v1::FounderRecord>,
         temp: Option<Arc<TempDir>>,
     ) -> Result<Lineage, TyrosineError> {
-        let population = new_population(&config)?; // checks the configuration first
+        let population = new_population(&config, &founders)?; // checks everything first
         let id = claim_id(storage.as_ref())?;
         let lock = lock_lineage(storage.as_ref(), &id)?;
         let core = Core {
@@ -519,6 +550,8 @@ impl Lineage {
             id,
             config,
             forked_from: None,
+            created_at: now(),
+            founders,
             temp,
         };
         core.write_lineage_file()?;
@@ -536,9 +569,12 @@ impl Lineage {
         id: &str,
         temp: Option<Arc<TempDir>>,
     ) -> Result<Lineage, TyrosineError> {
+        Core::open(storage.clone(), id, temp.clone())?.check_activation()?;
+        let lock = lock_lineage(storage.as_ref(), id)?;
+        // Read it again now that nobody can delete it: meanwhile it may have been
+        // deleted, and its ID used by a new lineage.
         let core = Core::open(storage, id, temp)?;
         core.check_activation()?;
-        let lock = lock_lineage(core.storage.as_ref(), id)?;
         for dir in [core.dir(), format!("{}/generations", core.dir())] {
             core.storage
                 .remove_stale_temp_files(&dir)
@@ -573,6 +609,70 @@ impl LineageHistory {
     }
 }
 
+impl LineageHistory {
+    /// The picked individual, for a new lineage to start from.
+    pub(crate) fn candidate(
+        &self,
+        pick: &Pick<'_>,
+        species: u32,
+    ) -> Result<Candidate, TyrosineError> {
+        self.core
+            .candidate(pick.generation, pick.individual, species)
+    }
+}
+
+/// Delete a lineage. Works on a damaged one too: only its `lineage.msgpack` must exist.
+pub(crate) fn delete_lineage(storage: &dyn Storage, id: &str) -> Result<(), TyrosineError> {
+    let path = format!("lineages/{id}/lineage.msgpack");
+    let exists = || match storage.read(&path) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(TyrosineError::LineageNotFound { id: id.to_owned() }),
+        Err(e) => Err(io_error(&path, e)),
+    };
+    if !is_plain_name(id) {
+        return Err(TyrosineError::LineageNotFound { id: id.to_owned() });
+    }
+    exists()?;
+    let lock = lock_lineage(storage, id)?;
+    exists()?; // someone else may have deleted it before we had the lock
+    storage.remove_file(&path).map_err(|e| io_error(&path, e))?; // the commit
+    manifest::remove(storage, id);
+    drop(lock); // on Windows, an open file cannot be deleted
+    // The lineage is gone. If this fails, only a folder nobody looks at is left.
+    let _ = storage.remove_dir_all(&format!("lineages/{id}"));
+    Ok(())
+}
+
+/// Set the name and notes of a lineage.
+pub(crate) fn set_label(
+    storage: &dyn Storage,
+    id: &str,
+    name: &str,
+    notes: &str,
+) -> Result<(), TyrosineError> {
+    read_lineage_file(storage, id)?; // it must exist
+    let label = v1::LabelFile {
+        name: name.to_owned(),
+        notes: notes.to_owned(),
+    };
+    let path = label_path(id);
+    storage
+        .write_atomic(&path, &persist::encode_named(persist::KIND_LABEL, &label))
+        .map_err(|e| io_error(&path, e))
+}
+
+fn label_path(id: &str) -> String {
+    format!("lineages/{id}/label.msgpack")
+}
+
+/// Seconds since 1970 (UTC). Only shown to people: evolution never depends on it.
+fn now() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 impl Core {
     /// A lineage that exists on disk, from its `lineage.msgpack`.
     fn open(
@@ -587,6 +687,8 @@ impl Core {
                 lineage: f.lineage,
                 generation: f.generation,
             }),
+            created_at: file.created_at,
+            founders: file.founders,
             id: id.to_owned(),
             storage,
             temp,
@@ -638,7 +740,12 @@ impl Core {
     /// `newest`: that one evolved again with its saved fitness, or generation 0.
     fn population_after(&self, newest: Option<u64>) -> Result<Population, TyrosineError> {
         let Some(n) = newest else {
-            return new_population(&self.config);
+            return new_population(&self.config, &self.founders).map_err(|e| {
+                TyrosineError::Corrupt {
+                    path: format!("{}/lineage.msgpack", self.dir()),
+                    message: e.to_string(),
+                }
+            });
         };
         let (population, fitness) = self.load(n)?;
         population
@@ -711,7 +818,17 @@ impl Core {
                 (Some(s.best_fitness), Some(s.best_species))
             }
         };
+        let label = read_file::<v1::LabelFile>(
+            self.storage.as_ref(),
+            &label_path(&self.id),
+            persist::KIND_LABEL,
+        )?
+        .unwrap_or_default();
         Ok(LineageSummary {
+            created_at: self.created_at,
+            name: label.name,
+            notes: label.notes,
+            founders: self.founders.iter().map(Founder::from).collect(),
             id: self.id.clone(),
             config: self.config.clone(),
             num_evaluated,
@@ -769,6 +886,88 @@ impl Core {
         ancestry::Reader::new(&self.id, num_evaluated, &mut read).descendants(id)
     }
 
+    /// An individual of an evaluated generation, for a new lineage to start from.
+    fn candidate(
+        &self,
+        generation: u64,
+        individual: IndividualId,
+        species: u32,
+    ) -> Result<Candidate, TyrosineError> {
+        let (population, fitness) = self.load(generation)?;
+        let position = population
+            .individuals()
+            .iter()
+            .position(|i| i.id == individual)
+            .ok_or_else(|| TyrosineError::IndividualNotFound {
+                lineage: self.id.clone(),
+                individual,
+            })?;
+        let genome = population.individuals()[position].genome.clone();
+        let folder = self.storage.location();
+        Ok(Candidate {
+            num_inputs: self.config.num_inputs as u32,
+            num_outputs: self.config.num_outputs as u32,
+            record: v1::FounderRecord {
+                project: folder
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                lineage: self.id.clone(),
+                generation,
+                individual,
+                fitness: fitness[position],
+                species,
+                genome: genome_record(&genome),
+            },
+            source: (folder, self.id.clone()),
+            genome,
+        })
+    }
+
+    /// A shared file with one individual of generation `n`, or all of them.
+    fn share(
+        &self,
+        num_evaluated: u64,
+        n: u64,
+        individual: Option<IndividualId>,
+    ) -> Result<Vec<u8>, TyrosineError> {
+        if n >= num_evaluated {
+            return Err(self.generation_not_found(n));
+        }
+        let (population, fitness) = self.load(n)?;
+        let mut individuals = Vec::new();
+        for (k, species) in population.species().iter().enumerate() {
+            for &m in &species.members {
+                let i = &population.individuals()[m];
+                if individual.is_none_or(|wanted| wanted == i.id) {
+                    individuals.push(v1::SharedIndividual {
+                        id: i.id,
+                        fitness: fitness[m],
+                        species: if individual.is_none() { k as u32 } else { 0 },
+                        genome: genome_record(&i.genome),
+                    });
+                }
+            }
+        }
+        if let (Some(individual), []) = (individual, &individuals[..]) {
+            return Err(TyrosineError::IndividualNotFound {
+                lineage: self.id.clone(),
+                individual,
+            });
+        }
+        let file = v1::SharedFile {
+            num_inputs: self.config.num_inputs as u32,
+            num_outputs: self.config.num_outputs as u32,
+            population_size: self.config.population_size as u64,
+            seed: self.config.seed,
+            config: self.config.neat.clone(),
+            lineage: self.id.clone(),
+            generation: n,
+            individuals,
+        };
+        Ok(persist::encode_named(persist::KIND_SHARED, &file))
+    }
+
     /// Fork after generation `n`, which must exist.
     fn fork_from(&self, n: u64) -> Result<Lineage, TyrosineError> {
         // Compute the fork's current generation first: if the source is damaged,
@@ -786,6 +985,8 @@ impl Core {
                 lineage: self.id.clone(),
                 generation: n,
             }),
+            created_at: now(),
+            founders: self.founders.clone(),
             temp: self.temp.clone(),
         };
         for g in 0..=n {
@@ -829,10 +1030,12 @@ impl Core {
                 lineage: f.lineage.clone(),
                 generation: f.generation,
             }),
+            created_at: self.created_at,
+            founders: self.founders.clone(),
         };
         let path = format!("{}/lineage.msgpack", self.dir());
         self.storage
-            .write_atomic(&path, &persist::encode_named(persist::KIND_LINEAGE, &file))
+            .write_atomic(&path, &persist::encode_lineage(&file))
             .map_err(|e| io_error(&path, e))
     }
 
@@ -921,13 +1124,40 @@ fn lineage_config(file: &v1::LineageFile) -> LineageConfig {
     }
 }
 
-fn new_population(config: &LineageConfig) -> Result<Population, TyrosineError> {
-    Population::new(
+/// Generation 0: made from the founders if there are any, otherwise random.
+fn new_population(
+    config: &LineageConfig,
+    founders: &[v1::FounderRecord],
+) -> Result<Population, TyrosineError> {
+    if founders.is_empty() {
+        return Population::new(
+            config.num_inputs,
+            config.num_outputs,
+            config.population_size,
+            config.seed,
+            config.neat.clone(),
+        );
+    }
+    let genomes = founders
+        .iter()
+        .map(|f| {
+            Genome::from_record(
+                config.num_inputs as u32,
+                config.num_outputs as u32,
+                &f.genome.hidden_nodes,
+                &f.genome.connections,
+            )
+            .map(|genome| (genome, f.species))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(TyrosineError::InvalidConfig)?;
+    Population::founded(
         config.num_inputs,
         config.num_outputs,
         config.population_size,
         config.seed,
         config.neat.clone(),
+        &genomes,
     )
 }
 
@@ -1452,6 +1682,68 @@ mod tests {
                 state(&project(&after).lineage("000001").unwrap()),
                 reference(3)
             );
+        }
+    }
+
+    #[test]
+    fn crash_during_delete_leaves_a_whole_lineage_or_none() {
+        for budget in 0.. {
+            let storage = evolved_lineage(3);
+            project(&storage).lineage("000001").unwrap();
+            storage.crash_after(budget);
+            let _ = project(&storage).delete_lineage("000001");
+            let crashed = storage.crashed();
+            let after = Arc::new(storage.restarted());
+            let p = project(&after);
+            match p.lineage("000001") {
+                Ok(lineage) => assert_eq!(state(&lineage), reference(3)),
+                Err(TyrosineError::LineageNotFound { .. }) => {
+                    assert!(p.lineages().unwrap().is_empty());
+                    // What is left of the folder is never mistaken for a new lineage.
+                    let new = p.create_lineage(config()).unwrap();
+                    assert_eq!(state(&new), reference(0));
+                    assert_eq!(new.num_evaluated().unwrap(), 0);
+                }
+                Err(e) => panic!("crash after {budget} operations: {e}"),
+            }
+            if !crashed {
+                assert!(after.list("lineages/000002").unwrap().is_empty());
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_lineage_can_be_deleted() {
+        let storage = evolved_lineage(1);
+        storage
+            .write_atomic("lineages/000001/lineage.msgpack", b"garbage")
+            .unwrap();
+        project(&storage).delete_lineage("000001").unwrap();
+        assert!(project(&storage).lineages().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_founded_lineages_use_the_newer_format() {
+        let storage = evolved_lineage(2);
+        let p = project(&storage);
+        let source = p.inspect_lineage("000001").unwrap();
+        let pick = Pick {
+            source: &source,
+            generation: 1,
+            individual: source.generation(1).unwrap().best().unwrap().id(),
+        };
+        let founded = p.create_lineage_from(config(), &[pick]).unwrap();
+        assert_eq!(founded.id(), "000002");
+        #[derive(serde::Deserialize)]
+        struct Header {
+            format_version: u16,
+        }
+        for (id, version) in [("000001", 2), ("000002", 3)] {
+            let path = format!("lineages/{id}/lineage.msgpack");
+            let bytes = storage.read(&path).unwrap().unwrap();
+            let header: Header = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(header.format_version, version);
         }
     }
 

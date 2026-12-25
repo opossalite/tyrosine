@@ -752,8 +752,9 @@ change):
   happen in a fixed order. Acceptance: a double pole balancing *without* velocities example
   that reproduces P1's setting.
 - **G2 Lineage browser GUI** (R21). It is a separate Python application that reads
-  a project's files directly and makes changes through the server. Scheduled before G1; the draft roadmap, with the decisions
-  still open, is [`GUI_ROADMAP.md`](GUI_ROADMAP.md).
+  a project's files directly and makes changes through the server, in
+  `tyrosine-manager/`. Scheduled before G1. Done (December 2026): the design is in
+  [`GUI_ROADMAP.md`](GUI_ROADMAP.md).
 
 ---
 

@@ -1,8 +1,7 @@
 # G2 roadmap: the lineage browser
 
-Status: **draft, for the maintainer to decide on** (December 2026). Nothing here is
-implemented. Decisions still open are marked **[decide]**; each has a recommended
-default.
+Status: **approved by the maintainer** (December 2026). All phases (§4)
+are done; §5 has ideas for later. The program is `tyrosine-manager` (a working name).
 
 G2 ([`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) §6, R21) is a separate
 application for browsing and managing the lineages of a project. G1 (recurrent networks)
@@ -63,9 +62,28 @@ is deferred until after G2.
      founder, as a stacked plot. Crossover can give an individual several founders; it
      then counts as an equal part of each.
 
+9. **Try a network.** On the individual page, a slider or number box for each input and
+   the outputs updating live. It needs no program and no server.
+10. **Share.** See the goal below.
+
+**Goal: sharing is easy** (maintainer, December 2026). Someone who sees an interesting
+individual or generation can give it to another person, who sets it up on their own
+computer and plays with it. The whole workflow:
+
+1. *Sender:* click **Share…** on an individual or a generation, and save **one file**
+   (`fast-walker.tyrosine`). Send it any way you like, and say what the inputs and outputs
+   mean.
+2. *Receiver:* **File → Open shared file**, or drop the file on the window. Before
+   anything is saved, it shows the networks inside, with sliders to try them.
+3. *Receiver:* **Start a lineage from this** makes a normal lineage in a project of their
+   choice, ready for their own program to open and evolve. The same works from code,
+   without the manager.
+
+The design is W5 (§3).
+
 **The GUI does not evolve lineages.** Fitness comes from the user's program, so a lineage
 created in the GUI is evolved by opening it from that program (`project.lineage(id)`). The
-GUI only watches it grow (§4, phase 6). See §5 for a way to run evaluators from the GUI
+GUI only watches it grow (§4, phase 7). See §5 for a way to run evaluators from the GUI
 later.
 
 ---
@@ -85,9 +103,15 @@ and makes **every change through `tyrosine-server`**.
   atomic commits, genome invariants, the manifest). So they stay in the library, and the
   GUI asks the server to do them.
 
-### 2.1 The Python reader (`tyrosine_files`)
+- **Which server:** the manager starts one of its own when it first changes something, and
+  stops it when it closes. A server that the user runs is not in the way, because the locks
+  are on the files. The manager's server gets a temporary root folder with a link to every
+  project it is asked about. So projects outside Tyrosine's folder can be managed too, and
+  picks can come from anywhere.
 
-A small, standalone module, decoding the formats of [`persist.rs`](../tyrosine/src/persist.rs):
+### 2.1 The Python reader (`tyrosine_manager/files.py`)
+
+A small module, decoding the formats of [`persist.rs`](../tyrosine/src/persist.rs):
 
 | File | Encoding | What the GUI takes from it |
 |---|---|---|
@@ -110,49 +134,41 @@ Risks, and what we do about them:
 - **What the files don't store.** A species' **share** (mean rank score) and
   **offspring** (after stagnation and apportioning) are computed by the library from
   fitness, not stored. Mean fitness is easy to compute; those two are not.
-  **[decide] D1:** recommended, **(a)** store them in each generation file's summary.
-  That's a file-format addition with no effect on evolution: the golden hash covers the
-  population, not the file. The alternatives: **(b)** reimplement the allocation in
-  Python, which is a second copy of subtle code; **(c)** fetch only those two numbers from
-  the server; **(d)** leave them out of the GUI.
+  **Decided, D1:** the files stay as they are, and the reader recalculates both in Python.
+  The code repeats `Population::allocate` and `selection.rs` operation by operation, and
+  the CI test compares the results bit for bit, so the two cannot drift apart unnoticed.
 - **The current (unevaluated) generation** is not stored: the library recomputes it. The
   GUI shows evaluated generations only. That is all the history contains anyway.
 - **Networks** are not stored, only genomes. That is enough for drawing.
 
 ### 2.2 The UI
 
-**[decide] D2: NiceGUI (recommended)**, written in plain Python, running as a local web
-page or in its own window:
+**Decided, D2: a native Qt app, with PySide6.** The maintainer asked for what people
+prefer on Linux. Qt is one of the two usual toolkits there (KDE's), works on every
+desktop, and also runs on macOS and Windows. The other one, GTK 4 (GNOME's), is hard to
+install outside Linux.
 
-- tables with sorting and paging, links, and ECharts charts are built in;
-- no JavaScript build step;
-- installs with `pip` on Linux, macOS and Windows.
+- Tables with sorting, links and custom drawing are built in, and so is SVG export.
+- It installs with `pip`. `PySide6-Essentials` is enough (about 250 MB installed).
+- Charts: `QtCharts` is in the much larger `PySide6-Addons`. The charts here are simple
+  lines and stacked areas, so draw them with `QPainter`, or decide otherwise in phase 3.
 
 Drawing genomes: feed-forward genomes have no cycles, so a layered layout (inputs on the
-left, outputs on the right, hidden nodes by depth) is a short piece of Python that
-outputs SVG, with no Graphviz needed. (G1 will need a different layout for cycles.)
-
-**Alternatives:**
-
-- **PySide6 (Qt).** A heavy install; charts and graph drawing take more code.
-- **FastAPI + HTMX.** Gives more control, but needs HTML templates.
-- **Textual (a terminal UI).** Can't draw genomes.
+left, outputs on the right, hidden nodes by depth) is a short piece of Python, with no
+Graphviz needed. (G1 will need a different layout for cycles.)
 
 ### 2.3 Where it lives
 
-The GUI goes in `gui/`, as a Python package (`tyrosine-gui`) with its own
-`pyproject.toml`. It depends on:
-
-- the reader (`tyrosine_files`), which goes in `clients/python/`;
-- the server client, which moves from `examples/python-server-client/tyrosine_client.py`
-  into the same package. The example then uses that package.
+In `tyrosine-manager/`, a Python package with its own `pyproject.toml` that contains the
+reader. The server client stays in `examples/python-server-client/` (decided). From phase
+4 the manager installs it from there as a dependency, instead of keeping a copy.
 
 ---
 
-## 3. What tyrosine needs first (writes)
+## 3. What tyrosine needed first (writes)
 
-These change [`INTERFACES.md`](INTERFACES.md), the protocol, or the file formats, so each
-needs the maintainer's approval (CLAUDE.md). Each one goes into the library, the server,
+These added to the interfaces; the exact form is in
+[`INTERFACES.md`](INTERFACES.md) §7. Each one goes into the library, the server,
 the Python client and `USER_GUIDE.md` together.
 
 ### W1 Delete a lineage
@@ -160,17 +176,16 @@ the Python client and `USER_GUIDE.md` together.
 - Library: `Project::delete_lineage(id) -> Result<(), TyrosineError>`. Fails with
   `LineageBusy` if a `Lineage` has it open (any process).
 - Protocol: `Op::DeleteLineage { project, lineage } → Done`.
-- Commit protocol: take the lock, then rename `lineages/<id>` to `lineages/.deleted-<id>`.
-  The rename is the commit. Then remove that folder. Listing and opening ignore dot
-  folders, and leftovers are removed later, as stale temporary files are now. Then update
-  the manifest.
-- Forks copy their files, so they keep working after their source is deleted. Their
-  `forked_from` then names a lineage that no longer exists, and the GUI shows it as
+- Commit protocol: take the lock, then delete `lineage.msgpack`. That is the commit: a
+  folder without it is already not a lineage. Then delete the rest, and update the
+  manifest. (Renaming the folder instead would fail on Windows while the lock file in it
+  is open.) *Open* must check again that `lineage.msgpack` exists after taking the lock.
+- Forks copy their files, so they keep working after their source is deleted.
+- **Decided, D3:** a deleted lineage's ID may be used again, and no list of old IDs is
+  kept. To keep a fork's origin clear, every lineage stores the date it was created
+  (`created_at`; for a fork, the date of the fork). If the lineage that a fork names was
+  created *after* the fork, it is a different one, and the GUI shows the origin as
   "(deleted)".
-- **[decide] D3:** may a deleted lineage's ID be reused? IDs are claimed as "the next
-  free folder", so deleting the newest lineage would free its ID for the next one.
-  Recommended: **never reuse IDs**. Keep `.deleted-<id>` markers, or a counter in the
-  manifest, so that an old `forked_from` can never point at an unrelated lineage.
 
 ### W2 A new lineage from cherry-picked individuals
 
@@ -229,15 +244,18 @@ generation 0, and ancestry stops there.
   for fewer than 6 individuals per pick: a species keeps its champion unchanged only if it
   has more than `elitism_min_size` (5) members, so in smaller ones even the best network
   is replaced by mutated children.
-- **Automatic compatibility threshold. Decided, D8, with the range still to be tested.**
+- **Automatic compatibility threshold. Decided, D8, and the range measured (below).**
   With the default threshold (3.0), the founders' species can merge at once in generation
   1. For genomes of 20 or more connections the distance is divided by the genome's size,
   so two equally large genomes with *nothing* in common are only about 2.0 apart. The
   suggested configuration uses the smallest distance between any two picks, kept between
   1.0 and 3.0. The lower limit stops near-identical picks from splitting everything into
   tiny species; such picks may merge. This only chooses a value for an existing setting,
-  so no evolution rule changes. Before fixing the range, measure how long founders'
-  species stay apart with real picks.
+  so no evolution rule changes. Measured with 5 picks from lineages evolved for 15 to 120
+  generations, 6 times each: with the automatic value all 5 species were still there after
+  the first generation in every run, and 4.2 to 5.0 on average after five. With 3.0, only
+  1.5 to 3.0 survived the first generation when the picks were large. With 0.5 there were
+  about 100 tiny species.
 - **Suggested configuration.** The library computes these automatic values, so that every
   client gets the same ones: `LineageConfig::for_picks(&[Pick])`, and
   `Op::SuggestConfig { picks } → LineageConfig`. The GUI uses the result to fill in its
@@ -250,68 +268,6 @@ generation 0, and ancestry stops there.
 - Picked individuals get new IDs and `Parents::None`, like any generation-0 individual.
 - Golden hash: unchanged (it doesn't use this).
 
-#### Interface draft (for the maintainer's approval)
-
-Nothing here is in `INTERFACES.md` yet.
-
-```rust
-/// An evaluated individual to found a new lineage with, from any project.
-pub struct Pick<'a> {
-    pub source: &'a LineageHistory,
-    pub generation: u64,
-    pub individual: IndividualId,
-}
-
-impl LineageConfig {
-    /// Suggested settings: the smallest allowed inputs and outputs, and the population
-    /// size and compatibility threshold described above. Every
-    /// other NEAT setting is the default, and the seed is 0.
-    pub fn for_picks(picks: &[Pick<'_>]) -> Result<LineageConfig, TyrosineError>;
-}
-
-impl Project {
-    /// Create a lineage founded by `picks`, and open it. Its generation 0 is not
-    /// evaluated yet.
-    pub fn create_lineage_from(
-        &self,
-        config: LineageConfig,
-        picks: &[Pick<'_>],
-    ) -> Result<Lineage, TyrosineError>;
-}
-
-/// Where a founder came from. Founder `i` is individual `i` of generation 0.
-#[non_exhaustive]
-pub struct Founder {
-    pub project: String,        // the name of the project's folder
-    pub lineage: LineageId,
-    pub generation: u64,
-    pub individual: IndividualId,
-    pub fitness: f64,           // in its source; not comparable between founders
-}
-
-// LineageSummary gains: pub founders: Vec<Founder>   (empty for ordinary lineages)
-```
-
-- **Errors.** New: `PickShape { pick, num_inputs, num_outputs }`, code `pick_shape`, when
-  `config` has fewer inputs or outputs than a pick. Existing ones cover the rest:
-  `InvalidConfig` (no picks, or a population smaller than the number of picks),
-  `GenerationNotFound`, and `IndividualNotFound` (not in that generation).
-- **Protocol.** Two new operations; nothing existing changes, so the version stays 2:
-  - `SuggestConfig { picks } → Config(LineageConfig)`
-  - `CreateLineageFrom { project, config, picks } → LineageId`; opens the lineage
-
-  A pick is `{ project, lineage, generation, individual }`. Lineage summaries gain
-  `founders`.
-- **File.** `lineage.msgpack` gains an optional `founders`: for each founder, its
-  `Founder` fields and its renumbered genome. These files are written with
-  `format_version` 3, and ordinary lineages keep version 2. Otherwise an older Tyrosine
-  would ignore the unknown field and silently start from random networks; this way it
-  refuses with `UnsupportedFormat`.
-- **Commit protocol.** Creating is unchanged: `lineage.msgpack` is the one write that
-  counts. *Open* with no generation files builds generation 0 from `founders` and the
-  seed if there are founders, and from the seed alone if not.
-- **Forks** of a founded lineage copy `founders`, so the founder view works for them too.
-
 ### W3 The default configuration
 
 `Op::DefaultConfig → LineageConfig`, so the GUI's configuration form doesn't hard-code
@@ -319,12 +275,56 @@ fields that the library may change. Validation stays in the library: the GUI sen
 form, and shows the server's error if it is rejected. (The reader could take the fields
 from any `lineage.msgpack`, but a new project has none.)
 
-### W4 A Python client package
+### W4 Names and notes
 
-Move `tyrosine_client.py` into `clients/python/` next to the reader, with tests, and make
-the example use it. Creating a lineage opens it in that server session and holds its
-lock, so the GUI closes it at once (`CloseLineage`), and the user's program can then open
-it.
+Decided: every lineage can have a name ("fast walker") and notes, set from the GUI.
+
+- They go in a file of their own, `lineages/<id>/label.msgpack`. `lineage.msgpack` is then
+  still written only once, and changing a name needs no lock: it works while the lineage
+  is being evolved. If two programs change it at once, the last one wins.
+- Forks and cherry-picked lineages start without a name.
+
+### W5 Sharing
+
+The exact interface is in `INTERFACES.md` §7.5.
+
+- **One idea: a shared file always becomes a new lineage** whose generation 0 is what was
+  shared. This is W2 with the genomes coming from a file, so W5 is built after it, and
+  everything that works on a lineage works on an imported one.
+  - *An individual:* generation 0 is that individual at position 0, followed by mutated
+    copies, exactly like a cherry-picked lineage with one pick. The receiver can change
+    the population size.
+  - *A generation:* generation 0 is all its individuals at the same positions, in the same
+    species. The population size is fixed by the file.
+- **Decided, D10: a shared generation starts fresh.** The receiver's program
+  scores it first, and the records of when each species last improved start again. The
+  sender's fitness is shown for information only, as with founders (W2). If the records
+  were kept, a receiver whose program scores differently could see good species die out:
+  they could never beat a record from another scoring scale. The cost: it is not an exact
+  continuation of the sender's run. The seed is in the file, so every receiver with the
+  same scoring gets the same results as the others.
+- **Decided, D11: the file does not describe the task.** It holds only what Tyrosine needs.
+  What the inputs and outputs mean, and which program scores the networks, is for the
+  sender to tell the receiver.
+- **Decided, D12: include the sliders** (§1 item 9), as a small extra. The GUI computes the
+  network in Python; the last digits may differ from the library's, which does not matter
+  here.
+- **File:** kind `tyrosine.shared`, version 1, named fields: the genomes and species, the
+  configuration, and where it came from (lineage, generation, ID and
+  fitness, for display). It has no paths, no project name and nothing else about the
+  sender's computer.
+  An individual takes a few KB. One generation took 60 KB (2 inputs, 150 individuals,
+  generation 100) to 0.9 MB (24 inputs, 500 individuals, generation 200). The complete
+  history of the same lineages took 4 to 160 MB, which is why it is not included.
+- **Files from strangers are untrusted.** The library checks every genome as it does when
+  loading (`Genome::validate`), and before that refuses absurd sizes (a file that claims
+  4 billion inputs must not use up the memory). Importing always makes a new lineage and
+  never changes an existing one.
+- *Out of scope:* sharing a whole lineage with its history, a website or gallery of shared
+  networks, and starting the manager by double-clicking a file.
+
+Creating a lineage opens it in that server session and holds its lock, so the GUI closes
+it at once (`CloseLineage`), and the user's program can then open it.
 
 Dropped from the earlier draft because direct reading makes them unnecessary: a
 per-generation summaries request (the reader decodes summaries, and can skip the rest of
@@ -337,22 +337,22 @@ reader scans IDs, like `GenerationIds`).
 
 Each phase ends with something usable. Acceptance criteria follow each.
 
-1. **Reader and skeleton.** `tyrosine_files` with the CI cross-check (§2.1), and D1 if
-   (a). A GUI that opens a project folder and lists its lineages. *Acceptance:* the reader
-   decodes every file of a project made by `examples/xor.rs` and agrees with the server
-   on every generation; it refuses an unknown `format_version`; it runs on Linux, macOS
-   and Windows.
-2. **Generation table and species view** (§1 items 2–3). *Acceptance:* sorting by
+1. **Reader and skeleton. Done** (December 2026). The reader with its cross-check
+   (`tests/test_files.py`), and a window that lists projects and their lineages.
+   *Acceptance:* the reader agrees with the server on every lineage, generation and
+   genome of a project with XOR runs, forks, ties and stagnating species; it refuses an
+   unknown `format_version`; it runs on Linux, macOS and Windows (CI).
+2. **Generation table and species view. Done** (December 2026; §1 items 2–3). *Acceptance:* sorting by
    fitness matches `Generation::ranked`; every parent link lands on the right row; the
    species groups agree with the species records; elites are marked.
-3. **Individual page and overview** (§1 items 4–5). *Acceptance:* the drawn genome has
+3. **Individual page and overview. Done** (December 2026; §1 items 4–5 and 9). *Acceptance:* the drawn genome has
    exactly the enabled connections of the genome, disabled ones shown dimmed; the
    charts match the summaries; ancestry matches `LineageHistory::ancestry`.
-4. **Writes: W1, W3, W4, then management** (§1 item 6). *Acceptance:* a lineage created
+4. **Writes: W1, W3, W4, then management. Done** (December 2026; §1 item 6). *Acceptance:* a lineage created
    in the GUI can be opened and evolved by the user's program at once (the GUI does not
    keep it locked); deleting a lineage that is being evolved is refused with a clear
    message.
-5. **W2, then cherry-picking and the founder view** (§1 items 7–8). *Acceptance:*
+5. **W2, then cherry-picking and the founder view. Done** (December 2026; §1 items 7–8). *Acceptance:*
    - the same picks, config and seed give a bit-identical lineage, and generation 0's
      individuals `0..n` are the picks;
    - two picks from the same source still share their matching genes (same innovation
@@ -369,7 +369,17 @@ Each phase ends with something usable. Acceptance criteria follow each.
      species in generation 1;
    - the founder shares of each generation add up to the population size;
    - the new lineage is unaffected by deleting its sources.
-6. **Live view.** A lineage being evolved elsewhere refreshes as new generation files
+6. **W5: sharing. Done** (December 2026; §1 item 10). *Acceptance:*
+   - an individual and a generation shared from one Tyrosine folder can be imported into an
+     empty one and evolved there, both from the GUI and from code alone;
+   - the shared individual is at position 0 and gives bit-identical outputs; in a shared
+     generation every individual does, and the species are the same;
+   - importing the same file twice gives two lineages that evolve identically when they
+     are scored the same;
+   - damaged, oversized and newer-version files are refused with a clear message, and
+     leave nothing behind;
+   - no path or project name of the sender is in the file.
+7. **Live view. Done** (December 2026). A lineage being evolved elsewhere refreshes as new generation files
    appear (polling the folder). *Acceptance:* the overview grows while `examples/xor.rs`
    runs.
 
@@ -379,10 +389,7 @@ Each phase ends with something usable. Acceptance criteria follow each.
 
 - **Running evaluators from the GUI.** A project could register commands (for example
   `python my_eval.py --lineage {id}`) that the GUI starts and stops. Then "create, then
-  evolve" happens without leaving the GUI. Recommended for after phase 6.
-- **Names and notes for lineages.** IDs like `000007` are hard to tell apart. An optional
-  `name` and `notes` in `lineage.msgpack`, editable from the GUI through the server. This
-  is a file-format change.
+  evolve" happens without leaving the GUI. Recommended for after phase 7.
 - **Comparing two individuals.** A side-by-side gene alignment showing matching,
   disjoint and excess genes and their compatibility distance. Helpful for understanding
   speciation.

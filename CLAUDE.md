@@ -32,6 +32,11 @@ IPC server planned so other languages can use it.
   workspace); if you touch them or the public API, also run `cargo fmt --check` and
   `cargo clippy -- -D warnings` with `--manifest-path examples/<name>/Cargo.toml`. CI's
   `examples` job runs all three end to end.
+- A change to a file format in `src/persist.rs` must raise that kind's format version
+  (except a new optional field that older versions can safely ignore, in a file with named
+  fields) and update the Python reader, `tyrosine-manager/tyrosine_manager/files.py`. Its test
+  compares the two (`tyrosine-manager/README.md`); run it if you touch either, or
+  species allocation in `population.rs` and `selection.rs`.
 - The user-facing documentation is `docs/USER_GUIDE.md`. Keep it in step with any
   change users can see (API, settings, server options, protocol, files on disk).
 - Work directly on `master`. Commit only when the maintainer asks.

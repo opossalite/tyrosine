@@ -12,10 +12,10 @@ use std::time::Duration;
 use common::{
     Client, PROJECT, TestServer, assert_error, config, fitness_of, inputs, lineage_id, outputs,
 };
-use tyrosine::{Lineage, LineageHistory, Project};
+use tyrosine::{Lineage, LineageConfig, LineageHistory, Pick, Project};
 use tyrosine_server::protocol::{
-    ClientMessage, ErrorLayer, GenerationInfo, LineageRef, MAX_FRAME_BYTES, Op, PROTOCOL_VERSION,
-    Reply, ServerMessage, SummaryInfo, encode,
+    Bytes, ClientMessage, ErrorLayer, ErrorPayload, GenerationInfo, LineageRef, MAX_FRAME_BYTES,
+    Op, PROTOCOL_VERSION, PickRef, Reply, ServerMessage, SummaryInfo, encode,
 };
 
 use ErrorLayer::{Application, Protocol};
@@ -211,6 +211,184 @@ fn rmp_value_request(id: u64, op: &str) -> Vec<u8> {
     let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
     framed.extend(bytes);
     framed
+}
+
+/// Evolve the open lineage `n` times.
+fn evolve(client: &mut Client, config: &LineageConfig, n: u32) {
+    for step in 0..n {
+        let inputs = inputs(config, f64::from(step));
+        let (_, values) = outputs(client.call(Op::ActivateAll { inputs }));
+        let fitness = fitness_of(&values, config.num_outputs);
+        client.call(Op::Evolve { fitness }).unwrap();
+    }
+}
+
+fn current(client: &mut Client) -> GenerationInfo {
+    match client.call(Op::Current) {
+        Ok(Reply::Generation(info)) => info,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+fn config_reply(reply: Result<Reply, ErrorPayload>) -> LineageConfig {
+    match reply {
+        Ok(Reply::Config(config)) => config,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn founders_and_shared_files() {
+    let server = TestServer::start();
+    let mut client = server.client();
+    assert_eq!(
+        config_reply(client.call(Op::DefaultConfig)),
+        LineageConfig::new(1, 1)
+    );
+    let mut picks = Vec::new();
+    for (project, seed) in [("one", 1), ("two", 2)] {
+        lineage_id(client.call(Op::CreateLineage {
+            project: project.into(),
+            config: config(seed),
+        }));
+        evolve(&mut client, &config(seed), 4);
+        picks.push(PickRef {
+            project: project.into(),
+            lineage: "000001".into(),
+            generation: 3,
+            individual: 0,
+        });
+        let info = client.call(Op::Generation {
+            lineage: LineageRef::Open,
+            generation: 3,
+        });
+        if let Ok(Reply::Generation(info)) = info {
+            picks.last_mut().unwrap().individual = info.summary.unwrap().best_id;
+        }
+    }
+
+    // The same as with the library, which reads the same folders.
+    let library = |name: &str| Project::open(server.root.join("projects").join(name)).unwrap();
+    let histories = ["one", "two"].map(|p| library(p).inspect_lineage("000001").unwrap());
+    let library_picks: Vec<Pick<'_>> = histories
+        .iter()
+        .zip(&picks)
+        .map(|(source, p)| Pick {
+            source,
+            generation: 3,
+            individual: p.individual,
+        })
+        .collect();
+    let suggested = config_reply(client.call(Op::SuggestConfig {
+        picks: picks.clone(),
+    }));
+    assert_eq!(suggested, LineageConfig::for_picks(&library_picks).unwrap());
+    let id = lineage_id(client.call(Op::CreateLineageFrom {
+        project: "three".into(),
+        config: suggested.clone(),
+        picks: picks.clone(),
+    }));
+    assert_eq!(id, "000001");
+    let temporary = Project::temporary().unwrap();
+    let expected = temporary
+        .create_lineage_from(suggested.clone(), &library_picks)
+        .unwrap();
+    assert_eq!(current(&mut client), expected.current().info().into());
+    match client.call(Op::Info {
+        lineage: LineageRef::Open,
+    }) {
+        Ok(Reply::Lineage(info)) => assert_eq!(info.founders, expected.summary().unwrap().founders),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Sharing, and importing with and without other settings.
+    for individual in [None, Some(picks[0].individual)] {
+        let data = match client.call(Op::Share {
+            lineage: LineageRef::Saved {
+                project: "one".into(),
+                lineage: "000001".into(),
+            },
+            generation: 3,
+            individual,
+        }) {
+            Ok(Reply::Shared(data)) => data,
+            other => panic!("unexpected {other:?}"),
+        };
+        let expected = match individual {
+            None => histories[0].share_generation(3),
+            Some(id) => histories[0].share_individual(3, id),
+        };
+        assert_eq!(data.0, expected.unwrap());
+        let shared = config_reply(client.call(Op::SharedConfig { data: data.clone() }));
+        assert_eq!(shared, config(1));
+        for config in [None, Some(shared.population(60))] {
+            lineage_id(client.call(Op::Import {
+                project: "four".into(),
+                data: data.clone(),
+                config: config.clone(),
+            }));
+            let expected = match config {
+                None => temporary.import(&data.0),
+                Some(config) => temporary.import_with(&data.0, config),
+            };
+            assert_eq!(
+                current(&mut client),
+                expected.unwrap().current().info().into()
+            );
+        }
+    }
+
+    // Errors.
+    let mut small = suggested;
+    small.num_inputs = 1;
+    let from = |config: LineageConfig, picks: Vec<PickRef>| Op::CreateLineageFrom {
+        project: "three".into(),
+        config,
+        picks,
+    };
+    let result = client.call(from(small, picks.clone()));
+    assert_error(result, Application, "pick_shape");
+    picks[1].project = "missing".into();
+    let result = client.call(from(config(1), picks));
+    assert_error(result, Application, "project_not_found");
+    let result = client.call(Op::Import {
+        project: "four".into(),
+        data: Bytes(b"garbage".to_vec()),
+        config: None,
+    });
+    assert_error(result, Application, "corrupt");
+}
+
+#[test]
+fn labels_and_deleting() {
+    let server = TestServer::start();
+    let mut client = server.client();
+    let id = create_persistent(&mut client, 1);
+    let delete = || Op::DeleteLineage {
+        project: PROJECT.into(),
+        lineage: id.clone(),
+    };
+    let label = || Op::SetLabel {
+        project: PROJECT.into(),
+        lineage: id.clone(),
+        name: "a name".into(),
+        notes: "notes".into(),
+    };
+    let mut manager = server.client();
+    assert_eq!(manager.call(label()), Ok(Reply::Done));
+    match manager.call(Op::Info {
+        lineage: saved(&id),
+    }) {
+        Ok(Reply::Lineage(info)) => assert_eq!((&*info.name, &*info.notes), ("a name", "notes")),
+        other => panic!("unexpected {other:?}"),
+    }
+    // Open in the first session, so nobody can delete it.
+    assert_error(manager.call(delete()), Application, "lineage_busy");
+    assert_error(client.call(delete()), Application, "lineage_busy");
+    client.call(Op::CloseLineage).unwrap();
+    assert_eq!(manager.call(delete()), Ok(Reply::Done));
+    assert_error(manager.call(delete()), Application, "lineage_not_found");
+    assert_error(manager.call(label()), Application, "lineage_not_found");
 }
 
 #[test]

@@ -1,0 +1,25 @@
+[project]
+name = "tyrosine-manager"
+version = "0.1.0"
+description = "Browse, manage and share the NEAT lineages saved by Tyrosine."
+license = "MPL-2.0"
+requires-python = ">=3.11"
+# Also needs examples/python-server-client, which is not on PyPI. It is not listed here,
+# because pip would then look for that name there.
+dependencies = ["msgpack>=1.0", "PySide6-Essentials>=6.6"]
+
+[project.scripts]
+tyrosine-manager = "tyrosine_manager.app:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["tyrosine_manager"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint.isort]
+known-first-party = ["support"]

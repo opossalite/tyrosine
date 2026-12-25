@@ -30,6 +30,13 @@ pub(crate) fn update(storage: &dyn Storage, entry: v1::ManifestEntry) {
     let _ = storage.write_atomic(PATH, &persist::encode_named(persist::KIND_MANIFEST, &file));
 }
 
+/// Forget a deleted lineage. Failures are ignored, like in [`update`].
+pub(crate) fn remove(storage: &dyn Storage, id: &str) {
+    let mut file = read(storage).unwrap_or_else(|| rebuild(storage));
+    file.lineages.retain(|e| e.id != id);
+    let _ = storage.write_atomic(PATH, &persist::encode_named(persist::KIND_MANIFEST, &file));
+}
+
 /// The manifest, if it exists and is valid.
 pub(crate) fn read(storage: &dyn Storage) -> Option<v1::ManifestFile> {
     let bytes = storage.read(PATH).ok()??;

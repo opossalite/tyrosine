@@ -282,8 +282,63 @@ Inside a project:
   fitness function from that point. The original is not changed. Submitting the same
   fitness values as the original reproduces it exactly. The fork is opened and
   returned; `fork.forked_from()` says where it came from.
+- **Name**: `project.set_label("000001", "fast walker", "notes")?` gives a lineage a name
+  and notes for people to read. They are in its `summary()`, with the date it was created.
+- **Delete**: `project.delete_lineage("000001")?` deletes it for good, unless it is open.
 - A lineage can be open in only one place at a time. Opening it twice (in one program
   or two) gives the error `LineageBusy`. Reading it does not open it (below).
+
+#### Starting from evolved networks
+
+You can start a new lineage from individuals that you choose, of any lineages, also in
+different projects, and let them compete:
+
+```rust
+let walker = project.inspect_lineage("000001")?;
+let runner = other_project.inspect_lineage("000004")?;
+let picks = [
+    Pick { source: &walker, generation: 80, individual: 7116 },
+    Pick { source: &runner, generation: 12, individual: 562 },
+];
+let config = LineageConfig::for_picks(&picks)?.seed(7);     // suggested settings
+let mut lineage = project.create_lineage_from(config, &picks)?;
+```
+
+- Generation 0 is the picks, unchanged, with the IDs 0, 1, ..., and mutated copies of them
+  to fill the population. Each pick starts its own species. Nobody is scored yet: your
+  program scores them all in the same way, whatever their fitness was before.
+- The new lineage needs at least as many inputs and outputs as the largest pick
+  (`PickShape` otherwise). Input 1 must mean the same thing to every pick, and so on. A
+  smaller pick uses the first inputs and outputs; the others are not connected to it until
+  evolution connects them.
+- `for_picks` suggests 10 individuals per pick, but at least 150. You can choose any number
+  with room for every pick. With fewer than 6 per pick, even a good network can be lost in
+  the first generation.
+- `summary()?.founders` says where the picks came from. The lineages they came from are
+  not changed, and can be deleted.
+
+#### Sharing with other people
+
+An individual, or a whole generation, can be turned into one file that someone else starts
+a lineage from:
+
+```rust
+std::fs::write("walker.tyrosine", history.share_individual(80, 7116)?)?;  // or share_generation(80)
+
+// On the other computer:
+let mut lineage = project.import(&std::fs::read("walker.tyrosine")?)?;
+```
+
+- From an individual, generation 0 is that individual at position 0 and mutated copies of
+  it. From a generation, it is the same networks at the same positions, in the same
+  species. Nobody is scored yet, and the species' records start again.
+- The file has the settings and the seed too. So everybody who imports it and scores in the
+  same way gets the same evolution. To change them, start from
+  `LineageConfig::from_shared(&data)?` and use `import_with`.
+- **Tell people what the inputs and outputs mean.** That is not in the file. Neither is
+  anything about your computer, or the project's name.
+- A file is only data, and it is checked when it is imported. So you can import files from
+  people you don't know.
 
 ### 2.5 Looking at lineages
 
@@ -505,12 +560,16 @@ different inputs, use `activate_all(rows)` (one row per network) or
 What the client offers:
 
 - `Client`: `projects()`, `project(name)`, `temporary_lineage(...)` (deleted when the
-  connection closes).
+  connection closes), `default_config()`, `suggest_config(picks)`, `shared_config(data)`.
 - `Project`: `lineages()`, `create_lineage(...)`, `lineage(id)` (open it),
-  `inspect_lineage(id)` (read only).
+  `inspect_lineage(id)` (read only), `set_label(id, name, notes)`, `delete_lineage(id)`,
+  `create_lineage_from(picks, config=None)` and `import_shared(data, config=None)`
+  ([section 2.4](#24-projects-saving-continuing-and-forking-lineages) explains the last
+  two). A pick is `(project name, lineage ID, generation, individual ID)`.
 - `Lineage` (open) and `LineageHistory` (read only) both have `info()`,
   `num_evaluated()`, `generation(n)`, `ancestry(id, generations_back=None)`,
-  `descendants(id)` and `fork_from(n)` (which opens the fork). A `Lineage` also has
+  `descendants(id)`, `share_generation(n)`, `share_individual(n, id)` (both return the
+  `bytes` of a file) and `fork_from(n)` (which opens the fork). A `Lineage` also has
   `current()`, `activate`, `activate_all`, `evolve`, `evolve_with` and `close()`.
 - `Generation`: `number`, `summary`, `individuals`, `species`, `best()`, `ranked()`,
   `champions(count)` (as in Rust; `None` for the current generation), and `g[i]`,
@@ -595,6 +654,10 @@ location ([section 3.2](#32-start-it)). Temporary projects are in the system's t
 folder and are deleted when done. Nothing is saved anywhere else. The library and the
 server use the same format, so a lineage made with one can be opened with the other.
 
+To browse and manage lineages in a window, use
+[`tyrosine-manager`](../tyrosine-manager/README.md): it shows networks and their families,
+and can create, name, fork, delete, mix and share lineages.
+
 ```text
 <root>/                               only for named projects
 └── projects/
@@ -607,6 +670,7 @@ server use the same format, so a lineage made with one can be opened with the ot
 └── lineages/
     ├── 000001/                       one folder per lineage, named by its ID
     │   ├── lineage.msgpack           its settings, seed and origin (written once)
+    │   ├── label.msgpack             its name and notes, if it has any
     │   ├── lineage.lock              marks the lineage as open (empty file)
     │   └── generations/
     │       ├── generation-000000.msgpack   generation 0 with its fitness values
@@ -634,9 +698,11 @@ server use the same format, so a lineage made with one can be opened with the ot
 - **Back up or copy a lineage**: copy its whole folder (`lineages/000001/`), ideally
   while no program has it open. Put it under `lineages/` of any project to use it
   there; it keeps its ID, so make sure that ID is not already taken.
-- **Delete a lineage**: delete its whole folder while no program has it open. Its ID is
-  then free (IDs continue from the highest one present). Forks of it keep working: they
-  have their own copy of the history they share.
+- **Delete a lineage**: with `delete_lineage` (Rust, Python), `DeleteLineage` (the server)
+  or the manager, which refuse while a program has it open. Or delete its whole folder,
+  while no program has it open. Its ID is then free (IDs continue from the highest one
+  present), so a later lineage can get the same one. Forks of it keep working: they have
+  their own copy of the history they share. So do lineages made from its individuals.
 - **Move, copy or rename a project**: move the whole project folder while nothing uses
   it, and open it at its new path. A named project's name is its folder's name.
 - **Delete a project**: delete its whole folder while nothing uses it.
@@ -718,7 +784,14 @@ it, even while another session evolves it).
 | `CreateTemporaryLineage` | `config` | `{"LineageId": id}`; opens it. Deleted when the connection closes. |
 | `OpenLineage` | `project`, `lineage` (an ID) | `"Done"`; opens it |
 | `ForkLineage` | `source` (`"Open"` or `{"Saved": ...}`), `generation` | `{"LineageId": new id}`; opens the fork, in the source's project |
+| `CreateLineageFrom` | `project`, `config`, `picks` | `{"LineageId": id}`; opens it |
+| `Import` | `project`, `data` (the bytes of a shared file), `config` (`null` for the one in the file) | `{"LineageId": id}`; opens it |
 | `CloseLineage` | none | `"Done"` |
+| `DeleteLineage` | `project`, `lineage` (an ID) | `"Done"` |
+| `SetLabel` | `project`, `lineage` (an ID), `name`, `notes` | `"Done"` |
+| `DefaultConfig` | none | `{"Config": config}`, for 1 input and 1 output |
+| `SuggestConfig` | `picks` | `{"Config": config}` for `CreateLineageFrom` |
+| `SharedConfig` | `data` | `{"Config": config}`, the one in a shared file |
 | `Current` | none | `{"Generation": generation}`, the current one (not evaluated) |
 | `Activate` | `position`, `inputs`: `num_inputs` values | `{"Outputs": {"rows": 1, "values"}}` |
 | `ActivateAll` | `inputs`: flat, `population_size × num_inputs` | `{"Outputs": {"rows", "values"}}` |
@@ -728,22 +801,29 @@ it, even while another session evolves it).
 | `Genome` | `lineage`, `generation`, `position` | `{"Genome": {"nodes", "connections"}}` |
 | `Ancestry` | `lineage`, `individual` (an ID), `generations_back` (`null` for all) | `{"Ancestry": ancestry}` |
 | `Descendants` | `lineage`, `individual` | `{"Descendants": [id, ...]}` |
+| `Share` | `lineage`, `generation`, `individual` (`null` for all of them) | `{"Shared": bytes}`, the contents of a file |
 
-Opening a lineage (any of the four operations that do) closes the one that was open.
+Opening a lineage (any of the six operations that do) closes the one that was open.
 `Current`, `Activate`, `ActivateAll`, `Evolve` and anything with `"Open"` need an open
 lineage (`no_open_lineage` otherwise). `Genome` accepts the current generation's number
 for `"Open"`, to look at a network before it is evaluated.
 
 A `project` is a project's name (1 to 64 ASCII letters, digits, `-` or `_`).
-`CreateLineage` and `OpenLineage` create the project if there is none; the operations
-that read never create anything (`project_not_found`).
+`CreateLineage`, `CreateLineageFrom`, `Import` and `OpenLineage` create the project if there
+is none; the other operations never do (`project_not_found`).
+
+A pick, for `CreateLineageFrom` and `SuggestConfig`, is a map with `project`, `lineage`,
+`generation` and `individual` (an ID). Send `data` as MessagePack `bin`; a list of numbers
+works too.
+[Section 2.4](#24-projects-saving-continuing-and-forking-lineages) explains what these
+operations do.
 
 Inputs and outputs are flat and row-major: row `i` is the individual at position `i`.
 `Outputs.values` has `rows × num_outputs` numbers. Networks are never sent: activation
 always happens on the server, so results are the same whatever language the client is
 written in.
 
-The `config` of `CreateLineage` and `CreateTemporaryLineage` is a map with
+A `config` is a map with
 `num_inputs`, `num_outputs`, `population_size`, `seed` and `neat`; `neat` is a map of
 NEAT settings by name (as in [section 2.3](#23-settings)), and may be empty to use every
 default.
@@ -752,7 +832,10 @@ The shapes inside replies use these field names:
 
 - Lineage summary: `id`, `config`, `num_evaluated` (also the current generation's
   number), `forked_from` (`null` or `{"lineage", "generation"}`), `best_fitness` and
-  `best_species` (of the newest evaluated generation; `null` before the first).
+  `best_species` (of the newest evaluated generation; `null` before the first),
+  `created_at` (seconds since 1970, UTC; `null` if not known), `name`, `notes`, and
+  `founders`: a list of `{"project", "lineage", "generation", "individual", "fitness"}`,
+  empty unless the lineage was started from evolved individuals.
 - Summary: `generation`, `best_fitness`, `mean_fitness`, `num_species`,
   `best_species`, `best_id`, `best_position` (as in [section 2.2](#22-a-first-lineage)).
 - Generation: `number`, `summary` (a summary, or `null` for the current generation),
@@ -787,6 +870,7 @@ An error is `{"layer", "code", "message"}`. Match on `code`; `message` is for pe
 | `reply_too_large` | Protocol | The reply would exceed 256 MiB; ask for less. |
 | `no_open_lineage` | Protocol | The operation needs an open lineage. |
 | `invalid_config` | Application | A setting is out of range or unknown. |
+| `pick_shape` | Application | A new lineage has fewer inputs or outputs than an individual it should start from. |
 | `input_length` | Application | An input row has the wrong length. |
 | `batch_length` | Application | The number of rows does not match. |
 | `fitness_length` | Application | Not one fitness value per individual. |
@@ -798,8 +882,8 @@ An error is `{"layer", "code", "message"}`. Match on `code`; `message` is for pe
 | `lineage_busy` | Application | The lineage is open elsewhere. |
 | `generation_not_found` | Application | That generation is not evaluated yet. |
 | `individual_not_found` | Application | No individual with that ID in an evaluated generation. |
-| `corrupt` | Application | A saved file is damaged. |
-| `unsupported_format` | Application | A saved file is from a newer Tyrosine. |
+| `corrupt` | Application | A saved or shared file is damaged. |
+| `unsupported_format` | Application | A saved or shared file is from a newer Tyrosine. |
 | `unsupported_activation` | Application | The lineage was evolved by an older Tyrosine with another activation function than `tanh`, so it cannot be opened. It is still listed. |
 | `persistence` | Application | Saving or reading failed (disk full, permissions). See below. |
 

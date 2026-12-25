@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::founders::Founder;
 use crate::generation::GenerationSummary;
 use crate::genome::{Genome, Innovation, NodeId, NodeKind};
 use crate::lineage::{ForkOrigin, LineageConfig, LineageId};
@@ -33,6 +34,19 @@ pub struct LineageSummary {
     /// The best species of the newest evaluated generation (see
     /// [`GenerationSummary::best_species`]); `None` before the first `evolve`.
     pub best_species: Option<SpeciesId>,
+    /// When the lineage was created or forked, in seconds since 1970 (UTC). `None` for
+    /// lineages from before Tyrosine kept it. Lineage IDs can be used again after a
+    /// lineage is deleted: if a fork is older than the lineage it names in
+    /// `forked_from`, it was forked from an earlier one with the same ID.
+    pub created_at: Option<u64>,
+    /// The name given with [`Project::set_label`](crate::Project::set_label), or empty.
+    pub name: String,
+    /// The notes given with [`Project::set_label`](crate::Project::set_label), or empty.
+    pub notes: String,
+    /// The individuals generation 0 was made from (see
+    /// [`Project::create_lineage_from`](crate::Project::create_lineage_from)). Empty if
+    /// it was made from random networks.
+    pub founders: Vec<Founder>,
 }
 
 /// One individual of a generation, as plain data.

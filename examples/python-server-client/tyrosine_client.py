@@ -101,6 +101,18 @@ class Client:
         nothing: the project is created with its first lineage."""
         return Project(self, name)
 
+    def default_config(self):
+        """A configuration with every setting at its default, for 1 input and 1 output."""
+        return self.call("DefaultConfig")["Config"]
+
+    def suggest_config(self, picks):
+        """Suggested settings for `Project.create_lineage_from`."""
+        return self.call({"SuggestConfig": {"picks": _picks(picks)}})["Config"]
+
+    def shared_config(self, data):
+        """The settings in a shared file, to change and give to `Project.import_shared`."""
+        return self.call({"SharedConfig": {"data": data}})["Config"]
+
     def temporary_lineage(self, num_inputs, num_outputs, population=150, seed=0, neat=None):
         """Create a lineage that is deleted when this connection closes, and open it."""
         config = _config(num_inputs, num_outputs, population, seed, neat)
@@ -150,7 +162,7 @@ class Project:
 
     def lineages(self):
         """A summary of every lineage: id, config, num_evaluated, forked_from,
-        best_fitness, best_species. Raises `project_not_found` if there is none yet."""
+        best_fitness, best_species, created_at, name, notes, founders. Raises `project_not_found` if there is none yet."""
         return self._client.call({"ListLineages": {"project": self.name}})["Lineages"]
 
     def create_lineage(self, num_inputs, num_outputs, population=150, seed=0, neat=None):
@@ -159,6 +171,32 @@ class Project:
         config = _config(num_inputs, num_outputs, population, seed, neat)
         reply = self._client.call({"CreateLineage": {"project": self.name, "config": config}})
         return self._client._opened(Lineage(self._client, self.name, reply["LineageId"]))
+
+    def create_lineage_from(self, picks, config=None):
+        """Create a lineage that starts from evolved individuals, and open it. Each pick is
+        `(project name, lineage id, generation, individual id)`; they can come from any
+        project. `config` is a complete configuration; without it,
+        `Client.suggest_config(picks)` is used."""
+        config = config or self._client.suggest_config(picks)
+        reply = self._client.call({"CreateLineageFrom": {
+            "project": self.name, "config": config, "picks": _picks(picks)}})
+        return self._client._opened(Lineage(self._client, self.name, reply["LineageId"]))
+
+    def import_shared(self, data, config=None):
+        """Create a lineage from the contents of a shared file (`bytes`), and open it.
+        `config` replaces the settings in the file; see `Client.shared_config`."""
+        reply = self._client.call({"Import": {
+            "project": self.name, "data": data, "config": config}})
+        return self._client._opened(Lineage(self._client, self.name, reply["LineageId"]))
+
+    def delete_lineage(self, lineage_id):
+        """Delete a lineage for good. Fails with `lineage_busy` if it is open anywhere."""
+        self._client.call({"DeleteLineage": {"project": self.name, "lineage": lineage_id}})
+
+    def set_label(self, lineage_id, name="", notes=""):
+        """Set the name and notes of a lineage."""
+        self._client.call({"SetLabel": {
+            "project": self.name, "lineage": lineage_id, "name": name, "notes": notes}})
 
     def lineage(self, lineage_id):
         """Open a saved lineage to continue it. Fails with `lineage_busy` if another
@@ -203,6 +241,20 @@ class _Reading:
         """The IDs of an individual's descendants, in order of first appearance."""
         op = {"Descendants": {"lineage": self._ref(), "individual": individual_id}}
         return self._client.call(op)["Descendants"]
+
+    def share_generation(self, generation):
+        """An evaluated generation as the contents of a file (`bytes`) to give to someone
+        else, who uses `Project.import_shared`."""
+        return self._share(generation, None)
+
+    def share_individual(self, generation, individual_id):
+        """The same for one individual of an evaluated generation."""
+        return self._share(generation, individual_id)
+
+    def _share(self, generation, individual_id):
+        op = {"Share": {"lineage": self._ref(), "generation": generation,
+                        "individual": individual_id}}
+        return self._client.call(op)["Shared"]
 
     def fork_from(self, generation):
         """A new lineage whose first generations are copies of 0..=`generation` of this
@@ -368,6 +420,10 @@ def _rows(reply):
     rows, values = outputs["rows"], outputs["values"]
     width = len(values) // rows if rows else 0
     return [values[i * width:(i + 1) * width] for i in range(rows)]
+
+
+def _picks(picks):
+    return [dict(zip(("project", "lineage", "generation", "individual"), p)) for p in picks]
 
 
 def _config(num_inputs, num_outputs, population, seed, neat):
