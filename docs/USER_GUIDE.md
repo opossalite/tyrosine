@@ -88,11 +88,11 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-tyrosine = "0.10"
+tyrosine = "0.11"
 ```
 
 Optional: the `parallel` feature activates large populations on all CPU cores
-(`tyrosine = { version = "0.10", features = ["parallel"] }`). It gives exactly the same
+(`tyrosine = { version = "0.11", features = ["parallel"] }`). It gives exactly the same
 results. It helps from a few hundred individuals or larger networks on; for small ones
 it is slower.
 
@@ -455,7 +455,7 @@ It prints where it keeps projects and where it listens, then waits for programs 
 connect:
 
 ```text
-tyrosine-server 0.10.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
+tyrosine-server 0.11.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
 ```
 
 Clients work in **projects**, named folders of lineages (see [section 2.4](#24-projects-saving-continuing-and-forking-lineages)).
@@ -757,7 +757,7 @@ The first message must be:
 {"Hello": {"protocol_version": 2, "client_name": "my-client"}}
 ```
 
-The server answers `{"Welcome": {"protocol_version": 2, "server_version": "0.10.0"}}`,
+The server answers `{"Welcome": {"protocol_version": 2, "server_version": "0.11.0"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
 ### 5.4 Requests

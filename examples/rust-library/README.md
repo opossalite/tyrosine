@@ -22,4 +22,4 @@ cargo run --release -- fork 000001 20    # a new lineage from generation 20 of 0
   draws it.
 
 To use this as the start of your own project, copy the folder and change the dependency
-in `Cargo.toml` to `tyrosine = "0.10"`.
+in `Cargo.toml` to `tyrosine = "0.11"`.
