@@ -755,6 +755,22 @@ change):
   a project's files directly and makes changes through the server, in
   `tyrosine-manager/`. Scheduled before G1. Done (December 2026): the design is in
   [`GUI_ROADMAP.md`](GUI_ROADMAP.md).
+- **G3 Investigate HyperNEAT.** Research only: decide whether it is a good addition to
+  Tyrosine; nothing is committed to yet. HyperNEAT uses NEAT to evolve a small network (a
+  *connective CPPN*) that takes the coordinates of two nodes and returns the weight between
+  them, so large networks with regular, geometric structure come from a small genome.
+  - Original paper: J. Gauci & K. O. Stanley, *Generating Large-Scale Neural Networks
+    Through Discovering Geometric Regularities*, GECCO 2007.
+    <https://gpbib.pmacs.upenn.edu/gecco2007/docs/p997.pdf>
+  - Extended journal version: K. O. Stanley, D. B. D'Ambrosio & J. Gauci, *A
+    Hypercube-Based Encoding for Evolving Large-Scale Neural Networks*, Artificial Life
+    15(2), 185–212, 2009. <https://doi.org/10.1162/artl.2009.15.2.15202>
+
+  Questions to answer: which tasks of our users would benefit; whether it belongs in the
+  core library or in a layer on top of it; how to support CPPNs, which mix several
+  activation functions while Tyrosine uses only tanh; how users would describe the node
+  layout (the *substrate*); and what it would change in the file formats, the server
+  protocol and determinism. Outcome: a written recommendation to implement it or not.
 
 ---
 
