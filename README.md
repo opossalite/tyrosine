@@ -1,4 +1,6 @@
 # Tyrosine
+[![CI](https://github.com/opossalite/tyrosine/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/opossalite/tyrosine/actions/workflows/ci.yml)
+
 ![Tyrosine Mascot](https://raw.githubusercontent.com/opossalite/tyrosine/master/assets/mascot.png)
 Mascot by [@Nauxe](https://github.com/nauxe)
 
