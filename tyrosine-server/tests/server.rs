@@ -12,7 +12,7 @@ use std::time::Duration;
 use common::{
     Client, PROJECT, TestServer, assert_error, config, fitness_of, inputs, lineage_id, outputs,
 };
-use tyrosine::{Lineage, LineageConfig, LineageHistory, Pick, Project};
+use tyrosine::{Lineage, LineageConfig, LineageHistory, LineageSummary, Pick, Project};
 use tyrosine_server::protocol::{
     Bytes, ClientMessage, ErrorLayer, ErrorPayload, GenerationInfo, LineageRef, MAX_FRAME_BYTES,
     Op, PROTOCOL_VERSION, PickRef, Reply, ServerMessage, SummaryInfo, encode,
@@ -69,6 +69,29 @@ fn assert_same_current(client: &mut Client, direct: &Lineage) {
         client.call(Op::Current),
         Ok(Reply::Generation(direct.current().info().into()))
     );
+}
+
+/// Compare a summary from the server with that of a lineage made directly.
+///
+/// The two lineages were created one after the other, so the clock may have moved on in
+/// between: their creation times only have to be close. Everything else must be equal.
+fn assert_same_summary(from_server: &LineageSummary, direct: &Lineage) {
+    let mut expected = direct.summary().unwrap();
+    let server_time = from_server.created_at.unwrap();
+    let direct_time = expected.created_at.unwrap();
+    assert!(
+        server_time.abs_diff(direct_time) < 60,
+        "created at {server_time} and {direct_time}"
+    );
+    expected.created_at = from_server.created_at;
+    assert_eq!(from_server, &expected);
+}
+
+fn assert_same_info(client: &mut Client, lineage: LineageRef, direct: &Lineage) {
+    match client.call(Op::Info { lineage }) {
+        Ok(Reply::Lineage(summary)) => assert_same_summary(&summary, direct),
+        other => panic!("{other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------------
@@ -659,12 +682,7 @@ fn close_and_open_match_the_library() {
     assert_same_current(&mut client, &direct);
     evolve_both(&mut client, &mut direct, 9.0);
     assert_same_current(&mut client, &direct);
-    assert_eq!(
-        client.call(Op::Info {
-            lineage: LineageRef::Open
-        }),
-        Ok(Reply::Lineage(direct.summary().unwrap()))
-    );
+    assert_same_info(&mut client, LineageRef::Open, &direct);
 }
 
 #[test]
@@ -685,12 +703,7 @@ fn fork_matches_the_library() {
     let direct_fork = direct.fork_from(2).unwrap();
     assert_eq!(&fork_id, direct_fork.id());
     assert_same_current(&mut client, &direct_fork);
-    assert_eq!(
-        client.call(Op::Info {
-            lineage: LineageRef::Open
-        }),
-        Ok(Reply::Lineage(direct_fork.summary().unwrap()))
-    );
+    assert_same_info(&mut client, LineageRef::Open, &direct_fork);
     let origin = direct_fork.forked_from().unwrap();
     assert_eq!((&origin.lineage, origin.generation), (&id, 2));
 
@@ -723,7 +736,10 @@ fn the_read_operations_match_the_library() {
     match client.call(Op::ListLineages {
         project: PROJECT.into(),
     }) {
-        Ok(Reply::Lineages(list)) => assert_eq!(list, vec![direct.summary().unwrap()]),
+        Ok(Reply::Lineages(list)) => {
+            assert_eq!(list.len(), 1);
+            assert_same_summary(&list[0], &direct);
+        }
         other => panic!("{other:?}"),
     }
 
@@ -784,12 +800,7 @@ fn the_read_operations_match_the_library() {
     }
     // Reading as saved works while the lineage is closed too.
     assert_eq!(client.call(Op::CloseLineage), Ok(Reply::Done));
-    assert_eq!(
-        client.call(Op::Info {
-            lineage: saved(&id)
-        }),
-        Ok(Reply::Lineage(direct.summary().unwrap()))
-    );
+    assert_same_info(&mut client, saved(&id), &direct);
 }
 
 #[test]
@@ -1128,12 +1139,7 @@ fn a_client_that_drops_mid_lineage_leaves_a_lineage_that_can_be_continued() {
     assert_same_current(&mut second, &direct);
     // Everything the dropped session evaluated is there, and the lineage continues
     // identically.
-    assert_eq!(
-        second.call(Op::Info {
-            lineage: LineageRef::Open
-        }),
-        Ok(Reply::Lineage(direct.summary().unwrap()))
-    );
+    assert_same_info(&mut second, LineageRef::Open, &direct);
     evolve_both(&mut second, &mut direct, 7.0);
     assert_same_current(&mut second, &direct);
 }

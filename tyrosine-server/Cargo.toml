@@ -1,6 +1,6 @@
 [package]
 name = "tyrosine-server"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Terrior"]
@@ -16,7 +16,7 @@ readme = "../README.md"
 all-features = true
 
 [dependencies]
-tyrosine = { path = "../tyrosine", version = "0.11.0" }
+tyrosine = { path = "../tyrosine", version = "0.11.1" }
 serde = { version = "1", features = ["derive"] }
 rmp-serde = "1"
 interprocess = "2.4"

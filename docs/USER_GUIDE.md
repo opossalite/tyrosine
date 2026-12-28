@@ -455,7 +455,7 @@ It prints where it keeps projects and where it listens, then waits for programs 
 connect:
 
 ```text
-tyrosine-server 0.11.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
+tyrosine-server 0.11.1 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
 ```
 
 Clients work in **projects**, named folders of lineages (see [section 2.4](#24-projects-saving-continuing-and-forking-lineages)).
@@ -757,7 +757,7 @@ The first message must be:
 {"Hello": {"protocol_version": 2, "client_name": "my-client"}}
 ```
 
-The server answers `{"Welcome": {"protocol_version": 2, "server_version": "0.11.0"}}`,
+The server answers `{"Welcome": {"protocol_version": 2, "server_version": "0.11.1"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
 ### 5.4 Requests
