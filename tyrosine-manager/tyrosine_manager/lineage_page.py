@@ -250,8 +250,7 @@ class LineagePage(QWidget):
         pick.clicked.connect(self.picked)
         share = QPushButton("Share")
         menu = QMenu(share)
-        self.share_individual = menu.addAction("Selected individual…",
-                                               lambda: self.shared.emit(False))
+        menu.addAction("Selected individual…", lambda: self.shared.emit(False))
         menu.addAction("Whole generation…", lambda: self.shared.emit(True))
         share.setMenu(menu)
         fork = QPushButton("Fork…")

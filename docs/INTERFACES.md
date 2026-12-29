@@ -58,7 +58,7 @@ After Phase 9 the crate's public items are exactly:
 `IndividualView`, `GenerationInfo`, `GenomeView`, `NodeView`, `ConnectionView`,
 `Ancestry`, `Ancestor`, `AncestorRef`, `Parents`, `IndividualId`, `SpeciesId`,
 `Network`, `NodeId`, `NodeKind`, `Innovation`, `NeatConfig`,
-`InitialConnectivity`, `TyrosineError`, and since §7 `Pick` and `Founder`.
+`InitialConnectivity`, `TyrosineError`, and since §7 `Founder`.
 
 All plain-data types (`LineageConfig`, `LineageSummary`, `ForkOrigin`,
 `GenerationSummary`, `SpeciesView`, `IndividualView`, `GenerationInfo`, the genome views,
@@ -120,9 +120,8 @@ pub struct ForkOrigin {
 }
 ```
 
-`lineages()` must report what is on disk. It may take `best_fitness` and `best_species`
-from the manifest (§3.3) only when the manifest entry's `num_evaluated` matches the
-generation files it lists; otherwise it reads the newest generation file's summary.
+`lineages()` reports what is on disk: `best_fitness` and `best_species` come from the newest
+generation file's summary.
 
 ### 2.3 `LineageConfig`
 
@@ -141,10 +140,11 @@ impl LineageConfig {
     pub fn population(self, n: usize) -> LineageConfig;
     pub fn seed(self, seed: u64) -> LineageConfig;
     pub fn neat(self, neat: NeatConfig) -> LineageConfig;
-    pub fn from_toml_str(text: &str) -> Result<LineageConfig, TyrosineError>;
-    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<LineageConfig, TyrosineError>;
 }
 ```
+
+The TOML readers (`from_toml_str`, `from_toml_file`) were removed in December 2026 with the
+maintainer's approval, to have fewer dependencies.
 
 ### 2.4 `Lineage` and `LineageHistory`
 
@@ -193,6 +193,8 @@ impl Lineage {
     /// then `evolve`.
     pub fn evolve_with(&mut self, score: impl FnMut(&Network) -> f64)
         -> Result<GenerationSummary, TyrosineError>;
+    pub fn evolve_with_parallel(&mut self, score: impl Fn(&Network) -> f64 + Sync)
+        -> Result<GenerationSummary, TyrosineError>;
 }
 ```
 
@@ -202,8 +204,10 @@ impl Lineage {
 - `evolve` errors leave the lineage exactly as it was (no `committed` flag, §3.2).
 - `Lineage::generation(num_evaluated - 1)` may be served from memory (the generation just
   evaluated); that is an implementation choice and gives the same result as reading it.
-- With the `parallel` feature, `activate_all*` and `evolve_with`'s activation may run in
-  parallel; `score` is still called in position order on one thread.
+- `evolve_with` always calls `score` in position order on one thread.
+  `activate_all*` runs on several threads, and `evolve_with_parallel` calls `score` on
+  several threads, in no particular order. (Since 0.12.0, at the maintainer's request;
+  before, `activate_all*` did so only with a `parallel` feature, which is gone.)
 
 ### 2.5 `Generation` and `Individual`
 
@@ -381,7 +385,6 @@ impl Network {
     /// The same two with an InputLength / BatchLength error instead of a panic.
     pub fn try_activate(&self, inputs: &[f64]) -> Result<Vec<f64>, TyrosineError>;
     pub fn try_activate_into(&self, inputs: &[f64], outputs: &mut [f64]) -> Result<(), TyrosineError>;
-    pub fn to_dot(&self) -> String;
 }
 ```
 
@@ -400,8 +403,6 @@ Changes to `TyrosineError` (codes in brackets):
 - `Persistence { path, message }`: the `committed` field is removed. A persistence error
   always means nothing changed.
 - Removed: `RunFinalized` (`run_finalized`), `ProjectExists` (`project_exists`).
-- New: `UnsupportedActivation { id, activation }` (`unsupported_activation`): the lineage
-  was evolved with another activation function than `tanh` (§3.1).
 
 The exhaustive code test in `error.rs` stays.
 
@@ -412,18 +413,15 @@ The exhaustive code test in `error.rs` stays.
 ### 3.1 Layout
 
 ```text
-<project>/manifest.msgpack                                    cache, rebuildable
 <project>/lineages/<id>/lineage.msgpack                       static metadata and configuration
-<project>/lineages/<id>/label.msgpack                         name and notes, if set (§7.2)
 <project>/lineages/<id>/lineage.lock                          held while a Lineage is open
 <project>/lineages/<id>/generations/generation-NNNNNN.msgpack evaluated generations
 ```
 
-There is **no working file**. File kinds are `tyrosine.lineage`, `tyrosine.generation`
-and `tyrosine.manifest`. The format version is 2 for `tyrosine.lineage` (below) and 1 for
-the others; a lineage with founders has version 3 (§7.3). Encoding is
-unchanged: `lineage.msgpack` and the manifest use named fields, generation files are
-positional.
+There is **no working file**. File kinds are `tyrosine.lineage` and
+`tyrosine.generation`. The format version is 2 for `tyrosine.lineage` (below) and 1 for
+the other; a lineage with founders has version 3 (§7.3). Encoding is
+unchanged: `lineage.msgpack` uses named fields, generation files are positional.
 
 - `lineage.msgpack` is the old `RunFile` with `run_id` → `lineage_id` and
   `forked_from: Option<{ lineage, generation }>`, where `generation` is the last copied
@@ -433,8 +431,7 @@ positional.
   node applies `tanh`; it is not a setting. Version 1 of `lineage.msgpack` had it as
   `config.activation`. Version 2 has the same layout without that field; the version
   changed so that an older Tyrosine refuses the file instead of assuming its own default.
-  A version 1 lineage opens (to evolve or to read) only if its `activation` is `Tanh`;
-  otherwise `UnsupportedActivation`. `Project::lineages` still lists it.
+  Version 1 is no longer read (`Corrupt`), since 0.12.0.
 
 ### 3.2 Commit protocol
 
@@ -454,35 +451,26 @@ stored: it is always computed.**
 - **fork_from(n)**: claim a new id, take its lock, copy generation files `0..=n`, then
   write `lineage.msgpack` (the commit). Until then the folder is not a lineage and is
   invisible. The current generation is computed as in *open*.
-- **The manifest** is updated after each commit, best effort, and never causes an error.
+- **Other programs** may create, fork and delete lineages in the same way, with the same
+  lock (§3.4). `tyrosine-manager` does.
 
 A crash at any point leaves either the old state or the committed one; reopening needs
 no repair beyond removing temporary files.
 
 ### 3.3 Manifest
 
-```rust
-struct ManifestEntry {
-    id: String,
-    num_evaluated: u64,
-    best_fitness: Option<f64>,
-    best_species: Option<u64>,
-}
-```
+Removed in 0.12.0: `manifest.msgpack` was a cache of what the generation files say. An old one
+is ignored.
 
-Sorted by id, rebuilt from `lineages/` whenever missing or unreadable. The `finalized`
-and `latest_generation` fields are gone.
-
-### 3.4 Locking and TOML
+### 3.4 Locking
 
 Unchanged from Phase 6: an exclusive OS file lock on `lineage.lock` for as long as a
 `Lineage` lives (`LineageBusy` if held); `LineageHistory` and `Project::lineages` never
-lock. `LineageConfig::from_toml_*`: missing fields take their defaults, unknown fields
-are an error.
+lock.
 
 ---
 
-## 4. Server protocol (version 2)
+## 4. Server protocol (version 3)
 
 ### 4.1 Unchanged
 
@@ -501,7 +489,7 @@ are an error.
 ### 4.2 Messages
 
 ```rust
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3; // 2 until 0.12.0
 
 pub enum ClientMessage {
     Hello { protocol_version: u32, client_name: String },
@@ -598,7 +586,7 @@ Notes:
   deleted. A second session opening the same lineage gets `lineage_busy`.
 - New protocol error code: `no_open_lineage` (was `no_open_run`).
 - `CreateLineage` and `CreateTemporaryLineage` refuse a `config` with a name that is not a
-  setting, at either level (`invalid_config`), like the TOML readers.
+  setting, at either level (`invalid_config`).
 - A session has one temporary project, made by its first `CreateTemporaryLineage` and
   shared by its later temporary lineages and their forks; it is deleted when the session
   ends. A `CreateTemporaryLineage` that fails leaves no project behind. A server that is
@@ -678,8 +666,9 @@ sends `LineageRef.Open`. `Generation` objects hold `GenerationInfo` data; `g[i]`
 
 Approved by the maintainer and implemented in December 2026
 ([`GUI_ROADMAP.md`](GUI_ROADMAP.md) §3 gives the reasons). They add to §2–§5. No existing
-operation changes, so the protocol version stays 2. The Python client has a method for each
-operation: `docs/USER_GUIDE.md` §3.3.
+operation changed, so the protocol version stayed 2 then. It is 3 since 0.12.0, which
+moved names and notes, starting from picks (§7.3) and sharing (§7.5) out of the library and
+the server into `tyrosine-manager`.
 
 ### 7.1 Deleting a lineage
 
@@ -692,63 +681,35 @@ impl Project {
 
 - Protocol: `DeleteLineage { project, lineage } → Done`.
 - Commit protocol: take the lock and delete `lineage.msgpack` (the commit), then delete
-  the rest of the folder and update the manifest. *Open* checks that `lineage.msgpack`
+  the rest of the folder. *Open* checks that `lineage.msgpack`
   still exists after taking the lock.
 - The ID may be used again by a later lineage.
 
-### 7.2 Creation date, name and notes
+### 7.2 Creation date
 
 ```rust
 // LineageSummary gains:
 pub created_at: Option<u64>,   // seconds since 1970, UTC; None for older files
-pub name: String,              // "" if not set
-pub notes: String,             // "" if not set
-
-impl Project {
-    /// Set a lineage's name and notes. Works while it is being evolved.
-    pub fn set_label(&self, id: impl AsRef<str>, name: &str, notes: &str)
-        -> Result<(), TyrosineError>;
-}
 ```
 
-- Protocol: `SetLabel { project, lineage, name, notes } → Done`.
 - `lineage.msgpack` gains an optional `created_at`, written by *create* and *fork*. Older
   versions ignore it, so the format version does not change for it. It never affects
   evolution.
-- `lineages/<id>/label.msgpack` (kind `tyrosine.label`, version 1, named fields) holds
-  `name` and `notes`. Missing means both are empty.
+- Names and notes are not part of the library: `tyrosine-manager` keeps them in
+  `<project>/lineage_comments.txt`. (Until 0.12.0: `set_label`, `SetLabel` and
+  `label.msgpack`.)
 
-### 7.3 Cherry-picked lineages
+### 7.3 Lineages with founders
+
+The library opens, evolves and forks them; `tyrosine-manager` creates them. (Until 0.12.0 the
+library did: `Pick`, `LineageConfig::for_picks`, `Project::create_lineage_from`, `PickShape`,
+and the operations `SuggestConfig` and `CreateLineageFrom`.)
 
 ```rust
-/// An evaluated individual to found a new lineage with, from any project.
-pub struct Pick<'a> {
-    pub source: &'a LineageHistory,
-    pub generation: u64,
-    pub individual: IndividualId,
-}
-
-impl LineageConfig {
-    /// Suggested settings: the smallest allowed inputs and outputs, and the population
-    /// size and compatibility threshold described in GUI_ROADMAP.md, W2. Every other
-    /// NEAT setting is the default, and the seed is 0.
-    pub fn for_picks(picks: &[Pick<'_>]) -> Result<LineageConfig, TyrosineError>;
-}
-
-impl Project {
-    /// Create a lineage founded by `picks`, and open it. Its generation 0 is not
-    /// evaluated yet.
-    pub fn create_lineage_from(
-        &self,
-        config: LineageConfig,
-        picks: &[Pick<'_>],
-    ) -> Result<Lineage, TyrosineError>;
-}
-
 /// Where a founder came from. Founder `i` is individual `i` of generation 0.
 #[non_exhaustive]
 pub struct Founder {
-    pub project: String,        // the name of the project's folder
+    pub project: String,        // the name of the project's folder; "" from a shared file
     pub lineage: LineageId,
     pub generation: u64,
     pub individual: IndividualId,
@@ -758,25 +719,16 @@ pub struct Founder {
 // LineageSummary gains: pub founders: Vec<Founder>   (empty for ordinary lineages)
 ```
 
-- **Errors.** New: `PickShape { pick, num_inputs, num_outputs }`, code `pick_shape`, when
-  `config` has fewer inputs or outputs than a pick. Existing ones cover the rest:
-  `InvalidConfig` (no picks, or a population smaller than the number of picks),
-  `GenerationNotFound`, and `IndividualNotFound` (not in that generation).
-- **Protocol.** Two new operations; nothing existing changes, so the version stays 2:
-  - `SuggestConfig { picks } → Config(LineageConfig)`
-  - `CreateLineageFrom { project, config, picks } → LineageId`; opens the lineage
-
-  A pick is `{ project, lineage, generation, individual }`. Lineage summaries gain
-  `founders`.
-- **File.** `lineage.msgpack` gains an optional `founders`: for each founder, its
-  `Founder` fields and its renumbered genome. These files are written with
-  `format_version` 3, and ordinary lineages keep version 2. Otherwise an older Tyrosine
-  would ignore the unknown field and silently start from random networks; this way it
-  refuses with `UnsupportedFormat`.
-- **Commit protocol.** Creating is unchanged: `lineage.msgpack` is the one write that
-  counts. *Open* with no generation files builds generation 0 from `founders` and the
-  seed if there are founders, and from the seed alone if not.
-- **Forks** of a founded lineage copy `founders`, so the founder view works for them too.
+- **File.** `lineage.msgpack` has an optional `founders`: for each founder, its `Founder`
+  fields, the index of its `species` in generation 0 (no gaps), and its `genome`, already in
+  the numbering of the new lineage. An innovation number must mean the same connection in all
+  of them. These files have `format_version` 3, and ordinary lineages keep version 2.
+  Otherwise an older Tyrosine would ignore the unknown field and silently start from random
+  networks; this way it refuses with `UnsupportedFormat`.
+- **Opening** one with no generation files builds generation 0 from `founders` and the seed:
+  the founders, unchanged, then mutated copies of each in turn. The genomes are checked
+  (`Corrupt`).
+- **Forks** of a founded lineage copy `founders`.
 
 ### 7.4 The default configuration
 
@@ -785,41 +737,5 @@ Protocol: `DefaultConfig → Config(LineageConfig)`: 1 input, 1 output, and the 
 
 ### 7.5 Sharing
 
-```rust
-impl Lineage /* and LineageHistory */ {
-    /// An evaluated generation as a file to give to someone else.
-    pub fn share_generation(&self, n: u64) -> Result<Vec<u8>, TyrosineError>;
-    /// One individual of generation `n`.
-    pub fn share_individual(&self, n: u64, id: IndividualId) -> Result<Vec<u8>, TyrosineError>;
-}
-
-impl Project {
-    /// Create a lineage from a shared file, and open it.
-    pub fn import(&self, data: &[u8]) -> Result<Lineage, TyrosineError>;
-    /// The same with other settings than those in the file.
-    pub fn import_with(&self, data: &[u8], config: LineageConfig)
-        -> Result<Lineage, TyrosineError>;
-}
-
-impl LineageConfig {
-    /// The settings in a shared file.
-    pub fn from_shared(data: &[u8]) -> Result<LineageConfig, TyrosineError>;
-}
-```
-
-- **Protocol.** `Share { lineage: LineageRef, generation, individual: Option } →
-  Shared(bytes)`, `SharedConfig { data } → Config(LineageConfig)`, and `Import { project,
-  data, config: Option } → LineageId`, which opens the lineage. Bytes are MessagePack
-  `bin`. Clients read and write the file themselves: they never send paths.
-- **File.** Kind `tyrosine.shared`, version 1, named fields; files are called
-  `*.tyrosine`. It holds `num_inputs`, `num_outputs`, `population_size`, `seed`, `config`,
-  the `lineage` and `generation` it came from, and `individuals`: for each its `id`,
-  `fitness`, `species` (an index, the oldest species first) and `genome`. For a whole
-  generation they are in population order. Nothing else about the sender is in it.
-- **Import** makes a founded lineage (§7.3). Its founders are the shared individuals, with
-  an empty `project`. Those that shared a species found one species together. So a shared
-  generation gets the same individuals at the same positions in the same species, not
-  evaluated, with new species records. With one individual, or a larger population, the
-  rest is mutated copies.
-- **Checks.** Sizes that would use up the memory are refused before anything is allocated
-  (`InvalidConfig`), and every genome is validated (`Corrupt`).
+Only in `tyrosine-manager` since 0.12.0 (`tyrosine_manager/changes.py`). The files are the
+same as before: kind `tyrosine.shared`, version 1, called `*.tyrosine`.

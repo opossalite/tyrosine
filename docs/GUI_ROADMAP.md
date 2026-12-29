@@ -88,26 +88,23 @@ later.
 
 ---
 
-## 2. Architecture: read files directly, write through the server
+## 2. Architecture: only the files
 
-**Decided (maintainer, December 2026):** the GUI **reads a project's files directly**,
-and makes **every change through `tyrosine-server`**.
+**Decided (maintainer, December 2026):** the GUI works **only on the files** of a project. It
+needs neither the library nor the server, even where that means having some logic twice.
+(Until 0.12.0 it made changes through `tyrosine-server`, and the parts below that mention
+library or server functions for W2 and W5 describe that version.)
 
 - **Reading directly:** browsing needs no server. A Python reader decodes the files
   under `<project>/`, read-only and without taking locks. It is the same as a
   `LineageHistory`, so it works while a lineage is being evolved. Every file is written
   to a temporary name and renamed into place, so a reader never sees half a file. The
   reader ignores names containing `.tmp-` and folders starting with a dot.
-- **Writing through the server:** creating, forking, deleting and cherry-picking change
-  files that another process may be using, and must keep the library's rules (locks,
-  atomic commits, genome invariants, the manifest). So they stay in the library, and the
-  GUI asks the server to do them.
-
-- **Which server:** the manager starts one of its own when it first changes something, and
-  stops it when it closes. A server that the user runs is not in the way, because the locks
-  are on the files. The manager's server gets a temporary root folder with a link to every
-  project it is asked about. So projects outside Tyrosine's folder can be managed too, and
-  picks can come from anywhere.
+- **Writing** (`tyrosine_manager/changes.py`): creating, forking, deleting, cherry-picking and
+  sharing. It follows the library's commit protocol (`INTERFACES.md` §3.2) and takes the same
+  lock on `lineage.lock`, so a lineage that a program is evolving can't be deleted. The library
+  opens lineages with founders like any other. The tests open what the manager writes with
+  Tyrosine, and compare its default settings and checks.
 
 ### 2.1 The Python reader (`tyrosine_manager/files.py`)
 
@@ -115,7 +112,6 @@ A small module, decoding the formats of [`persist.rs`](../tyrosine/src/persist.r
 
 | File | Encoding | What the GUI takes from it |
 |---|---|---|
-| `manifest.msgpack` | named fields | the lineage list (a cache: when it disagrees with the folders, list the folders instead) |
 | `lineages/<id>/lineage.msgpack` | named fields | inputs, outputs, population size, seed, `NeatConfig`, `forked_from` |
 | `lineages/<id>/generations/generation-NNNNNN.msgpack` | **positional** (arrays) | fitness, summary, every individual (ID, parents, species, genome) and every species (members, created, best fitness, last improved) |
 
@@ -279,10 +275,8 @@ from any `lineage.msgpack`, but a new project has none.)
 
 Decided: every lineage can have a name ("fast walker") and notes, set from the GUI.
 
-- They go in a file of their own, `lineages/<id>/label.msgpack`. `lineage.msgpack` is then
-  still written only once, and changing a name needs no lock: it works while the lineage
-  is being evolved. If two programs change it at once, the last one wins.
-- Forks and cherry-picked lineages start without a name.
+- They go in `lineage_comments.txt` in the project folder, which only the manager reads and
+  writes. (Until 0.12.0 they were in `label.msgpack`, written by the library.)
 
 ### W5 Sharing
 

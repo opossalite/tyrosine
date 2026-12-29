@@ -25,11 +25,11 @@ from PySide6.QtWidgets import (
 )
 
 from tyrosine_manager import files
+from tyrosine_manager.changes import Problem
 from tyrosine_manager.config_form import ConfigForm, to_toml
 from tyrosine_manager.individual_view import Playground
 from tyrosine_manager.links import number
 from tyrosine_manager.network import NetworkView
-from tyrosine_manager.server import Problem
 
 
 def _label(text):
@@ -164,12 +164,12 @@ class LabelDialog(QDialog):
 class SharedDialog(QDialog):
     """Shows what is in a shared file. Accepted when a lineage should be made from it."""
 
-    def __init__(self, parent, name, summary, individuals):
+    def __init__(self, parent, name, config, individuals):
         super().__init__(parent)
         self.setWindowTitle(name)
         self.resize(960, 600)
         self.individuals = individuals
-        config, first = summary["config"], individuals[0][0]
+        first = individuals[0][0]
         what = (f"Individual {first['individual']}" if len(individuals) == 1
                 else f"{len(individuals)} individuals")
         self.info = _label(

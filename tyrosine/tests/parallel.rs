@@ -3,11 +3,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! Determinism test (c) of the plan: activation gives identical results with one thread
-//! and with many. Only built with `--features parallel`.
+//! and with many.
 
-#![cfg(feature = "parallel")]
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
-use tyrosine::{Lineage, LineageConfig, Project, TyrosineError};
+use tyrosine::{Lineage, LineageConfig, Network, Project, TyrosineError};
 
 const SIZE: usize = 300;
 const INPUTS: usize = 4;
@@ -127,4 +128,51 @@ fn evolution_is_unaffected_by_parallel_activation() {
         })
     };
     assert_eq!(evolve(1), evolve(8));
+}
+
+#[test]
+fn evolve_with_parallel_scores_on_several_threads_with_identical_results() {
+    let score = |network: &Network| {
+        let out = network.activate(&[0.3, -1.2, 0.8, 2.0]);
+        out[0] - out[1] + 0.5 * out[2]
+    };
+    // The reference: scored on this thread.
+    let mut sequential = grown_lineage();
+    let mut expected = Vec::new();
+    for _ in 0..5 {
+        expected.push(sequential.evolve_with(score).unwrap());
+    }
+    for threads in [1, 2, 3, 8, 32] {
+        let mut run = grown_lineage();
+        let summaries: Vec<_> = with_threads(threads, || {
+            (0..5)
+                .map(|_| run.evolve_with_parallel(score).unwrap())
+                .collect()
+        });
+        assert_eq!(summaries, expected, "{threads} threads");
+        assert_eq!(
+            run.current().info(),
+            sequential.current().info(),
+            "{threads} threads"
+        );
+    }
+
+    // It really runs in parallel: the first two calls wait until both have started, which
+    // can only happen on two threads. The timeout makes a failure an error, not a hang.
+    let started = (Mutex::new(0), Condvar::new());
+    let mut run = grown_lineage();
+    with_threads(2, || {
+        run.evolve_with_parallel(|_| {
+            let mut count = started.0.lock().unwrap();
+            *count += 1;
+            started.1.notify_all();
+            let (_count, wait) = started
+                .1
+                .wait_timeout_while(count, Duration::from_secs(30), |count| *count < 2)
+                .unwrap();
+            assert!(!wait.timed_out(), "the networks are scored one at a time");
+            1.0
+        })
+        .unwrap();
+    });
 }

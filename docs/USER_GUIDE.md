@@ -88,13 +88,8 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-tyrosine = "0.11"
+tyrosine = "0.12"
 ```
-
-Optional: the `parallel` feature activates large populations on all CPU cores
-(`tyrosine = { version = "0.11", features = ["parallel"] }`). It gives exactly the same
-results. It helps from a few hundred individuals or larger networks on; for small ones
-it is slower.
 
 ### 2.2 A first lineage
 
@@ -129,8 +124,8 @@ fn main() -> Result<(), TyrosineError> {
         println!("generation {}: best {:.3}", summary.generation, summary.best_fitness);
 
         if summary.best_fitness > 3.9 {
-            // summary.best is a copy of the best network, to use or to draw.
-            std::fs::write("winner.dot", summary.best.to_dot()).expect("can write winner.dot");
+            // summary.best is a copy of the best network, ready to use.
+            println!("0 xor 1 = {:.3}", summary.best.activate(&[0.0, 1.0])[0]);
             break;
         }
     }
@@ -152,9 +147,15 @@ values it returned. It returns the `GenerationSummary` of the generation it scor
 
 The results are exactly the same as scoring the networks yourself (below).
 
-A `Network` is a standalone value: `network.activate(&inputs)` gives its outputs, and
-`network.to_dot()` draws it for [Graphviz](https://graphviz.org)
-(`dot -Tpng winner.dot -o winner.png`). `activate` panics if `inputs` has the wrong
+**Scoring on all cores.** If scoring takes a while (a simulation, many test cases), call
+`evolve_with_parallel` instead. It calls your function on
+all cores at once, in no particular order, so the function can't change variables outside
+itself. The results are the same as with `evolve_with`, as long as the fitness depends only
+on the network. For quick scoring of small populations, `evolve_with` is faster.
+
+A `Network` is a standalone value: `network.activate(&inputs)` gives its outputs.
+To see what a network looks like, open its lineage in
+[`tyrosine-manager`](../tyrosine-manager/README.md). `activate` panics if `inputs` has the wrong
 length, like indexing past the end of a slice; `network.try_activate(&inputs)` returns
 an error instead. `network.activate_into(&inputs, &mut outputs)` writes into a buffer
 you keep, so a loop over many activations allocates nothing.
@@ -168,7 +169,7 @@ yourself and hand Tyrosine the fitness values:
   `.network(position)` returns an `Option`), or iterate it for every network in
   position order.
 - `lineage.activate_all(&inputs)`: every network at once, one row of inputs per
-  network, in position order. With the `parallel` feature, this runs on all cores.
+  network, in position order. This runs on all cores.
 - `lineage.activate_all_flat(&inputs, &mut outputs)`: the same with flat, preallocated
   buffers (`population_size × num_inputs` in, `population_size × num_outputs` out). The
   fastest.
@@ -228,30 +229,61 @@ ones you are most likely to touch:
 | `target_species` | none | Set it (say, `Some(10)`) to adjust the threshold automatically each generation to keep about that many species. |
 | `add_node_rate` | 0.03 | Chance per offspring of gaining a node. |
 | `add_connection_rate` | 0.05 | Chance per offspring of gaining a connection. |
+| `toggle_enable_rate` | 0 (off) | Chance per connection that it is switched off, or on again. To use it, start with 0.01. |
 | `weight_mutation_rate` | 0.8 | Chance per offspring that its weights are changed. |
 | `species_stagnation_limit` | 15 | Generations without improvement before a species stops reproducing (0: never). |
 
-Settings can also come from a TOML file, which is convenient for experiments:
+#### Keeping a number of species
 
-```toml
-# tyrosine.toml
-num_inputs = 2
-num_outputs = 1
-population_size = 150
-seed = 1
-
-[neat]            # optional; anything missing keeps its default
-add_node_rate = 0.05
-target_species = 10
-```
+Species protect new ideas while they mature, so it helps to have several. How many you get
+depends on `compatibility_threshold`, and the right value differs from problem to problem.
+Instead of searching for it, set how many species you want:
 
 ```rust
-let config = LineageConfig::from_toml_file("tyrosine.toml")?;
+use tyrosine::{LineageConfig, NeatConfig};
+
+let config = LineageConfig::new(2, 1).neat(NeatConfig {
+    target_species: Some(10), // aim for about 10 species
+    ..NeatConfig::default()
+});
 ```
 
-A misspelled setting is an error, not silently ignored. A lineage stores its own copy of
-its settings, so changing the file or Tyrosine's defaults never affects an existing
-lineage.
+After every generation Tyrosine then moves the threshold a little: up if there are more than
+10 species (networks must differ more to be split), down if there are fewer. It is a target,
+not a limit. This is the number of species while evolving XOR with 150 networks and seed 1:
+
+| Generation | 5 | 10 | 20 | 30 | 50 | 75 | 100 | 150 | 199 |
+|---|---|---|---|---|---|---|---|---|---|
+| Without a target | 8 | 11 | 18 | 4 | 3 | 4 | 1 | 1 | 1 |
+| `target_species: Some(10)` | 20 | 17 | 10 | 8 | 9 | 11 | 3 | 15 | 13 |
+
+Without it, one species took over. With it, the number swings but variety comes back. A good
+start is about 10 species, or one for every 10 to 20 networks. The authors of NEAT used 10
+species with 256 networks in
+[a later paper](https://www.cs.cmu.edu/afs/cs/project/jair/pub/volume21/stanley04a-html/node9.html). `compatibility_threshold` is then only the
+starting value; `compatibility_threshold_step` (0.3) is how far it moves each generation, and
+`min_compatibility_threshold` (0.3) how low it can go. Through the server, it is
+`target_species` in the configuration's `neat` map; in Python,
+`create_lineage(2, 1, neat={"target_species": 10})`.
+
+#### Switching connections off and on
+
+`toggle_enable_rate` lets evolution try a network without one of its connections, which can
+later be switched on again. It is off by default. To use it, start with 0.01:
+
+```rust
+let config = LineageConfig::new(2, 1).neat(NeatConfig {
+    toggle_enable_rate: 0.01, // each connection has a 1% chance to be switched
+    ..NeatConfig::default()
+});
+```
+
+Whether it helps depends on the task. With 0.01, balancing two poles took 25 generations
+instead of 32 (the average of 150 seeds), but networks for a 6-input logic puzzle scored
+slightly lower (0.749 instead of 0.760). 0.05 was never better than 0.01.
+
+A lineage stores its own copy of its settings, so changing your program or Tyrosine's
+defaults never affects an existing lineage.
 
 ### 2.4 Projects: saving, continuing and forking lineages
 
@@ -264,7 +296,7 @@ A **project** is a folder of lineages. You choose where it is, in one of three w
 | `Project::temporary()?` | A new folder in the system's temporary folder, deleted when the `Project` and every lineage opened from it are gone. For tests and experiments you don't want to keep. If your program is killed first, the folder is deleted by the next program that makes a temporary project (once it is a minute old). |
 
 A folder that already holds other files can become a project: Tyrosine only adds its own
-`lineages/` folder and `manifest.msgpack` file.
+`lineages/` folder.
 
 Inside a project:
 
@@ -282,63 +314,38 @@ Inside a project:
   fitness function from that point. The original is not changed. Submitting the same
   fitness values as the original reproduces it exactly. The fork is opened and
   returned; `fork.forked_from()` says where it came from.
-- **Name**: `project.set_label("000001", "fast walker", "notes")?` gives a lineage a name
-  and notes for people to read. They are in its `summary()`, with the date it was created.
+- **Comments**: say what each lineage is in `lineage_comments.txt`, in the project folder.
+  Write it by hand or in `tyrosine-manager`; Tyrosine itself never reads or changes it:
+
+  ```text
+  000001: fast walker
+      Learned to walk on flat ground.
+  000002: jumper
+  ```
+
+  The first line is the lineage's ID and name; the indented lines are notes. IDs can be used
+  again, so remove a lineage's comment if your own program deletes it (the manager does).
 - **Delete**: `project.delete_lineage("000001")?` deletes it for good, unless it is open.
 - A lineage can be open in only one place at a time. Opening it twice (in one program
   or two) gives the error `LineageBusy`. Reading it does not open it (below).
 
 #### Starting from evolved networks
 
-You can start a new lineage from individuals that you choose, of any lineages, also in
-different projects, and let them compete:
+[`tyrosine-manager`](../tyrosine-manager/README.md) can start a new lineage from individuals
+that you choose, of any lineages, also in different projects, and let them compete. Open it
+like any other lineage, and evolve it: `project.lineage("000005")?`.
 
-```rust
-let walker = project.inspect_lineage("000001")?;
-let runner = other_project.inspect_lineage("000004")?;
-let picks = [
-    Pick { source: &walker, generation: 80, individual: 7116 },
-    Pick { source: &runner, generation: 12, individual: 562 },
-];
-let config = LineageConfig::for_picks(&picks)?.seed(7);     // suggested settings
-let mut lineage = project.create_lineage_from(config, &picks)?;
-```
-
-- Generation 0 is the picks, unchanged, with the IDs 0, 1, ..., and mutated copies of them
-  to fill the population. Each pick starts its own species. Nobody is scored yet: your
-  program scores them all in the same way, whatever their fitness was before.
-- The new lineage needs at least as many inputs and outputs as the largest pick
-  (`PickShape` otherwise). Input 1 must mean the same thing to every pick, and so on. A
-  smaller pick uses the first inputs and outputs; the others are not connected to it until
-  evolution connects them.
-- `for_picks` suggests 10 individuals per pick, but at least 150. You can choose any number
-  with room for every pick. With fewer than 6 per pick, even a good network can be lost in
-  the first generation.
+- Generation 0 is the individuals you picked, unchanged, with the IDs 0, 1, ..., and mutated
+  copies of them to fill the population. Each pick starts its own species. Nobody is scored
+  yet: your program scores them all in the same way, whatever their fitness was before.
+- The new lineage has at least as many inputs and outputs as the largest pick. Input 1 must
+  mean the same thing to every pick, and so on. A smaller pick uses the first inputs and
+  outputs; the others are not connected to it until evolution connects them.
 - `summary()?.founders` says where the picks came from. The lineages they came from are
   not changed, and can be deleted.
 
-#### Sharing with other people
-
-An individual, or a whole generation, can be turned into one file that someone else starts
-a lineage from:
-
-```rust
-std::fs::write("walker.tyrosine", history.share_individual(80, 7116)?)?;  // or share_generation(80)
-
-// On the other computer:
-let mut lineage = project.import(&std::fs::read("walker.tyrosine")?)?;
-```
-
-- From an individual, generation 0 is that individual at position 0 and mutated copies of
-  it. From a generation, it is the same networks at the same positions, in the same
-  species. Nobody is scored yet, and the species' records start again.
-- The file has the settings and the seed too. So everybody who imports it and scores in the
-  same way gets the same evolution. To change them, start from
-  `LineageConfig::from_shared(&data)?` and use `import_with`.
-- **Tell people what the inputs and outputs mean.** That is not in the file. Neither is
-  anything about your computer, or the project's name.
-- A file is only data, and it is checked when it is imported. So you can import files from
-  people you don't know.
+The manager can also turn an individual, or a whole generation, into one file that someone
+else starts a lineage from.
 
 ### 2.5 Looking at lineages
 
@@ -379,7 +386,6 @@ What there is to look at:
 - **Individual**: `id()`, `position()`, `parents()` (`Parents::None` in generation 0,
   `One(id)` or `Two(a, b)`), `species()`, `fitness()` (`None` in the current
   generation), `network()`, and `genome()`: its nodes and connections, made on request.
-  `genome.to_dot()` draws it for Graphviz.
 - **Species**: `id`, `members` (positions), `created_generation`, `best_fitness` (ever)
   and `last_improved_generation`; for an evaluated generation also `mean_fitness`,
   `share` (its mean rank score: what fitness sharing uses to split the next
@@ -442,9 +448,6 @@ cargo install --git https://github.com/opossalite/tyrosine tyrosine-server
 Check that it works with `tyrosine-server --version`. To update later, run the same
 install command again; to remove it, `cargo uninstall tyrosine-server`.
 
-For large populations, `cargo install tyrosine-server --features parallel` builds it
-with multi-core activation.
-
 ### 3.2 Start it
 
 ```sh
@@ -455,7 +458,7 @@ It prints where it keeps projects and where it listens, then waits for programs 
 connect:
 
 ```text
-tyrosine-server 0.11.1 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
+tyrosine-server 0.12.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
 ```
 
 Clients work in **projects**, named folders of lineages (see [section 2.4](#24-projects-saving-continuing-and-forking-lineages)).
@@ -560,16 +563,12 @@ different inputs, use `activate_all(rows)` (one row per network) or
 What the client offers:
 
 - `Client`: `projects()`, `project(name)`, `temporary_lineage(...)` (deleted when the
-  connection closes), `default_config()`, `suggest_config(picks)`, `shared_config(data)`.
+  connection closes), `default_config()`.
 - `Project`: `lineages()`, `create_lineage(...)`, `lineage(id)` (open it),
-  `inspect_lineage(id)` (read only), `set_label(id, name, notes)`, `delete_lineage(id)`,
-  `create_lineage_from(picks, config=None)` and `import_shared(data, config=None)`
-  ([section 2.4](#24-projects-saving-continuing-and-forking-lineages) explains the last
-  two). A pick is `(project name, lineage ID, generation, individual ID)`.
+  `inspect_lineage(id)` (read only), `delete_lineage(id)`.
 - `Lineage` (open) and `LineageHistory` (read only) both have `info()`,
   `num_evaluated()`, `generation(n)`, `ancestry(id, generations_back=None)`,
-  `descendants(id)`, `share_generation(n)`, `share_individual(n, id)` (both return the
-  `bytes` of a file) and `fork_from(n)` (which opens the fork). A `Lineage` also has
+  `descendants(id)` and `fork_from(n)` (which opens the fork). A `Lineage` also has
   `current()`, `activate`, `activate_all`, `evolve`, `evolve_with` and `close()`.
 - `Generation`: `number`, `summary`, `individuals`, `species`, `best()`, `ranked()`,
   `champions(count)` (as in Rust; `None` for the current generation), and `g[i]`,
@@ -666,11 +665,10 @@ and can create, name, fork, delete, mix and share lineages.
 
 ```text
 <project>/
-├── manifest.msgpack                  an index of the lineages (a cache)
+├── lineage_comments.txt              what each lineage is, if you wrote it down
 └── lineages/
     ├── 000001/                       one folder per lineage, named by its ID
     │   ├── lineage.msgpack           its settings, seed and origin (written once)
-    │   ├── label.msgpack             its name and notes, if it has any
     │   ├── lineage.lock              marks the lineage as open (empty file)
     │   └── generations/
     │       ├── generation-000000.msgpack   generation 0 with its fitness values
@@ -708,7 +706,8 @@ and can create, name, fork, delete, mix and share lineages.
 - **Delete a project**: delete its whole folder while nothing uses it.
 - **Move the root**: move the whole root folder while nothing uses it, and pass the new
   path (`--root`) next time.
-- **Delete `manifest.msgpack`**: it is rebuilt automatically.
+- **Delete `manifest.msgpack`** if a project has one: Tyrosine no longer uses it (since
+  0.12.0).
 - **Leftover `lineage.lock` files** are harmless: the lock is held by the operating
   system, not by the file, so a crashed program never leaves a lineage locked.
 
@@ -754,10 +753,10 @@ complete reference implementation in about 350 lines.
 The first message must be:
 
 ```text
-{"Hello": {"protocol_version": 2, "client_name": "my-client"}}
+{"Hello": {"protocol_version": 3, "client_name": "my-client"}}
 ```
 
-The server answers `{"Welcome": {"protocol_version": 2, "server_version": "0.11.1"}}`,
+The server answers `{"Welcome": {"protocol_version": 3, "server_version": "0.12.0"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
 ### 5.4 Requests
@@ -784,14 +783,9 @@ it, even while another session evolves it).
 | `CreateTemporaryLineage` | `config` | `{"LineageId": id}`; opens it. Deleted when the connection closes. |
 | `OpenLineage` | `project`, `lineage` (an ID) | `"Done"`; opens it |
 | `ForkLineage` | `source` (`"Open"` or `{"Saved": ...}`), `generation` | `{"LineageId": new id}`; opens the fork, in the source's project |
-| `CreateLineageFrom` | `project`, `config`, `picks` | `{"LineageId": id}`; opens it |
-| `Import` | `project`, `data` (the bytes of a shared file), `config` (`null` for the one in the file) | `{"LineageId": id}`; opens it |
 | `CloseLineage` | none | `"Done"` |
 | `DeleteLineage` | `project`, `lineage` (an ID) | `"Done"` |
-| `SetLabel` | `project`, `lineage` (an ID), `name`, `notes` | `"Done"` |
 | `DefaultConfig` | none | `{"Config": config}`, for 1 input and 1 output |
-| `SuggestConfig` | `picks` | `{"Config": config}` for `CreateLineageFrom` |
-| `SharedConfig` | `data` | `{"Config": config}`, the one in a shared file |
 | `Current` | none | `{"Generation": generation}`, the current one (not evaluated) |
 | `Activate` | `position`, `inputs`: `num_inputs` values | `{"Outputs": {"rows": 1, "values"}}` |
 | `ActivateAll` | `inputs`: flat, `population_size × num_inputs` | `{"Outputs": {"rows", "values"}}` |
@@ -801,22 +795,14 @@ it, even while another session evolves it).
 | `Genome` | `lineage`, `generation`, `position` | `{"Genome": {"nodes", "connections"}}` |
 | `Ancestry` | `lineage`, `individual` (an ID), `generations_back` (`null` for all) | `{"Ancestry": ancestry}` |
 | `Descendants` | `lineage`, `individual` | `{"Descendants": [id, ...]}` |
-| `Share` | `lineage`, `generation`, `individual` (`null` for all of them) | `{"Shared": bytes}`, the contents of a file |
 
-Opening a lineage (any of the six operations that do) closes the one that was open.
+Opening a lineage (any of the four operations that do) closes the one that was open.
 `Current`, `Activate`, `ActivateAll`, `Evolve` and anything with `"Open"` need an open
 lineage (`no_open_lineage` otherwise). `Genome` accepts the current generation's number
 for `"Open"`, to look at a network before it is evaluated.
 
 A `project` is a project's name (1 to 64 ASCII letters, digits, `-` or `_`).
-`CreateLineage`, `CreateLineageFrom`, `Import` and `OpenLineage` create the project if there
-is none; the other operations never do (`project_not_found`).
-
-A pick, for `CreateLineageFrom` and `SuggestConfig`, is a map with `project`, `lineage`,
-`generation` and `individual` (an ID). Send `data` as MessagePack `bin`; a list of numbers
-works too.
-[Section 2.4](#24-projects-saving-continuing-and-forking-lineages) explains what these
-operations do.
+`CreateLineage` and `OpenLineage` create the project if there is none; the other operations never do (`project_not_found`).
 
 Inputs and outputs are flat and row-major: row `i` is the individual at position `i`.
 `Outputs.values` has `rows × num_outputs` numbers. Networks are never sent: activation
@@ -833,7 +819,7 @@ The shapes inside replies use these field names:
 - Lineage summary: `id`, `config`, `num_evaluated` (also the current generation's
   number), `forked_from` (`null` or `{"lineage", "generation"}`), `best_fitness` and
   `best_species` (of the newest evaluated generation; `null` before the first),
-  `created_at` (seconds since 1970, UTC; `null` if not known), `name`, `notes`, and
+  `created_at` (seconds since 1970, UTC; `null` if not known), and
   `founders`: a list of `{"project", "lineage", "generation", "individual", "fitness"}`,
   empty unless the lineage was started from evolved individuals.
 - Summary: `generation`, `best_fitness`, `mean_fitness`, `num_species`,
@@ -870,7 +856,6 @@ An error is `{"layer", "code", "message"}`. Match on `code`; `message` is for pe
 | `reply_too_large` | Protocol | The reply would exceed 256 MiB; ask for less. |
 | `no_open_lineage` | Protocol | The operation needs an open lineage. |
 | `invalid_config` | Application | A setting is out of range or unknown. |
-| `pick_shape` | Application | A new lineage has fewer inputs or outputs than an individual it should start from. |
 | `input_length` | Application | An input row has the wrong length. |
 | `batch_length` | Application | The number of rows does not match. |
 | `fitness_length` | Application | Not one fitness value per individual. |
@@ -882,9 +867,8 @@ An error is `{"layer", "code", "message"}`. Match on `code`; `message` is for pe
 | `lineage_busy` | Application | The lineage is open elsewhere. |
 | `generation_not_found` | Application | That generation is not evaluated yet. |
 | `individual_not_found` | Application | No individual with that ID in an evaluated generation. |
-| `corrupt` | Application | A saved or shared file is damaged. |
-| `unsupported_format` | Application | A saved or shared file is from a newer Tyrosine. |
-| `unsupported_activation` | Application | The lineage was evolved by an older Tyrosine with another activation function than `tanh`, so it cannot be opened. It is still listed. |
+| `corrupt` | Application | A saved file is damaged. |
+| `unsupported_format` | Application | A saved file is from a newer Tyrosine. |
 | `persistence` | Application | Saving or reading failed (disk full, permissions). See below. |
 
 A failed `Evolve` never changes anything: after any error, including `persistence`, the

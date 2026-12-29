@@ -68,11 +68,9 @@
 //!
 //! # Starting from evolved networks
 //!
-//! [`Project::create_lineage_from`] starts a new lineage from individuals you choose
-//! ([`Pick`]), from any lineages of any projects. To give an individual or a generation to
-//! someone else, turn it into a file with [`Lineage::share_individual`] or
-//! [`Lineage::share_generation`]; [`Project::import`] makes a lineage from it. The other
-//! exported types are the pieces of these.
+//! `tyrosine-manager`, a separate program, can create lineages that start from individuals
+//! you choose, from any lineages of any projects. Open and evolve them like any other;
+//! [`LineageSummary::founders`] says where they came from.
 //!
 //! ```compile_fail
 //! // The population type is not part of the public API.
@@ -84,12 +82,10 @@
 mod ancestry;
 mod config;
 mod error;
-mod founders;
 mod generation;
 mod genome;
 mod innovation;
 mod lineage;
-mod manifest;
 mod network;
 mod persist;
 mod population;
@@ -103,7 +99,6 @@ mod views;
 pub use ancestry::{Ancestor, AncestorRef, Ancestry};
 pub use config::{InitialConnectivity, NeatConfig};
 pub use error::TyrosineError;
-pub use founders::{Founder, Pick};
 pub use generation::{Generation, GenerationSummary, Individual, Networks};
 pub use genome::{Innovation, NodeId, NodeKind};
 pub use lineage::{ForkOrigin, Lineage, LineageConfig, LineageHistory, LineageId};
@@ -112,6 +107,6 @@ pub use population::{IndividualId, Parents};
 pub use project::Project;
 pub use species::SpeciesId;
 pub use views::{
-    ConnectionView, GenerationInfo, GenomeView, IndividualView, LineageSummary, NodeView,
+    ConnectionView, Founder, GenerationInfo, GenomeView, IndividualView, LineageSummary, NodeView,
     SpeciesView,
 };

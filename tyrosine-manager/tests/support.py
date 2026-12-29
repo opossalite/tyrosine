@@ -16,9 +16,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("TYROSINE_SERVER", str(
     REPOSITORY / "target" / "release" / ("tyrosine-server" + (".exe" if os.name == "nt" else ""))))
 
-from tyrosine_client import Client, spawned_server
+from tyrosine_client import Client, ServerError, spawned_server
 
-__all__ = ["SERVER", "Client", "score_randomly", "spawned_server", "xor"]
+__all__ = ["SERVER", "Client", "ServerError", "score_randomly", "spawned_server", "xor"]
 
 SERVER = os.environ["TYROSINE_SERVER"]
 

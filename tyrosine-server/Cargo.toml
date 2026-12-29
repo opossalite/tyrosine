@@ -1,6 +1,6 @@
 [package]
 name = "tyrosine-server"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Terrior"]
@@ -11,16 +11,8 @@ keywords = ["NEAT", "neuroevolution", "ipc", "server"]
 license = "MPL-2.0"
 readme = "../README.md"
 
-[package.metadata.docs.rs]
-# Document everything, including what the optional features add.
-all-features = true
-
 [dependencies]
-tyrosine = { path = "../tyrosine", version = "0.11.1" }
+tyrosine = { path = "../tyrosine", version = "0.12.0" }
 serde = { version = "1", features = ["derive"] }
 rmp-serde = "1"
 interprocess = "2.4"
-
-[features]
-# Activate the individuals of a batch on several threads (results are identical).
-parallel = ["tyrosine/parallel"]

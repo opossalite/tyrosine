@@ -2,7 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Reads the files of a Tyrosine project directly. Never writes and never locks.
+"""Reads the files of a Tyrosine project directly. Never writes and never locks: that is in
+changes.py.
 
 It works while a lineage is being evolved elsewhere: Tyrosine writes every file under a
 temporary name and renames it into place, so a reader never sees half a file.
@@ -24,9 +25,10 @@ from pathlib import Path
 
 import msgpack
 
+from tyrosine_manager import comments
+
 # The newest format version of each file kind that this module understands.
-_VERSIONS = {"tyrosine.lineage": 3, "tyrosine.generation": 1, "tyrosine.manifest": 1,
-             "tyrosine.label": 1}
+_VERSIONS = {"tyrosine.lineage": 3, "tyrosine.generation": 1}
 
 _GENERATION = ("fitness", "summary", "state")
 _SUMMARY = ("best_fitness", "mean_fitness", "num_species", "best_species", "best_id",
@@ -100,18 +102,18 @@ class Project:
     def lineages(self):
         """`(id, summary, error)` for every lineage, sorted by ID. One of `summary` and
         `error` is None: a damaged lineage does not hide the others."""
-        cache = self._manifest()
+        named = self._comments()
         rows = []
         for lineage_id in self.lineage_ids():
             try:
-                rows.append((lineage_id, self._summary(lineage_id, cache.get(lineage_id)), None))
+                rows.append((lineage_id, self._summary(lineage_id, named), None))
             except FileError as e:
                 rows.append((lineage_id, None, e))
         return rows
 
     def lineage(self, lineage_id):
         """The summary of one lineage."""
-        return self._summary(lineage_id, None)
+        return self._summary(lineage_id, self._comments())
 
     def num_evaluated(self, lineage_id):
         """The number of evaluated generations. It grows while the lineage is evolved."""
@@ -120,8 +122,8 @@ class Project:
 
     def generation(self, lineage_id, number):
         """An evaluated generation, without genomes."""
-        lineage = self._lineage_file(lineage_id)
-        path = self._generation_path(lineage_id, number)
+        lineage = self.lineage_file(lineage_id)
+        path = self.generation_path(lineage_id, number)
         fitness, summary, state = self._generation_file(path)
         with _decoding(path):
             species = _evaluated_species(fitness, state, lineage["config"])
@@ -138,58 +140,50 @@ class Project:
 
     def genome(self, lineage_id, number, position):
         """The genome of the individual at `position` in an evaluated generation."""
-        lineage = self._lineage_file(lineage_id)
-        path = self._generation_path(lineage_id, number)
-        _, _, state = self._generation_file(path)
+        lineage = self.lineage_file(lineage_id)
+        _, individuals, _ = self.genomes(lineage_id, number)
+        with _decoding(self.generation_path(lineage_id, number)):
+            genome = individuals[position]["genome"]
+            return genome_view(lineage["num_inputs"], lineage["num_outputs"],
+                               genome["hidden_nodes"], genome["connections"])
+
+    def genomes(self, lineage_id, number):
+        """`(fitness, individuals, species)` of an evaluated generation: every individual with
+        its `id` and `genome` (`hidden_nodes` and `connections`, as they are in the file), and
+        the positions of the members of every species."""
+        path = self.generation_path(lineage_id, number)
+        fitness, _, state = self._generation_file(path)
         with _decoding(path):
-            genome = _fields(_GENOME, state["individuals"][position]["genome"])
-            first_output = lineage["num_inputs"] + 1
-            first_hidden = first_output + lineage["num_outputs"]
-            nodes = [{"id": 0, "kind": "Bias"}]
-            nodes += [{"id": n, "kind": "Input"} for n in range(1, first_output)]
-            nodes += [{"id": n, "kind": "Output"} for n in range(first_output, first_hidden)]
-            nodes += [{"id": n, "kind": "Hidden"} for n in genome["hidden_nodes"]]
-            return {"nodes": nodes,
-                    "connections": [_fields(_CONNECTION, c) for c in genome["connections"]]}
+            if len(fitness) != len(state["individuals"]):
+                raise ValueError("the number of fitness values is not the population size")
+            return fitness, [{"id": i["id"], "genome": _fields(_GENOME, i["genome"])}
+                             for i in state["individuals"]], [
+                                 s["members"] for s in state["species"]]
 
     def _folder(self, lineage_id):
         if not _PLAIN_NAME.fullmatch(lineage_id):
             raise FileError(f"{lineage_id!r} is not a lineage ID")
         return self.path / "lineages" / lineage_id
 
-    def _generation_path(self, lineage_id, number):
+    def generation_path(self, lineage_id, number):
         return self._folder(lineage_id) / "generations" / f"generation-{number:06}.msgpack"
 
-    def _manifest(self):
-        """The manifest's entries by lineage ID. It is only a cache, so if it can't be read
-        there are none."""
-        path = self.path / "manifest.msgpack"
-        try:
-            with _decoding(path):
-                return {e["id"]: e for e in _body(path, "tyrosine.manifest")[1]["lineages"]}
-        except FileError:
-            return {}
-
-    def _lineage_file(self, lineage_id):
+    def lineage_file(self, lineage_id):
+        """What is in the lineage.msgpack of a lineage."""
         path = self._folder(lineage_id) / "lineage.msgpack"
         with _decoding(path):
             version, body = _body(path, "tyrosine.lineage")
-            if version == 1:
-                # The activation function was still a setting.
-                activation = body["config"].pop("activation")
-                if activation != "Tanh":
-                    raise FileError(f"evolved by an older Tyrosine with the activation function "
-                                    f"{activation}; only tanh is supported now")
+            if version < 2:
+                raise FileError("its format is too old")
             return body
 
-    def _label(self, lineage_id):
-        """The name and notes. Without a file there are none."""
-        path = self._folder(lineage_id) / "label.msgpack"
-        if not path.exists():
-            return "", ""
-        with _decoding(path):
-            body = _body(path, "tyrosine.label")[1]
-            return str(body["name"]), str(body["notes"])
+    def _comments(self):
+        """The names and notes. If the file can't be read there are none: that must not hide
+        the lineages."""
+        try:
+            return comments.read(self.path)
+        except (OSError, UnicodeError):
+            return {}
 
     def _generation_file(self, path):
         with _decoding(path):
@@ -201,15 +195,13 @@ class Project:
             state["species"] = [_fields(_SPECIES, s) for s in state["species"]]
             return fields["fitness"], _fields(_SUMMARY, fields["summary"]), state
 
-    def _summary(self, lineage_id, cached):
-        file = self._lineage_file(lineage_id)
+    def _summary(self, lineage_id, named):
+        file = self.lineage_file(lineage_id)
         evaluated = self.num_evaluated(lineage_id)
         newest = {"best_fitness": None, "best_species": None}
-        if evaluated and cached and cached.get("num_evaluated") == evaluated:
-            newest = cached
-        elif evaluated:
-            newest = self._generation_file(self._generation_path(lineage_id, evaluated - 1))[1]
-        name, notes = self._label(lineage_id)
+        if evaluated:
+            newest = read_summary(self.generation_path(lineage_id, evaluated - 1))
+        name, notes = named.get(lineage_id, ("", ""))
         with _decoding(self._folder(lineage_id) / "lineage.msgpack"):
             return {
                 "id": lineage_id,
@@ -322,7 +314,7 @@ class History:
         return lives
 
     def _path(self, number):
-        return self._project._generation_path(self._lineage_id, number)
+        return self._project.generation_path(self._lineage_id, number)
 
     def _next_id(self, number):
         if number not in self._next_ids:
@@ -377,6 +369,13 @@ class _GenerationParts:
     def skip_to(self, names, start, wanted):
         for _ in range(names.index(start), names.index(wanted)):
             self.skip()
+
+
+def read_summary(path):
+    """The summary of a generation file, without decoding the rest."""
+    with _GenerationParts(path) as parts:
+        parts.skip()  # fitness
+        return _fields(_SUMMARY, parts.next())
 
 
 def _next_individual_id(path):
@@ -465,6 +464,17 @@ def _fields(names, values):
     if len(values) != len(names):
         raise ValueError(f"expected {len(names)} fields, found {len(values)}")
     return dict(zip(names, values))
+
+
+def genome_view(num_inputs, num_outputs, hidden_nodes, connections):
+    """A genome as the server sends it (`GenomeView`)."""
+    first_output = num_inputs + 1
+    first_hidden = first_output + num_outputs
+    nodes = [{"id": 0, "kind": "Bias"}]
+    nodes += [{"id": n, "kind": "Input"} for n in range(1, first_output)]
+    nodes += [{"id": n, "kind": "Output"} for n in range(first_output, first_hidden)]
+    nodes += [{"id": n, "kind": "Hidden"} for n in hidden_nodes]
+    return {"nodes": nodes, "connections": [_fields(_CONNECTION, c) for c in connections]}
 
 
 def parents(ids):

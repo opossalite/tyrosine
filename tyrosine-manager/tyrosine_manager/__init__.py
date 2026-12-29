@@ -3,3 +3,5 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 """Browse the NEAT lineages saved by Tyrosine."""
+
+__version__ = "0.1.0"

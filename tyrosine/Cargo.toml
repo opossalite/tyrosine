@@ -1,6 +1,6 @@
 [package]
 name = "tyrosine"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Terrior"]
@@ -11,33 +11,18 @@ keywords = ["NEAT", "machine", "learning", "neural", "evolution"]
 license = "MPL-2.0"
 readme = "../README.md"
 
-[package.metadata.docs.rs]
-# Document everything, including what the optional features add.
-all-features = true
-
 [dependencies]
 # The `rand*` versions are pinned exactly: a change in their random streams changes every
 # evolution result (a determinism break, see docs/IMPLEMENTATION_PLAN.md §2.5).
 rand_chacha = "=0.9.0"
 libm = "=0.2.15"
 serde = { version = "1", features = ["derive"] }
-thiserror = "2"
 rmp-serde = "1"
-toml = "1.2.3"
-rayon = { version = "1", optional = true }
-
-[features]
-# Activate the individuals of a batch on several threads. Results are identical to the
-# single-threaded ones (plan §2.5): only activation, which is pure, runs in parallel.
-parallel = ["dep:rayon"]
+# Only for activating and scoring networks; reproduction never runs in parallel (plan §2.5).
+rayon = "1"
 
 [dev-dependencies]
-criterion = "0.8.2"
 sha2 = "0.10"
-
-[[bench]]
-name = "neat"
-harness = false
 
 [[example]]
 name = "pole"

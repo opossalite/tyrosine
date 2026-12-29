@@ -5,7 +5,7 @@
 
 """A form with every setting of a lineage, and its TOML files.
 
-The settings are not listed here: the form shows whatever the library's configuration has.
+The settings are not listed here: the form shows whatever `changes.default_config` has.
 """
 
 import random
@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
 _TOP = {"num_inputs": "Inputs", "num_outputs": "Outputs", "population_size": "Population",
         "seed": "Seed"}
 _CONNECTIVITY = ("Full", "Partial", "None")
+# Settings that are off by default: the value for off, and the one to start with when on.
+_OPTIONAL = {"target_species": (None, 10), "toggle_enable_rate": (0.0, 0.01)}
 _TIPS = {
     "num_inputs": "Without the bias, which every network has.",
     "population_size": "The number of networks in every generation.",
@@ -36,7 +38,8 @@ _TIPS = {
     "compatibility_threshold": "Networks that differ by more than this are different species. "
                                "Higher means fewer species.",
     "target_species": "Changes the threshold after every generation to get about this many "
-                      "species. Empty: the threshold stays the same.",
+                      "species. Off: the threshold stays the same.",
+    "toggle_enable_rate": "The chance for each connection to be switched off, or on again.",
     "initial_connectivity": "Whether the first networks connect every input to every output, "
                             "only some (with this chance), or none.",
     "species_stagnation_limit": "A species that does not improve for this many generations gets "
@@ -49,7 +52,7 @@ _TIPS = {
 
 
 def to_toml(config):
-    """The configuration as the TOML that `LineageConfig::from_toml_str` reads."""
+    """The configuration as TOML, for `from_toml` to read."""
     if config["seed"] >= 2**63:
         raise ValueError("TOML files can't hold a seed of 2^63 or more.")
 
@@ -107,10 +110,17 @@ class _Setting:
             layout.setContentsMargins(0, 0, 0, 0)
             layout.addWidget(self.choice)
             layout.addWidget(self.edit)
+        elif name in _OPTIONAL:
+            self.widget = QWidget()
+            self.check, self.edit = QCheckBox(), QLineEdit()
+            self.edit.setEnabled(False)
+            self.check.toggled.connect(self.edit.setEnabled)
+            layout = QHBoxLayout(self.widget)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(self.check)
+            layout.addWidget(self.edit)
         else:
             self.widget = self.edit = QLineEdit()
-            if default is None:
-                self.edit.setPlaceholderText("off")
         self.widget.setToolTip(_TIPS.get(name, ""))
 
     def set(self, value):
@@ -121,8 +131,12 @@ class _Setting:
             self.choice.setCurrentText("Partial" if partial else str(value))
             if partial:
                 self.edit.setText(repr(value.get("Partial")))
+        elif self.name in _OPTIONAL:
+            off, suggested = _OPTIONAL[self.name]
+            self.check.setChecked(value != off)
+            self.edit.setText(str(suggested if value == off else value))
         else:
-            self.edit.setText("" if value is None else str(value))
+            self.edit.setText(str(value))
 
     def value(self):
         if self.kind is bool:
@@ -130,8 +144,9 @@ class _Setting:
         if self.name == "initial_connectivity":
             choice = self.choice.currentText()
             return {"Partial": self._number(float)} if choice == "Partial" else choice
-        if self.default is None:
-            return self._number(int) if self.edit.text().strip() else None
+        if self.name in _OPTIONAL:
+            off, suggested = _OPTIONAL[self.name]
+            return self._number(type(suggested)) if self.check.isChecked() else off
         return self._number(self.kind)
 
     def _number(self, kind):
@@ -198,7 +213,7 @@ class ConfigForm(QWidget):
 
     def config(self):
         """The configuration in the form. ValueError if something is not a number or below
-        the minimum. The library checks the rest."""
+        the minimum. `changes.check` checks the rest."""
         config = {name: s.value() for name, s in self.settings.items()}
         for name, lowest in self.minimum.items():
             if config[name] < lowest:

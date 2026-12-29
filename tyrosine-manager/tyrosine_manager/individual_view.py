@@ -4,12 +4,17 @@
 
 """One individual: its network, genes and family, and a way to try it."""
 
+from pathlib import Path
+
 from PySide6.QtCore import QAbstractTableModel, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDoubleSpinBox,
+    QFileDialog,
     QGridLayout,
     QLabel,
+    QMessageBox,
+    QPushButton,
     QScrollArea,
     QSlider,
     QSplitter,
@@ -22,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from tyrosine_manager.links import LINKS, NO_PARENT, SEPARATOR, LinkDelegate, number, parent_ids
-from tyrosine_manager.network import Network, NetworkView, names
+from tyrosine_manager.network import Network, NetworkView, names, to_dot
 
 _STEPS = 100  # slider steps from 0 to 1
 
@@ -142,6 +147,15 @@ class IndividualView(QWidget):
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.title.linkActivated.connect(self._title_link)
         self.drawing = NetworkView()
+        self._genome = None
+        export = QPushButton("Export as DOT…")
+        export.setToolTip("Save the network as text that Graphviz can draw")
+        export.clicked.connect(self._export)
+        picture = QWidget()
+        layout = QVBoxLayout(picture)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.drawing, 1)
+        layout.addWidget(export, 0, Qt.AlignmentFlag.AlignLeft)
         self.genes = QTableWidget(0, 5)
         self.genes.setHorizontalHeaderLabels(["Innovation", "From", "To", "Weight", "Enabled"])
         self.genes.verticalHeader().hide()
@@ -171,7 +185,7 @@ class IndividualView(QWidget):
         self.tabs.currentChanged.connect(lambda _: self._want_family())
 
         splitter = QSplitter()
-        splitter.addWidget(self.drawing)
+        splitter.addWidget(picture)
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(0, 1)
         splitter.setSizes([560, 380])
@@ -180,7 +194,7 @@ class IndividualView(QWidget):
         layout.addWidget(splitter, 1)
 
     def show_individual(self, individual, genome):
-        self.individual = individual
+        self.individual, self._genome = individual, genome
         parents = " and ".join(f"<a href='{p}'>{p}</a>" for p in parent_ids(individual))
         parents = f"from {parents}" if parents else "no parents"
         hidden = sum(n["kind"] == "Hidden" for n in genome["nodes"])
@@ -210,6 +224,15 @@ class IndividualView(QWidget):
         for title, name, found in zip(self.family_titles, ("ancestor", "descendant"),
                                       (ancestors, descendants)):
             title.setText(f"{len(found)} {name}{'' if len(found) == 1 else 's'}")
+
+    def _export(self):
+        name = f"individual-{self.individual['id']}.dot"
+        path, _ = QFileDialog.getSaveFileName(self, "Export network", name, "Graphviz (*.dot)")
+        if path:
+            try:
+                Path(path).write_text(to_dot(self._genome), encoding="utf-8")
+            except OSError as e:
+                QMessageBox.warning(self, "Export network", str(e))
 
     def _want_family(self):
         if self.individual and not self._family_shown and self.tabs.currentWidget() is self._family:

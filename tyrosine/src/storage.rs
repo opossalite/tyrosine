@@ -37,8 +37,6 @@ pub(crate) trait Storage: Send + Sync {
     fn remove_file(&self, path: &str) -> io::Result<()>;
     /// Delete a directory and everything in it. Nothing happens if it does not exist.
     fn remove_dir_all(&self, path: &str) -> io::Result<()>;
-    /// The root folder: the same for every storage of the same folder.
-    fn location(&self) -> PathBuf;
     /// Delete leftover temporary files in `dir` from interrupted writes. Only call this
     /// while holding the lock of the lineage that owns `dir`.
     fn remove_stale_temp_files(&self, dir: &str) -> io::Result<()>;
@@ -215,10 +213,6 @@ impl Storage for DirStorage {
         }
     }
 
-    fn location(&self) -> PathBuf {
-        fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone())
-    }
-
     fn create_dir(&self, path: &str) -> io::Result<bool> {
         let target = self.full(path)?;
         if let Some(parent) = target.parent() {
@@ -294,11 +288,6 @@ impl MemStorage {
         }
     }
 
-    /// Delete a file, as if something outside Tyrosine had.
-    pub(crate) fn delete(&self, path: &str) {
-        self.state.lock().unwrap().files.remove(path);
-    }
-
     pub(crate) fn crashed(&self) -> bool {
         self.state.lock().unwrap().crashed
     }
@@ -367,10 +356,6 @@ impl Storage for MemStorage {
             s.dirs
                 .retain(|name| name != path && !name.starts_with(&inside));
         })
-    }
-
-    fn location(&self) -> PathBuf {
-        PathBuf::from(format!("/memory-{:p}", Arc::as_ptr(&self.state)))
     }
 
     fn create_dir(&self, path: &str) -> io::Result<bool> {

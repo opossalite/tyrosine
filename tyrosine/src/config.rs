@@ -42,7 +42,8 @@ pub struct NeatConfig {
     /// generation: up by `compatibility_threshold_step` when there are more species, down
     /// when there are fewer (not below `min_compatibility_threshold`). The current
     /// threshold is saved with each generation. `None` (the default) keeps the threshold
-    /// fixed, as in \[P1\]. Not in the papers; NEAT implementations commonly offer it.
+    /// fixed, as in \[P1\]. From a later paper by the same authors (Stanley and
+    /// Miikkulainen, JAIR 21, 2004): 10 species for a population of 256.
     pub target_species: Option<u32>,
     /// How far the threshold moves per generation when `target_species` is set.
     pub compatibility_threshold_step: f64,
@@ -76,7 +77,9 @@ pub struct NeatConfig {
     pub add_node_rate: f64,
     /// Chance per genome of an add-connection mutation. \[P1\] (population 150): 0.05.
     pub add_connection_rate: f64,
-    /// Chance per connection that its enabled flag is flipped. Not in the papers; 0 disables it.
+    /// Chance per connection that its enabled flag is flipped. Not in the
+    /// papers. 0 (the default) turns it off; to try it, start with 0.01, which solved double
+    /// pole balancing in fewer generations but did slightly worse on some other tasks.
     pub toggle_enable_rate: f64,
 
     // --- Reproduction ---
@@ -138,55 +141,6 @@ impl Default for NeatConfig {
 }
 
 impl NeatConfig {
-    /// Read a configuration from TOML text.
-    ///
-    /// Settings that are missing keep their default values, so an empty string gives
-    /// [`NeatConfig::default`]. Unknown settings are an error (a misspelled name must not
-    /// be silently ignored), and so is any value that [`NeatConfig::validate`] rejects.
-    /// Names are the field names of this struct:
-    ///
-    /// ```
-    /// use tyrosine::{InitialConnectivity, NeatConfig};
-    ///
-    /// let config = NeatConfig::from_toml_str(
-    ///     r#"
-    ///     compatibility_threshold = 4.0
-    ///     initial_connectivity = { Partial = 0.5 }
-    ///     "#,
-    /// )
-    /// .unwrap();
-    /// assert_eq!(config.compatibility_threshold, 4.0);
-    /// assert_eq!(config.initial_connectivity, InitialConnectivity::Partial(0.5));
-    /// assert_eq!(config.add_node_rate, NeatConfig::default().add_node_rate);
-    /// ```
-    pub fn from_toml_str(text: &str) -> Result<NeatConfig, TyrosineError> {
-        let table: toml::Table = text
-            .parse()
-            .map_err(|e| TyrosineError::InvalidConfig(format!("not valid TOML: {e}")))?;
-        NeatConfig::from_toml_table(table)
-    }
-
-    pub(crate) fn from_toml_table(table: toml::Table) -> Result<NeatConfig, TyrosineError> {
-        // The names of all settings, taken from the struct itself so they cannot drift.
-        // Every optional setting is filled in, because TOML has no way to write `None`.
-        let all_set = NeatConfig {
-            target_species: Some(1),
-            ..NeatConfig::default()
-        };
-        let known =
-            toml::Table::try_from(all_set).expect("the configuration is representable as TOML");
-        if let Some(name) = table.keys().find(|k| !known.contains_key(*k)) {
-            return Err(TyrosineError::InvalidConfig(format!(
-                "unknown setting `{name}`"
-            )));
-        }
-        let config: NeatConfig = table
-            .try_into()
-            .map_err(|e| TyrosineError::InvalidConfig(e.to_string()))?;
-        config.validate()?;
-        Ok(config)
-    }
-
     /// Check that every value is in range.
     pub fn validate(&self) -> Result<(), TyrosineError> {
         fn non_negative(name: &str, v: f64) -> Result<(), TyrosineError> {
@@ -286,6 +240,21 @@ mod tests {
         assert!(cfg.validate().is_err());
         let cfg = NeatConfig {
             survival_threshold: 0.0,
+            ..NeatConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+        let cfg = NeatConfig {
+            target_species: Some(0),
+            ..NeatConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+        let cfg = NeatConfig {
+            compatibility_threshold_step: 0.0,
+            ..NeatConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+        let cfg = NeatConfig {
+            min_compatibility_threshold: -0.3,
             ..NeatConfig::default()
         };
         assert!(cfg.validate().is_err());

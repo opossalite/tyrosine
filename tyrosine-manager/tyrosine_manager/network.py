@@ -18,7 +18,7 @@ _ROW = 48
 
 
 def names(genome):
-    """What each node is called, by ID (the same names as in Tyrosine's own drawings)."""
+    """What each node is called, by ID."""
     found, outputs = {}, 0
     for node in genome["nodes"]:
         match node["kind"]:
@@ -32,6 +32,27 @@ def names(genome):
             case _:
                 found[node["id"]] = f"h{node['id']}"
     return found
+
+
+def to_dot(genome):
+    """The genome as text for Graphviz (`dot -Tsvg`). Positive weights are blue, negative ones
+    red, and disabled connections grey and dashed."""
+    shapes = {"Bias": "box", "Input": "box", "Output": "doublecircle", "Hidden": "circle"}
+    name = names(genome)
+    lines = ["digraph genome {", "  rankdir=LR;", '  node [fontname="Helvetica"];',
+             '  edge [fontname="Helvetica", fontsize=10];']
+    for node in genome["nodes"]:
+        lines.append(f'  n{node["id"]} [label="{name[node["id"]]}", shape={shapes[node["kind"]]}];')
+    for rank, kind in (("min", "Input"), ("max", "Output")):
+        nodes = "".join(f" n{n['id']};" for n in genome["nodes"] if n["kind"] == kind)
+        if nodes:
+            lines.append(f"  {{ rank={rank};{nodes} }}")
+    for c in genome["connections"]:
+        color = "#999999" if not c["enabled"] else "#c04020" if c["weight"] < 0 else "#2060c0"
+        lines.append(f'  n{c["source"]} -> n{c["target"]} [label="{c["weight"]:.3f}", '
+                     f'color="{color}", fontcolor="{color}"'
+                     f'{"" if c["enabled"] else ", style=dashed"}];')
+    return "\n".join([*lines, "}"]) + "\n"
 
 
 def _order(genome, connections):

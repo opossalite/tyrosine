@@ -63,6 +63,16 @@ fn main() -> Result<(), TyrosineError> {
 }
 ```
 
+To keep a variety of networks instead of letting one kind take over, tell Tyrosine how many
+species to aim for (`use tyrosine::NeatConfig;`):
+
+```rust
+let config = LineageConfig::new(2, 1).population(150).seed(42).neat(NeatConfig {
+    target_species: Some(10), // adjusts itself every generation to keep about 10 species
+    ..NeatConfig::default()
+});
+```
+
 **Example projects** ([`examples/`](https://github.com/opossalite/tyrosine/blob/master/examples)), each a complete program to copy:
 [Rust using the library](https://github.com/opossalite/tyrosine/blob/master/examples/rust-library),
 [Python through the server](https://github.com/opossalite/tyrosine/blob/master/examples/python-server-client),

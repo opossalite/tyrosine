@@ -5,7 +5,7 @@
 //! Evolve a network that computes XOR, with Tyrosine used as a Rust library.
 //!
 //! ```text
-//! cargo run --release -- new                   start a lineage (configuration from tyrosine.toml)
+//! cargo run --release -- new                   start a lineage (settings in `config` below)
 //! cargo run --release -- resume <id>           continue a saved lineage where it stopped
 //! cargo run --release -- fork <id> <gen>       start a new lineage from generation <gen> of <id>
 //! cargo run --release -- list                  list the saved lineages and their progress
@@ -17,7 +17,7 @@
 
 use std::process::ExitCode;
 
-use tyrosine::{Lineage, LineageConfig, Network, Project, TyrosineError};
+use tyrosine::{Lineage, LineageConfig, NeatConfig, Network, Project, TyrosineError};
 
 /// The project: a folder holding this program's lineages, here next to the program. It
 /// is created the first time.
@@ -35,6 +35,21 @@ const XOR: [([f64; 2], f64); 4] = [
     ([1.0, 1.0], 0.0),
 ];
 
+/// The configuration of a new lineage. Every lineage stores its own copy, so changing this
+/// never changes a lineage that already exists.
+fn config() -> LineageConfig {
+    // Two inputs (the bias is added by Tyrosine itself) and one output. The same seed,
+    // configuration and fitness always give the same results.
+    LineageConfig::new(2, 1)
+        .population(150)
+        .seed(1)
+        .neat(NeatConfig {
+            compatibility_threshold: 3.0,
+            // target_species: Some(10), // steer the number of species automatically
+            ..NeatConfig::default()
+        })
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let project: Project = match Project::open(PROJECT) {
@@ -45,9 +60,7 @@ fn main() -> ExitCode {
         }
     };
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["new"] => LineageConfig::from_toml_file("tyrosine.toml")
-            .and_then(|config| project.create_lineage(config))
-            .and_then(evolve),
+        ["new"] => project.create_lineage(config()).and_then(evolve),
         ["resume", id] => project.lineage(id).and_then(evolve),
         ["fork", id, generation] => match generation.parse() {
             // Reading a lineage never locks it, so this works even while it is evolving.
@@ -96,12 +109,13 @@ fn evolve(mut lineage: Lineage) -> Result<(), TyrosineError> {
         })?;
 
         if solves_xor(&summary.best) {
-            std::fs::write("winner.dot", summary.best.to_dot()).expect("can write winner.dot");
             println!(
-                "solved in generation {} by individual {}; the network is in winner.dot \
-                 (render with `dot -Tpng winner.dot -o winner.png`)",
+                "solved in generation {} by individual {}",
                 summary.generation, summary.best_id
             );
+            for (inputs, _) in &XOR {
+                println!("  {inputs:?} -> {:.3}", summary.best.activate(inputs)[0]);
+            }
             let ancestry = lineage.ancestry(summary.best_id)?;
             println!(
                 "its ancestry: {} ancestors over {} generations",

@@ -7,16 +7,18 @@
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog
 
 from support import SERVER, Client, score_randomly, spawned_server, xor
 from tyrosine_manager.app import Window
 from tyrosine_manager.lineage_page import IndividualTable
 from tyrosine_manager.links import INDIVIDUAL, LINKS, parent_ids
-from tyrosine_manager.network import Network, layout
+from tyrosine_manager.network import Network, layout, to_dot
 
 app = QApplication.instance() or QApplication([])
 ID, FITNESS, SPECIES, PARENTS, BORN, POSITION = range(6)
@@ -160,6 +162,33 @@ class LineagePageTest(unittest.TestCase):
             self.assertEqual(len(set(places.values())), len(genome["nodes"]))
             for c in genome["connections"]:
                 self.assertLess(places[c["source"]][0], places[c["target"]][0])
+
+    def test_dot(self):
+        def connection(innovation, source, target, weight, enabled=True):
+            return {"innovation": innovation, "source": source, "target": target,
+                    "weight": weight, "enabled": enabled}
+
+        genome = {"nodes": [{"id": i, "kind": k} for i, k in
+                            enumerate(("Bias", "Input", "Input", "Output", "Hidden"))],
+                  "connections": [connection(0, 1, 4, 1.0), connection(1, 2, 3, -0.5),
+                                  connection(2, 4, 3, 0.25), connection(3, 1, 3, 2.0, False)]}
+        text = to_dot(genome)
+        for line in ('n0 [label="bias", shape=box];', 'n3 [label="out 0", shape=doublecircle];',
+                     'n4 [label="h4", shape=circle];', "{ rank=min; n1; n2; }", "{ rank=max; n3; }",
+                     'n2 -> n3 [label="-0.500", color="#c04020", fontcolor="#c04020"];',
+                     ('n1 -> n3 [label="2.000", color="#999999", fontcolor="#999999", '
+                      "style=dashed];")):
+            self.assertIn(f"  {line}\n", text)
+        self.assertEqual(text.count("->"), 4)
+
+        view = self.page.individual
+        view.show_individual({"id": 5, "fitness": 1.0, "species": 0, "born": 0, "parents": "None"},
+                             genome)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "network.dot"
+            with mock.patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), "")):
+                view._export()
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
 
     def test_family(self):
         self.page.show_generation(18)

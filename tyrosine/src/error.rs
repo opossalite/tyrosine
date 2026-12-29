@@ -4,20 +4,18 @@
 
 //! Structured errors returned by the public API.
 
-use thiserror::Error;
+use std::fmt;
 
 /// Every error the public API can return. Public operations never panic on bad input:
 /// they return one of these instead.
-#[derive(Debug, Error, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum TyrosineError {
     /// A configuration value is out of range or inconsistent.
-    #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
     /// An input vector had the wrong number of values. `row` says which row of a batch
     /// it was, or is `None` for a single input vector.
-    #[error("expected {expected} input values, got {actual}{}", row_suffix(*.row))]
     InputLength {
         /// The number of input values the network takes (not counting the bias).
         expected: usize,
@@ -29,7 +27,6 @@ pub enum TyrosineError {
 
     /// A batch had the wrong size: the number of rows for calls that take rows, the
     /// number of values for calls that take flat buffers (inputs or outputs).
-    #[error("expected a batch of {expected}, got {actual}")]
     BatchLength {
         /// The size that was required.
         expected: usize,
@@ -38,7 +35,6 @@ pub enum TyrosineError {
     },
 
     /// The fitness array did not contain exactly one value per individual.
-    #[error("expected {expected} fitness values, got {actual}")]
     FitnessLength {
         /// The population size.
         expected: usize,
@@ -47,7 +43,6 @@ pub enum TyrosineError {
     },
 
     /// A fitness value was NaN or infinite.
-    #[error("fitness value at position {position} is not finite ({value})")]
     NonFiniteFitness {
         /// The population position of the offending value.
         position: usize,
@@ -57,7 +52,6 @@ pub enum TyrosineError {
 
     /// Reading or writing a file failed. Nothing changed: every operation that writes has
     /// exactly one write that counts, and it either happened completely or not at all.
-    #[error("could not access {path}: {message}")]
     Persistence {
         /// The file that could not be accessed, relative to the project folder.
         path: String,
@@ -66,7 +60,6 @@ pub enum TyrosineError {
     },
 
     /// A persistence file exists but its contents are invalid.
-    #[error("{path} is corrupt: {message}")]
     Corrupt {
         /// The corrupt file, relative to the persistence root.
         path: String,
@@ -75,9 +68,6 @@ pub enum TyrosineError {
     },
 
     /// A persistence file was written by a newer Tyrosine.
-    #[error(
-        "{path} has format version {found}, but this version of Tyrosine reads up to {supported}"
-    )]
     UnsupportedFormat {
         /// The file, relative to the persistence root.
         path: String,
@@ -87,50 +77,20 @@ pub enum TyrosineError {
         supported: u16,
     },
 
-    /// The lineage was evolved by an older Tyrosine with another activation function than
-    /// `tanh`, the only one there is now. Its networks would compute something else, so
-    /// it cannot be opened.
-    #[error(
-        "lineage {id} was evolved with the activation function {activation}, but this version of Tyrosine only has tanh"
-    )]
-    UnsupportedActivation {
-        /// The lineage ID.
-        id: String,
-        /// The activation function it was evolved with.
-        activation: String,
-    },
-
-    /// A new lineage has fewer inputs or outputs than one of the individuals it should
-    /// start from. More are allowed.
-    #[error(
-        "individual {pick} of the chosen ones has {num_inputs} inputs and {num_outputs} outputs; the new lineage needs at least as many"
-    )]
-    PickShape {
-        /// Which of the chosen individuals, counted from 0.
-        pick: usize,
-        /// Its number of inputs.
-        num_inputs: usize,
-        /// Its number of outputs.
-        num_outputs: usize,
-    },
-
     /// There is no project with this name (only the server reports this: opening a
     /// project from the library creates it).
-    #[error("{path} is not a Tyrosine project")]
     ProjectNotFound {
         /// The folder that was asked for.
         path: String,
     },
 
     /// A project name is not 1 to 64 ASCII letters, digits, `-` or `_`.
-    #[error("`{name}` is not a valid project name (use 1 to 64 letters, digits, - or _)")]
     InvalidProjectName {
         /// The name that was given.
         name: String,
     },
 
     /// No lineage with this ID exists in the project.
-    #[error("no lineage with ID {id}")]
     LineageNotFound {
         /// The lineage ID that was asked for.
         id: String,
@@ -138,14 +98,12 @@ pub enum TyrosineError {
 
     /// Another [`Lineage`](crate::Lineage) already has this lineage open, in this or
     /// another process.
-    #[error("lineage {id} is already open elsewhere")]
     LineageBusy {
         /// The lineage ID.
         id: String,
     },
 
     /// No evaluated generation of the lineage contains this individual.
-    #[error("lineage {lineage} has no evaluated individual {individual}")]
     IndividualNotFound {
         /// The lineage that was searched.
         lineage: String,
@@ -154,7 +112,6 @@ pub enum TyrosineError {
     },
 
     /// The lineage has no evaluated generation with this number.
-    #[error("lineage {lineage} has no evaluated generation {generation}")]
     GenerationNotFound {
         /// The lineage that was searched.
         lineage: String,
@@ -163,7 +120,6 @@ pub enum TyrosineError {
     },
 
     /// A population position was outside `0..population_size`.
-    #[error("position {position} is out of range for a population of {size}")]
     PositionOutOfRange {
         /// The position that was asked for.
         position: usize,
@@ -171,6 +127,78 @@ pub enum TyrosineError {
         size: usize,
     },
 }
+
+impl fmt::Display for TyrosineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TyrosineError::InvalidConfig(message) => write!(f, "invalid configuration: {message}"),
+            TyrosineError::InputLength {
+                expected,
+                actual,
+                row,
+            } => {
+                write!(f, "expected {expected} input values, got {actual}")?;
+                match row {
+                    Some(row) => write!(f, " (in row {row})"),
+                    None => Ok(()),
+                }
+            }
+            TyrosineError::BatchLength { expected, actual } => {
+                write!(f, "expected a batch of {expected}, got {actual}")
+            }
+            TyrosineError::FitnessLength { expected, actual } => {
+                write!(f, "expected {expected} fitness values, got {actual}")
+            }
+            TyrosineError::NonFiniteFitness { position, value } => write!(
+                f,
+                "fitness value at position {position} is not finite ({value})"
+            ),
+            TyrosineError::Persistence { path, message } => {
+                write!(f, "could not access {path}: {message}")
+            }
+            TyrosineError::Corrupt { path, message } => write!(f, "{path} is corrupt: {message}"),
+            TyrosineError::UnsupportedFormat {
+                path,
+                found,
+                supported,
+            } => write!(
+                f,
+                "{path} has format version {found}, but this version of Tyrosine reads up to {supported}"
+            ),
+            TyrosineError::ProjectNotFound { path } => {
+                write!(f, "{path} is not a Tyrosine project")
+            }
+            TyrosineError::InvalidProjectName { name } => write!(
+                f,
+                "`{name}` is not a valid project name (use 1 to 64 letters, digits, - or _)"
+            ),
+            TyrosineError::LineageNotFound { id } => write!(f, "no lineage with ID {id}"),
+            TyrosineError::LineageBusy { id } => {
+                write!(f, "lineage {id} is already open elsewhere")
+            }
+            TyrosineError::IndividualNotFound {
+                lineage,
+                individual,
+            } => write!(
+                f,
+                "lineage {lineage} has no evaluated individual {individual}"
+            ),
+            TyrosineError::GenerationNotFound {
+                lineage,
+                generation,
+            } => write!(
+                f,
+                "lineage {lineage} has no evaluated generation {generation}"
+            ),
+            TyrosineError::PositionOutOfRange { position, size } => write!(
+                f,
+                "position {position} is out of range for a population of {size}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TyrosineError {}
 
 impl TyrosineError {
     /// A short, stable, machine-readable name for the kind of error, in `snake_case`.
@@ -187,8 +215,6 @@ impl TyrosineError {
             TyrosineError::Persistence { .. } => "persistence",
             TyrosineError::Corrupt { .. } => "corrupt",
             TyrosineError::UnsupportedFormat { .. } => "unsupported_format",
-            TyrosineError::UnsupportedActivation { .. } => "unsupported_activation",
-            TyrosineError::PickShape { .. } => "pick_shape",
             TyrosineError::ProjectNotFound { .. } => "project_not_found",
             TyrosineError::InvalidProjectName { .. } => "invalid_project_name",
             TyrosineError::LineageNotFound { .. } => "lineage_not_found",
@@ -198,10 +224,6 @@ impl TyrosineError {
             TyrosineError::PositionOutOfRange { .. } => "position_out_of_range",
         }
     }
-}
-
-fn row_suffix(row: Option<usize>) -> String {
-    row.map_or_else(String::new, |r| format!(" (in row {r})"))
 }
 
 #[cfg(test)]
@@ -248,15 +270,6 @@ mod tests {
                 found: 0,
                 supported: 0,
             },
-            TyrosineError::UnsupportedActivation {
-                id: s(),
-                activation: s(),
-            },
-            TyrosineError::PickShape {
-                pick: 0,
-                num_inputs: 0,
-                num_outputs: 0,
-            },
             TyrosineError::LineageNotFound { id: s() },
             TyrosineError::LineageBusy { id: s() },
             TyrosineError::IndividualNotFound {
@@ -293,8 +306,6 @@ mod tests {
             TyrosineError::PositionOutOfRange { .. } => 12,
             TyrosineError::ProjectNotFound { .. } => 13,
             TyrosineError::InvalidProjectName { .. } => 14,
-            TyrosineError::UnsupportedActivation { .. } => 15,
-            TyrosineError::PickShape { .. } => 16,
         }
     }
 
@@ -316,5 +327,115 @@ mod tests {
         codes.sort_unstable();
         codes.dedup();
         assert_eq!(codes.len(), variants.len(), "codes must be distinct");
+    }
+
+    #[test]
+    fn messages_say_what_is_wrong() {
+        // Every field has its own value, so a mix-up of two fields shows.
+        let cases = [
+            (
+                TyrosineError::InvalidConfig("bad".into()),
+                "invalid configuration: bad",
+            ),
+            (
+                TyrosineError::InputLength {
+                    expected: 3,
+                    actual: 4,
+                    row: None,
+                },
+                "expected 3 input values, got 4",
+            ),
+            (
+                TyrosineError::InputLength {
+                    expected: 3,
+                    actual: 4,
+                    row: Some(5),
+                },
+                "expected 3 input values, got 4 (in row 5)",
+            ),
+            (
+                TyrosineError::BatchLength {
+                    expected: 3,
+                    actual: 4,
+                },
+                "expected a batch of 3, got 4",
+            ),
+            (
+                TyrosineError::FitnessLength {
+                    expected: 3,
+                    actual: 4,
+                },
+                "expected 3 fitness values, got 4",
+            ),
+            (
+                TyrosineError::NonFiniteFitness {
+                    position: 3,
+                    value: f64::NAN,
+                },
+                "fitness value at position 3 is not finite (NaN)",
+            ),
+            (
+                TyrosineError::Persistence {
+                    path: "a".into(),
+                    message: "b".into(),
+                },
+                "could not access a: b",
+            ),
+            (
+                TyrosineError::Corrupt {
+                    path: "a".into(),
+                    message: "b".into(),
+                },
+                "a is corrupt: b",
+            ),
+            (
+                TyrosineError::UnsupportedFormat {
+                    path: "a".into(),
+                    found: 3,
+                    supported: 2,
+                },
+                "a has format version 3, but this version of Tyrosine reads up to 2",
+            ),
+            (
+                TyrosineError::ProjectNotFound { path: "a".into() },
+                "a is not a Tyrosine project",
+            ),
+            (
+                TyrosineError::InvalidProjectName { name: "a".into() },
+                "`a` is not a valid project name (use 1 to 64 letters, digits, - or _)",
+            ),
+            (
+                TyrosineError::LineageNotFound { id: "a".into() },
+                "no lineage with ID a",
+            ),
+            (
+                TyrosineError::LineageBusy { id: "a".into() },
+                "lineage a is already open elsewhere",
+            ),
+            (
+                TyrosineError::IndividualNotFound {
+                    lineage: "a".into(),
+                    individual: 3,
+                },
+                "lineage a has no evaluated individual 3",
+            ),
+            (
+                TyrosineError::GenerationNotFound {
+                    lineage: "a".into(),
+                    generation: 3,
+                },
+                "lineage a has no evaluated generation 3",
+            ),
+            (
+                TyrosineError::PositionOutOfRange {
+                    position: 3,
+                    size: 2,
+                },
+                "position 3 is out of range for a population of 2",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+        }
     }
 }

@@ -50,7 +50,7 @@ defmodule TyrosineClient do
 
   defstruct [:pid, :server_version]
 
-  @protocol_version 2
+  @protocol_version 3
 
   # --- Connecting ---
 

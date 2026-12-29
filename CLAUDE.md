@@ -23,10 +23,8 @@ IPC server planned so other languages can use it.
   ```sh
   cargo fmt --all --check
   cargo clippy --workspace --all-targets -- -D warnings
-  cargo clippy --workspace --all-targets --all-features -- -D warnings
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   cargo test --workspace --release
-  cargo test --workspace --release --all-features
   ```
   The example projects in `examples/` are separate Cargo projects (outside the
   workspace); if you touch them or the public API, also run `cargo fmt --check` and
@@ -34,11 +32,15 @@ IPC server planned so other languages can use it.
   `examples` job runs all three end to end.
 - A change to a file format in `src/persist.rs` must raise that kind's format version
   (except a new optional field that older versions can safely ignore, in a file with named
-  fields) and update the Python reader, `tyrosine-manager/tyrosine_manager/files.py`. Its test
-  compares the two (`tyrosine-manager/README.md`); run it if you touch either, or
+  fields) and update `tyrosine-manager`, which reads and writes these files itself
+  (`tyrosine_manager/files.py` and `changes.py`). `changes.py` also repeats the defaults and
+  checks of `NeatConfig`. Its tests compare them with the library
+  (`tyrosine-manager/README.md`); run them if you touch any of these, or
   species allocation in `population.rs` and `selection.rs`.
 - The user-facing documentation is `docs/USER_GUIDE.md`. Keep it in step with any
   change users can see (API, settings, server options, protocol, files on disk).
+- No Cargo features in `tyrosine` or `tyrosine-server` (no `[features]`, no optional
+  dependencies): everything is always built.
 - Work directly on `master`. Commit only when the maintainer asks.
 - Every new Rust file starts with the MPL-2.0 notice (copy it from any existing file).
 

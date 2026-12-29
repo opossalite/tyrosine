@@ -80,7 +80,7 @@ API/IPC → inspection → performance.
 | Errors | `TyrosineError` (F7) | Structured errors everywhere | Same goal. F7 becomes R19. |
 | Private fields | S10 | §11 public/private boundary | Same goal. S10 becomes R18. |
 | Other languages | Bring back pyo3 bindings (`notes.txt`) | `tyrosine-server` over IPC | **[REQ].** pyo3 is dropped. The server covers every language. |
-| Parallelism | Optional rayon evaluation | Allowed only if results stay deterministic | Only *activation* is parallelised (it is pure). Reproduction stays sequential (§2.5). |
+| Parallelism | Rayon evaluation | Allowed only if results stay deterministic | Only *activation* is parallelised (it is pure). Reproduction stays sequential (§2.5). |
 
 All other [AUDIT] items (B2–B15, D1–D18, F1, F3, F5, F10–F13, S1–S8, S11, S12) do not
 conflict with [REQ] and are kept.
@@ -136,8 +136,8 @@ species gets all P slots.
 - Migration: a reader accepts every `format_version` up to its own and upgrades old data
   through a chain of functions (`v1 → v2 → …`). Writing always uses the newest version.
   A version newer than the reader returns `Err(UnsupportedFormatVersion)`.
-- Human-written configuration uses TOML: `NeatConfig::from_toml_str` and
-  `RunConfig::from_toml_file`. The full config is also copied into `run.msgpack`, so later
+- Configuration is set in code or sent to the server. (The library also read TOML files
+  until December 2026; see "Dependency changes" in §6.) The full config is copied into `run.msgpack`, so later
   changes to the defaults cannot alter an existing run.
 
 ### 2.3 IPC framing and protocol ([REQ] §14.3)
@@ -198,9 +198,9 @@ species gets all P slots.
   `phenotypes` (`species.rs:56`). The order of the new population is defined by
   `(species id, offspring slot)`.
 - Reproduction stays **sequential**. Assigning innovation numbers depends on order, and
-  reproduction costs little next to evaluation. Only batch activation may run in parallel
-  (rayon, behind a feature flag). Activation is a pure function of the genome and the input,
-  and outputs are written by position, so the result does not depend on the thread count.
+  reproduction costs little next to evaluation. Only batch activation and the scoring in
+  `evolve_with_parallel` may run in parallel (rayon). Activation is a pure
+  function of the genome and the input, and outputs are written by position, so the result does not depend on the thread count.
 - Floating point: results must be **bit-identical on every operating system** (Q4,
   decided). Every sum is taken in genome (innovation) order, with no parallel reductions.
   Use the `libm` crate for `exp`/`tanh` and every other transcendental function, because the
@@ -363,7 +363,7 @@ See §4.
 | R11 | 6 | Full determinism (§2.5) | 2 |
 | R12 | 6 | The run seed is stored in `run.msgpack`; the RNG state is stored in `working.msgpack` | 6 |
 | R13 | 7 | Directory layout `root/manifest.msgpack`, `runs/<id>/{run,working}.msgpack`, `generations/generation-NNNNNN.msgpack`; the root is configurable | 6 |
-| R14 | 8 | MessagePack with an explicit format version and migrations; TOML for human-written config (§2.2) | 6 |
+| R14 | 8 | MessagePack with an explicit format version and migrations; TOML for human-written config (removed from the library later) | 6 |
 | R15 | 8 | Persistence types separate from the internal types | 6 |
 | R16 | 9 | Atomic writes, a transactional `evolve`, crash recovery (§2.6) | 6 |
 | R17 | 10 | IPC server exposing the full public API; handshake and structured errors (§2.3, §2.4) | 7 |
@@ -377,7 +377,7 @@ See §4.
 
 | ID | Item | Phase |
 |---|---|---|
-| F1 | `NeatConfig` holding every hyper-parameter: serde + TOML, validated, defaults from the paper. Replaces the `const`s | 2 |
+| F1 | `NeatConfig` holding every hyper-parameter: serde, validated, defaults from the paper. Replaces the `const`s | 2 |
 | F3 | Stagnation tracking (D8) | 4 |
 | F5 | Dynamic compatibility threshold aiming for a target species count (optional) | 8 (done, opt-in) |
 | F10 | `examples/xor.rs` (and later pole balancing), using only the public `Run` API | 3, 5 |
@@ -508,7 +508,7 @@ Choices made while implementing, none of which change a public interface:
   generation is `IndividualNotFound` until it has been evaluated.
 - Species in a `GenerationRecord` include that generation's fitness in `best_fitness`,
   as the next generation's species do.
-- TOML: unknown settings are rejected by comparing against the field names of
+- TOML (removed later, see "Dependency changes" below): unknown settings are rejected by comparing against the field names of
   `NeatConfig`, not with `deny_unknown_fields`, so reading saved runs is unchanged. TOML
   integers are signed 64-bit, so the largest seed a TOML file can hold is 2^63 − 1.
 
@@ -552,13 +552,15 @@ version stays 1.
 
 ### Phase 8: Extras and performance — done
 - **F12** Graphviz DOT export: `GenomeView::to_dot()` (done in Phase 5).
-- **Parallel batch activation** behind the `parallel` feature (rayon). Only the pure
+- **Parallel batch activation** behind the `parallel` feature (rayon; always on
+  since 0.12.0, see "Dependency changes" below). Only the pure
   activation is parallel; every length and position check runs sequentially first, so
   errors and outputs are identical for any thread count (`tests/parallel.rs`, determinism
   test (c): 1, 2, 3, 8 and 32 threads, bit-identical). Opt-in because rayon's overhead is
   larger than the work on tiny populations (the XOR test takes about twice as long with
   it). It pays off for big populations or networks (see the numbers below).
-- **criterion benchmarks** (`cargo bench`, `benches/neat.rs`): evolving one generation,
+- **criterion benchmarks** (`cargo bench`, `benches/neat.rs`; removed later, see
+  "Dependency changes" below): evolving one generation,
   activating the whole population, creating a run.
 - **S2** faster add-connection sampling, in two parts:
   1. The ancestor search for the cycle check is now linear in the genome (one pass to
@@ -620,6 +622,29 @@ configuration, `large genomes` has add-node 0.3 and add-connection 0.5):
 With stock settings, genomes stay small and S2 changes little; it matters when genomes
 grow. (The large-genomes runs also grow different genomes after S2 because the random
 numbers differ, so the connection counts are not exactly equal.)
+
+### Dependency changes (December 2026) — done
+Decided by the maintainer:
+- **`toml` removed**, and with it `NeatConfig::from_toml_str`, `LineageConfig::from_toml_str`
+  and `LineageConfig::from_toml_file`. The lineage manager still saves and loads its
+  settings as TOML, with Python's standard library.
+- **`criterion` and `benches/neat.rs` removed.** The numbers above came from them; to
+  measure again, restore the file from git history.
+- **Names and notes moved to `tyrosine-manager`**, in a text file per project
+  (`lineage_comments.txt`) that people can edit. The library does not know about it.
+- **`tyrosine-manager` works only on the files**, without the server. Starting a lineage from
+  chosen individuals, and sharing, moved there from the library and the server. The library
+  still opens such lineages. Before the Rust code was removed, 156 lineages made by both were
+  compared: they were identical.
+- **The manifest removed** (`manifest.msgpack`): reading the newest generation file of each
+  lineage is fast enough.
+- **DOT export moved to `tyrosine-manager`** (`to_dot` removed from `Network` and
+  `GenomeView`), and lineages from before `tanh` was the only activation function
+  (`lineage.msgpack` version 1) are no longer read.
+- **`thiserror` removed.** `error.rs` writes the messages itself; they are unchanged.
+- **The `parallel` feature removed; parallel activation is always on.** `rayon` is now a
+  normal dependency. It costs a few microseconds per batch for small populations. Scoring
+  on several threads is a separate method, `Lineage::evolve_with_parallel`.
 
 ### Release preparation (after Phase 8) — done
 - **User documentation**: `docs/USER_GUIDE.md` (library, server, where runs are saved and

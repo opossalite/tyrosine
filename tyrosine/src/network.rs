@@ -35,10 +35,7 @@ struct Step {
 ///
 /// Activation is stateless: every call starts from fresh node values. A `Network` is an
 /// owned, standalone value, so it can be kept and used after the population evolves.
-// Networks saved when the activation function was still a setting have an `activation`
-// field. Refusing it keeps them from silently computing something else.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Network {
     num_inputs: usize,
     num_slots: usize,
@@ -148,64 +145,6 @@ impl Network {
         self.output_slots.len()
     }
 
-    /// The network as a [Graphviz](https://graphviz.org) `digraph`, for drawing with
-    /// `dot -Tsvg` (or `-Tpng`).
-    ///
-    /// Drawn like [`GenomeView::to_dot`](crate::GenomeView::to_dot), but from the
-    /// compiled network: only enabled connections are shown, and hidden nodes are
-    /// numbered in the order they are computed rather than by node ID. The text is the
-    /// same every time for the same network.
-    pub fn to_dot(&self) -> String {
-        use std::fmt::Write as _;
-
-        let mut out = String::from(
-            "digraph network {\n  rankdir=LR;\n  node [shape=circle, fontname=\"Helvetica\"];\n  edge [fontname=\"Helvetica\", fontsize=10];\n",
-        );
-        let _ = writeln!(out, "  n0 [label=\"bias\", shape=box];");
-        for i in 1..=self.num_inputs {
-            let _ = writeln!(out, "  n{i} [label=\"in {i}\", shape=box];");
-        }
-        let mut hidden = 0;
-        for step in &self.steps {
-            match self.output_slots.iter().position(|&s| s == step.slot) {
-                Some(o) => {
-                    let _ = writeln!(
-                        out,
-                        "  n{} [label=\"out {o}\", shape=doublecircle];",
-                        step.slot
-                    );
-                }
-                None => {
-                    hidden += 1;
-                    let _ = writeln!(out, "  n{} [label=\"h{hidden}\"];", step.slot);
-                }
-            }
-        }
-        let inputs: String = (1..=self.num_inputs).map(|i| format!(" n{i};")).collect();
-        if !inputs.is_empty() {
-            let _ = writeln!(out, "  {{ rank=min;{inputs} }}");
-        }
-        let outputs: String = self
-            .output_slots
-            .iter()
-            .map(|s| format!(" n{s};"))
-            .collect();
-        let _ = writeln!(out, "  {{ rank=max;{outputs} }}");
-        for step in &self.steps {
-            let links = &self.links[step.start as usize..(step.start + step.len) as usize];
-            for &(source, weight) in links {
-                let color = if weight < 0.0 { "#c04020" } else { "#2060c0" };
-                let _ = writeln!(
-                    out,
-                    "  n{source} -> n{} [label=\"{weight:.3}\", color=\"{color}\", fontcolor=\"{color}\"];",
-                    step.slot
-                );
-            }
-        }
-        out.push_str("}\n");
-        out
-    }
-
     /// Compute the outputs for one input vector.
     ///
     /// ```
@@ -273,7 +212,7 @@ impl Network {
     }
 
     /// Compute the outputs. The lengths are checked already.
-    pub(crate) fn run(&self, inputs: &[f64], outputs: &mut [f64], scratch: &mut Vec<f64>) {
+    fn run(&self, inputs: &[f64], outputs: &mut [f64], scratch: &mut Vec<f64>) {
         scratch.clear();
         scratch.resize(self.num_slots, 0.0);
         scratch[0] = 1.0;
@@ -291,13 +230,6 @@ impl Network {
             *out = scratch[slot as usize];
         }
     }
-}
-
-/// Run `f` with this thread's scratch buffer, for activating many networks in a row
-/// with one lookup of the thread-local buffer.
-#[cfg(not(feature = "parallel"))]
-pub(crate) fn with_scratch<R>(f: impl FnOnce(&mut Vec<f64>) -> R) -> R {
-    SCRATCH.with_borrow_mut(f)
 }
 
 #[cfg(test)]
@@ -357,40 +289,6 @@ mod tests {
                 actual: 3
             })
         );
-    }
-
-    #[test]
-    fn draws_the_enabled_connections() {
-        // inputs 1, 2; output 3; hidden 4. 1→3, 2→4, 4→3 (negative), bias→4; 2→3 disabled.
-        let g = Genome::from_parts(
-            2,
-            1,
-            &[4],
-            &[
-                (0, 1, 3, 1.0, true),
-                (1, 2, 4, 2.0, true),
-                (2, 4, 3, -3.0, true),
-                (3, 0, 4, -1.0, true),
-                (4, 2, 3, 5.0, false),
-            ],
-        );
-        let dot = Network::from_genome(&g).to_dot();
-        // Slots: bias 0, inputs 1 and 2, then hidden 4 (slot 3), then the output (slot 4).
-        assert!(dot.contains("n3 [label=\"h1\"]"), "{dot}");
-        assert!(
-            dot.contains("n4 [label=\"out 0\", shape=doublecircle]"),
-            "{dot}"
-        );
-        assert!(
-            dot.contains("n3 -> n4 [label=\"-3.000\", color=\"#c04020\""),
-            "{dot}"
-        );
-        assert_eq!(
-            dot.matches("->").count(),
-            4,
-            "the disabled connection is left out"
-        );
-        assert_eq!(dot, Network::from_genome(&g).to_dot());
     }
 
     #[test]

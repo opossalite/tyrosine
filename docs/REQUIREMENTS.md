@@ -44,6 +44,8 @@ The server's IPC interface should be functionally equivalent to importing the Ru
 
 A separate "tyrosine-client" crate is not currently planned.
 
+Neither crate may have Cargo features, for simplicity: there is one build, and everything is always included.
+
 Future companion application
 
 A Tyrosine runs and generations manager, potentially written in Rust or another language.
@@ -232,7 +234,6 @@ Use one historical directory containing independent evolution runs.
 Suggested structure:
 
 tyrosine/
-├── manifest.msgpack
 └── runs/
     └── <run-id>/
         ├── run.msgpack
@@ -243,10 +244,6 @@ tyrosine/
             └── generation-000002.msgpack
 
 The root directory should be configurable.
-
-manifest.msgpack
-
-Contains information needed to identify and index available runs.
 
 run.msgpack
 
@@ -310,8 +307,6 @@ Do not use JSON for generation history or wrap binary genome data in base64.
 
 MessagePack provides compact structured serialization without requiring repeated textual field names or base64 encoding.
 
-Use TOML for human-authored configuration files where appropriate.
-
 Persistence structures should be separated from internal implementation structures so that serialization formats and schemas can evolve independently.
 
 Include explicit format-version information.
@@ -324,7 +319,6 @@ All file edits must be atomic.
 
 This includes:
 
-- Creating and updating the run manifest.
 - Creating and updating run metadata.
 - Saving working state.
 - Saving generation files.

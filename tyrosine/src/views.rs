@@ -9,10 +9,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::founders::Founder;
 use crate::generation::GenerationSummary;
 use crate::genome::{Genome, Innovation, NodeId, NodeKind};
 use crate::lineage::{ForkOrigin, LineageConfig, LineageId};
+use crate::persist::v1;
 use crate::population::{IndividualId, Parents};
 use crate::species::{Species, SpeciesId};
 
@@ -39,14 +39,39 @@ pub struct LineageSummary {
     /// lineage is deleted: if a fork is older than the lineage it names in
     /// `forked_from`, it was forked from an earlier one with the same ID.
     pub created_at: Option<u64>,
-    /// The name given with [`Project::set_label`](crate::Project::set_label), or empty.
-    pub name: String,
-    /// The notes given with [`Project::set_label`](crate::Project::set_label), or empty.
-    pub notes: String,
-    /// The individuals generation 0 was made from (see
-    /// [`Project::create_lineage_from`](crate::Project::create_lineage_from)). Empty if
-    /// it was made from random networks.
+    /// The evolved individuals generation 0 was made from. Empty if it was made from random
+    /// networks, as by [`Project::create_lineage`](crate::Project::create_lineage);
+    /// `tyrosine-manager` can create lineages with founders.
     pub founders: Vec<Founder>,
+}
+
+/// One of the individuals a lineage started from. Founder `i` is the individual with the
+/// ID `i`, in generation 0.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Founder {
+    /// The name of the project's folder it came from. Empty if it came from a shared file.
+    pub project: String,
+    /// The lineage it came from.
+    pub lineage: LineageId,
+    /// The generation it was chosen from.
+    pub generation: u64,
+    /// Its ID there.
+    pub individual: IndividualId,
+    /// Its fitness there. Fitness from different environments cannot be compared.
+    pub fitness: f64,
+}
+
+impl From<&v1::FounderRecord> for Founder {
+    fn from(r: &v1::FounderRecord) -> Founder {
+        Founder {
+            project: r.project.clone(),
+            lineage: r.lineage.clone(),
+            generation: r.generation,
+            individual: r.individual,
+            fitness: r.fitness,
+        }
+    }
 }
 
 /// One individual of a generation, as plain data.
@@ -146,62 +171,6 @@ pub struct SpeciesView {
 }
 
 impl GenomeView {
-    /// The genome as a [Graphviz](https://graphviz.org) `digraph`, for drawing with
-    /// `dot -Tsvg`.
-    ///
-    /// Inputs are on the left and outputs on the right. Connection labels show the
-    /// weight to three decimals; positive weights are blue and negative ones red, and
-    /// disabled connections are dashed and grey. The text is the same every time for
-    /// the same genome.
-    pub fn to_dot(&self) -> String {
-        use std::fmt::Write as _;
-
-        let mut inputs = Vec::new();
-        let mut outputs = Vec::new();
-        let mut out = String::from(
-            "digraph genome {\n  rankdir=LR;\n  node [shape=circle, fontname=\"Helvetica\"];\n  edge [fontname=\"Helvetica\", fontsize=10];\n",
-        );
-        let mut next_output = 0;
-        for node in &self.nodes {
-            let (label, shape) = match node.kind {
-                NodeKind::Bias => ("bias".to_owned(), "box"),
-                NodeKind::Input => {
-                    inputs.push(node.id);
-                    (format!("in {}", node.id), "box")
-                }
-                NodeKind::Output => {
-                    outputs.push(node.id);
-                    next_output += 1;
-                    (format!("out {}", next_output - 1), "doublecircle")
-                }
-                NodeKind::Hidden => (format!("h{}", node.id), "circle"),
-            };
-            let _ = writeln!(out, "  n{} [label=\"{label}\", shape={shape}];", node.id);
-        }
-        for (rank, ids) in [("min", &inputs), ("max", &outputs)] {
-            if !ids.is_empty() {
-                let list: String = ids.iter().map(|id| format!(" n{id};")).collect();
-                let _ = writeln!(out, "  {{ rank={rank};{list} }}");
-            }
-        }
-        for c in &self.connections {
-            let style = if !c.enabled {
-                "style=dashed, color=\"#999999\", fontcolor=\"#999999\""
-            } else if c.weight < 0.0 {
-                "color=\"#c04020\", fontcolor=\"#c04020\""
-            } else {
-                "color=\"#2060c0\", fontcolor=\"#2060c0\""
-            };
-            let _ = writeln!(
-                out,
-                "  n{} -> n{} [label=\"{:.3}\", tooltip=\"innovation {}\", {style}];",
-                c.source, c.target, c.weight, c.innovation
-            );
-        }
-        out.push_str("}\n");
-        out
-    }
-
     pub(crate) fn from_genome(genome: &Genome) -> GenomeView {
         GenomeView {
             nodes: genome
@@ -246,105 +215,5 @@ impl SpeciesView {
             share: stats.as_ref().map(|s| s.share),
             offspring: stats.map(|s| s.offspring),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn node(id: NodeId, kind: NodeKind) -> NodeView {
-        NodeView { id, kind }
-    }
-
-    fn connection(
-        innovation: u64,
-        source: NodeId,
-        target: NodeId,
-        weight: f64,
-        enabled: bool,
-    ) -> ConnectionView {
-        ConnectionView {
-            innovation,
-            source,
-            target,
-            weight,
-            enabled,
-        }
-    }
-
-    /// bias(0), inputs 1-2, output 3, hidden 4; one of each kind of connection.
-    fn small_genome() -> GenomeView {
-        GenomeView {
-            nodes: vec![
-                node(0, NodeKind::Bias),
-                node(1, NodeKind::Input),
-                node(2, NodeKind::Input),
-                node(3, NodeKind::Output),
-                node(4, NodeKind::Hidden),
-            ],
-            connections: vec![
-                connection(0, 1, 4, 1.0, true),
-                connection(1, 2, 3, -0.5, true),
-                connection(2, 4, 3, 0.25, true),
-                connection(3, 1, 3, 2.0, false),
-            ],
-        }
-    }
-
-    #[test]
-    fn dot_output_for_a_small_genome() {
-        let expected = "\
-digraph genome {
-  rankdir=LR;
-  node [shape=circle, fontname=\"Helvetica\"];
-  edge [fontname=\"Helvetica\", fontsize=10];
-  n0 [label=\"bias\", shape=box];
-  n1 [label=\"in 1\", shape=box];
-  n2 [label=\"in 2\", shape=box];
-  n3 [label=\"out 0\", shape=doublecircle];
-  n4 [label=\"h4\", shape=circle];
-  { rank=min; n1; n2; }
-  { rank=max; n3; }
-  n1 -> n4 [label=\"1.000\", tooltip=\"innovation 0\", color=\"#2060c0\", fontcolor=\"#2060c0\"];
-  n2 -> n3 [label=\"-0.500\", tooltip=\"innovation 1\", color=\"#c04020\", fontcolor=\"#c04020\"];
-  n4 -> n3 [label=\"0.250\", tooltip=\"innovation 2\", color=\"#2060c0\", fontcolor=\"#2060c0\"];
-  n1 -> n3 [label=\"2.000\", tooltip=\"innovation 3\", style=dashed, color=\"#999999\", fontcolor=\"#999999\"];
-}
-";
-        assert_eq!(small_genome().to_dot(), expected);
-    }
-
-    #[test]
-    fn dot_output_is_deterministic_and_complete() {
-        let genome = small_genome();
-        let dot = genome.to_dot();
-        assert_eq!(dot, genome.clone().to_dot());
-        assert_eq!(dot.matches(" -> ").count(), genome.connections.len());
-        assert_eq!(
-            dot.matches("[label=\"").count(),
-            genome.nodes.len() + genome.connections.len()
-        );
-        assert_eq!(
-            dot.matches("style=dashed").count(),
-            1,
-            "only the disabled connection"
-        );
-        assert_eq!(dot.matches('{').count(), dot.matches('}').count());
-    }
-
-    #[test]
-    fn a_genome_without_connections_is_valid_dot() {
-        let genome = GenomeView {
-            nodes: vec![
-                node(0, NodeKind::Bias),
-                node(1, NodeKind::Input),
-                node(2, NodeKind::Output),
-            ],
-            connections: vec![],
-        };
-        let dot = genome.to_dot();
-        assert!(dot.starts_with("digraph genome {") && dot.ends_with("}\n"));
-        assert!(!dot.contains("->"));
     }
 }

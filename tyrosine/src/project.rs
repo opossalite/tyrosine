@@ -20,11 +20,7 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime};
 
 use crate::error::TyrosineError;
-use crate::founders::{Pick, founders_from_picks, founders_from_shared};
-use crate::lineage::{
-    self, Lineage, LineageConfig, LineageHistory, is_plain_name, lineage_summary, read_lineage_file,
-};
-use crate::manifest;
+use crate::lineage::{self, Lineage, LineageConfig, LineageHistory, io_error, is_plain_name};
 use crate::storage::{DirStorage, Storage};
 use crate::views::LineageSummary;
 
@@ -201,24 +197,19 @@ impl Project {
     ///
     /// Folders without a `lineage.msgpack` are skipped: they are left over from a crash
     /// while creating a lineage. A lineage whose `lineage.msgpack` exists but cannot be
-    /// read is an error, so damage is never hidden. Always what is on disk: the
-    /// manifest's cached best fitness is used only when it agrees with the generation
-    /// files.
+    /// read is an error, so damage is never hidden.
     pub fn lineages(&self) -> Result<Vec<LineageSummary>, TyrosineError> {
-        let cache = manifest::read(self.storage.as_ref()).unwrap_or_default();
         let ids = self
             .storage
             .list("lineages")
-            .map_err(|e| crate::lineage::io_error("lineages", e))?;
+            .map_err(|e| io_error("lineages", e))?;
         let mut lineages = Vec::new();
         for id in ids {
-            match read_lineage_file(self.storage.as_ref(), &id) {
-                Ok(_) => {}
-                Err(TyrosineError::LineageNotFound { .. }) => continue,
+            match self.inspect_lineage(&id) {
+                Ok(lineage) => lineages.push(lineage.summary()?),
+                Err(TyrosineError::LineageNotFound { .. }) => {}
                 Err(e) => return Err(e),
             }
-            let cached = cache.lineages.iter().find(|e| e.id == id);
-            lineages.push(lineage_summary(&self.storage, &id, cached)?);
         }
         Ok(lineages)
     }
@@ -226,81 +217,7 @@ impl Project {
     /// Create a lineage with the next free ID (`000001`, `000002`, …) and open it.
     /// Its current generation is generation 0, made from the seed.
     pub fn create_lineage(&self, config: LineageConfig) -> Result<Lineage, TyrosineError> {
-        Lineage::create_in(self.storage.clone(), config, Vec::new(), self.temp.clone())
-    }
-
-    /// Create a lineage that starts from evolved individuals, and open it.
-    ///
-    /// The picks can come from any lineages, also of other projects, even with different
-    /// numbers of inputs and outputs. Each one founds its own species: generation 0 is the
-    /// picks, unchanged, with the IDs `0..n`, and mutated copies of each to fill the
-    /// population. Nothing is scored yet, so they compete on equal terms in whatever
-    /// environment you evaluate them in. The picked lineages are not changed, and not
-    /// needed afterwards.
-    ///
-    /// Get a suitable `config` from [`LineageConfig::for_picks`]. It needs at least as
-    /// many inputs and outputs as every pick ([`TyrosineError::PickShape`]), and room for
-    /// every pick. Input 1 of every pick becomes input 1 of the new lineage and so on, so
-    /// the inputs must mean the same thing to all of them.
-    ///
-    /// ```
-    /// use tyrosine::{LineageConfig, Pick, Project};
-    ///
-    /// let project = Project::temporary().unwrap();
-    /// for seed in [1, 2] {
-    ///     let mut lineage = project.create_lineage(LineageConfig::new(2, 1).seed(seed)).unwrap();
-    ///     lineage.evolve_with(|network| network.activate(&[1.0, 0.0])[0]).unwrap();
-    /// }
-    /// // The best of generation 0 of both.
-    /// let a = project.inspect_lineage("000001").unwrap();
-    /// let b = project.inspect_lineage("000002").unwrap();
-    /// let picks = [&a, &b].map(|source| Pick {
-    ///     source,
-    ///     generation: 0,
-    ///     individual: source.generation(0).unwrap().best().unwrap().id(),
-    /// });
-    /// let config = LineageConfig::for_picks(&picks).unwrap().seed(7);
-    /// let lineage = project.create_lineage_from(config, &picks).unwrap();
-    /// assert_eq!(lineage.current().species().len(), 2);
-    /// ```
-    pub fn create_lineage_from(
-        &self,
-        config: LineageConfig,
-        picks: &[Pick<'_>],
-    ) -> Result<Lineage, TyrosineError> {
-        let founders = founders_from_picks(picks, &config)?;
-        Lineage::create_in(self.storage.clone(), config, founders, self.temp.clone())
-    }
-
-    /// Create a lineage from a shared file, and open it. `data` is what
-    /// [`Lineage::share_individual`] or [`Lineage::share_generation`] gave.
-    ///
-    /// Its generation 0 is what was shared, not yet scored, with the settings and seed of
-    /// the lineage it came from. To change those, use [`Project::import_with`]. Shared
-    /// files hold only data and are checked, so it is safe to import one from someone you
-    /// don't know.
-    pub fn import(&self, data: &[u8]) -> Result<Lineage, TyrosineError> {
-        self.import_shared(data, None)
-    }
-
-    /// [`Project::import`] with your own settings. Start from
-    /// [`LineageConfig::from_shared`]. There must be room for every shared individual, and
-    /// at least as many inputs and outputs as they have.
-    pub fn import_with(
-        &self,
-        data: &[u8],
-        config: LineageConfig,
-    ) -> Result<Lineage, TyrosineError> {
-        self.import_shared(data, Some(config))
-    }
-
-    fn import_shared(
-        &self,
-        data: &[u8],
-        config: Option<LineageConfig>,
-    ) -> Result<Lineage, TyrosineError> {
-        let (founders, config) = founders_from_shared(data, config)?;
-        Lineage::create_in(self.storage.clone(), config, founders, self.temp.clone())
+        Lineage::create_in(self.storage.clone(), config, self.temp.clone())
     }
 
     /// Delete a lineage for good. [`TyrosineError::LineageBusy`] if it is open in a
@@ -310,18 +227,6 @@ impl Project {
     /// can get the same ID.
     pub fn delete_lineage(&self, id: impl AsRef<str>) -> Result<(), TyrosineError> {
         lineage::delete_lineage(self.storage.as_ref(), id.as_ref())
-    }
-
-    /// Set the name and notes of a lineage, shown in its
-    /// [`LineageSummary`]. They are for people: nothing depends on them, and names don't
-    /// have to be unique. Works while the lineage is being evolved.
-    pub fn set_label(
-        &self,
-        id: impl AsRef<str>,
-        name: &str,
-        notes: &str,
-    ) -> Result<(), TyrosineError> {
-        lineage::set_label(self.storage.as_ref(), id.as_ref(), name, notes)
     }
 
     /// Open the lineage `id` to continue evolving it.

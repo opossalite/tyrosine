@@ -14,7 +14,8 @@ import unittest
 import msgpack
 
 from support import SERVER, Client, score_randomly, spawned_server, xor
-from tyrosine_manager import files
+from tyrosine_manager import changes, files
+from tyrosine_manager.basket import Pick
 
 
 class AgainstTheServer(unittest.TestCase):
@@ -51,12 +52,12 @@ class AgainstTheServer(unittest.TestCase):
         score_randomly(p.create_lineage(1, 1, population=1, seed=6), 3, 5, lambda r: r.random())
         score_randomly(p.inspect_lineage("000002").fork_from(9), 3, 6, lambda r: r.random())
         p.create_lineage(4, 3, population=10).close()  # nothing evaluated yet
-        p.set_label("000001", "a name", "notes\nwith two lines")
-        picks = [("main", i, g, p.inspect_lineage(i).generation(g).best().id)
-                 for i, g in (("000001", 29), ("000002", 3))]
-        score_randomly(p.create_lineage_from(picks), 12, 7, lambda r: r.random())
         cls.remote = p
         cls.local = files.projects(cls.root)[0]
+        picks = [Pick(cls.local, i, g, cls.local.generation(i, g)["summary"]["best_id"], 0.0, 0, 0)
+                 for i, g in (("000001", 29), ("000002", 3))]
+        founded = changes.create(cls.local, changes.suggest_config(picks), picks)
+        score_randomly(p.lineage(founded), 12, 7, lambda r: r.random())
 
     def ids(self):
         return self.local.lineage_ids()
@@ -65,10 +66,14 @@ class AgainstTheServer(unittest.TestCase):
         self.assertEqual([p.name for p in files.projects(self.root)], self.client.projects())
         self.assertEqual(len(self.ids()), 9)
         rows = self.local.lineages()
-        self.assertEqual([s for _, s, _ in rows], self.remote.lineages())
+
+        def unnamed(summaries):  # the library knows no names
+            return [{k: v for k, v in s.items() if k not in ("name", "notes")} for s in summaries]
+
+        self.assertEqual(unnamed(s for _, s, _ in rows), self.remote.lineages())
         self.assertEqual([i for i, _, _ in rows], self.ids())
-        # Without the manifest the generation files give the same answer.
-        self.assertEqual([self.local.lineage(i) for i in self.ids()], self.remote.lineages())
+        self.assertEqual(unnamed(self.local.lineage(i) for i in self.ids()),
+                         self.remote.lineages())
 
     def test_every_generation(self):
         stagnated = 0
@@ -214,18 +219,9 @@ class DamagedFiles(unittest.TestCase):
         with self.assertRaises(files.FileError):
             self.project.lineage("../000001")
 
-    def test_older_lineages_need_tanh(self):
-        def version_1(activation):
-            def change(envelope):
-                envelope["format_version"] = 1
-                envelope["body"]["config"]["activation"] = activation
-            return change
-
-        before = self.project.lineage("000001")
-        self.change(self.lineage / "lineage.msgpack", version_1("Tanh"))
-        self.assertEqual(self.project.lineage("000001"), before)
-        self.change(self.lineage / "lineage.msgpack", version_1("Relu"))
-        with self.assertRaisesRegex(files.FileError, "Relu"):
+    def test_too_old(self):
+        self.change(self.lineage / "lineage.msgpack", lambda e: e.update(format_version=1))
+        with self.assertRaisesRegex(files.FileError, "too old"):
             self.project.lineage("000001")
 
     def test_leftovers_are_ignored(self):
@@ -234,7 +230,6 @@ class DamagedFiles(unittest.TestCase):
         (self.lineage / "generations" / ".generation-000001.msgpack.tmp-1-1").touch()
         self.assertEqual(self.project.lineage_ids(), ["000001", "000002"])
         self.assertEqual(self.project.num_evaluated("000001"), 1)
-        (self.project.path / "manifest.msgpack").write_bytes(b"garbage")
         self.assertEqual(len(self.project.lineages()), 2)
 
 

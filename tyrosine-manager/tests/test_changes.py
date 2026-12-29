@@ -1,0 +1,326 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+"""Checks that Tyrosine accepts what the manager writes, and refuses what it refuses."""
+
+import copy
+import shutil
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest import mock
+
+import msgpack
+
+from support import SERVER, Client, ServerError, score_randomly, spawned_server
+from tyrosine_manager import changes, files
+from tyrosine_manager.basket import Pick
+from tyrosine_manager.changes import Problem
+from tyrosine_manager.network import Network
+
+GROWING = {"add_node_rate": 0.4, "add_connection_rate": 0.4}
+
+
+class ChangesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.root)
+        server = spawned_server(SERVER, str(cls.root))
+        cls.client = Client(server.__enter__())
+        cls.addClassCleanup(server.__exit__, None, None, None)
+        cls.addClassCleanup(cls.client.close)
+        for name, inputs, outputs in (("small", 3, 2), ("large", 5, 1)):
+            for seed in (1, 2):
+                lineage = cls.client.project(name).create_lineage(
+                    inputs, outputs, population=40, seed=seed, neat=GROWING)
+                score_randomly(lineage, 20, seed, lambda r: r.random())
+                lineage.close()
+        cls.small, cls.large = (cls.project(n) for n in ("small", "large"))
+
+    @classmethod
+    def project(cls, name):
+        return files.Project(cls.root / "projects" / name)
+
+    def new_project(self):
+        """An empty one, for this test only."""
+        project = self.project(self.id().rsplit(".", 1)[-1])
+        (project.path / "lineages").mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, project.path)
+        return project
+
+    def pick(self, project, lineage_id="000001", generation=19, position=0):
+        individual = project.generation(lineage_id, generation)["individuals"][position]
+        config = project.lineage(lineage_id)["config"]
+        return Pick(project, lineage_id, generation, individual["id"], individual["fitness"],
+                    config["num_inputs"], config["num_outputs"])
+
+    def genome(self, pick):
+        individuals = pick.project.generation(pick.lineage, pick.generation)["individuals"]
+        position = next(i["position"] for i in individuals if i["id"] == pick.individual)
+        return pick.project.genome(pick.lineage, pick.generation, position)
+
+    def start(self, project, lineage_id):
+        """Generation 0 as Tyrosine makes it: `[(individual, genome)]` in order of ID."""
+        with closing(self.client.project(project.name).lineage(lineage_id)) as lineage:
+            return sorted(((i, i.genome()) for i in lineage.current()), key=lambda i: i[0].id)
+
+    # --- Settings ---
+
+    def test_default_settings(self):
+        theirs = self.client.default_config()
+        self.assertEqual(repr(changes.default_config()), repr(theirs))  # the types too
+        self.assertEqual(changes.check(theirs), theirs)
+
+    def test_settings_are_checked_like_in_tyrosine(self):
+        def accepted_by_both(change):
+            config = changes.default_config()
+            config["population_size"] = 5
+            change(config)
+            try:
+                reply = self.client.call({"CreateTemporaryLineage": {"config": config}})
+                self.client.call("CloseLineage")
+                theirs = bool(reply)
+            except ServerError as e:
+                self.assertEqual(e.code, "invalid_config")
+                theirs = False
+            try:
+                changes.check(config)
+                ours = True
+            except Problem:
+                ours = False
+            self.assertEqual(ours, theirs, config)
+            return ours
+
+        accepted = refused = 0
+        for name, default in changes.default_config()["neat"].items():
+            if name == "initial_connectivity":
+                values = ["None", {"Partial": 0.0}, {"Partial": 1.0}, {"Partial": 1.1}]
+            elif name == "target_species":
+                values = [None, 0, 1, 2**32 - 1]
+            elif isinstance(default, bool):
+                values = [False, True]
+            elif isinstance(default, int):
+                values = [0, 1, 1000]
+            else:
+                values = [-0.1, 0.0, 1e-9, 1.0, 1.1, float("nan"), float("inf")]
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    good = accepted_by_both(lambda c, n=name, v=value: c["neat"].update({n: v}))
+                    accepted += good
+                    refused += not good
+        for name, value, good in (("num_inputs", 0, True), ("num_outputs", 0, False),
+                                  ("population_size", 0, False), ("seed", 2**64 - 1, True),
+                                  ("num_inputs", 2**31, False)):
+            self.assertEqual(accepted_by_both(lambda c, n=name, v=value: c.update({n: v})), good)
+        self.assertFalse(accepted_by_both(lambda c: c["neat"].update(add_nodes=0.1)))
+        self.assertGreater(min(accepted, refused), 40)
+
+    # --- Starting from picks ---
+
+    def test_founders_from_unrelated_lineages(self):
+        project = self.new_project()
+        picks = [self.pick(self.small), self.pick(self.large), self.pick(self.small, "000002"),
+                 self.pick(self.small)]  # picking one twice is fine
+        config = changes.suggest_config(picks)
+        self.assertEqual([config[k] for k in ("num_inputs", "num_outputs", "population_size")],
+                         [5, 2, 152])
+        self.assertTrue(1.0 <= config["neat"]["compatibility_threshold"] <= 3.0)
+        lineage_id = changes.create(project, config, picks)
+        start = self.start(project, lineage_id)
+        inputs = [0.4, -0.9, 0.2, 1.5, -0.3]
+        for individual, _ in start:
+            self.assertEqual(individual.species, individual.id % 4)
+        for pick, (_, genome) in zip(picks, start):
+            # What it gave before; its missing inputs and outputs are added at the end.
+            before = Network(self.genome(pick)).activate(inputs[:pick.num_inputs])
+            now = Network(genome).activate(inputs)
+            for a, b in zip(now, before + [0.0] * (2 - len(before)), strict=True):
+                self.assertAlmostEqual(a, b, delta=1e-12)
+        self.assertEqual([f["project"] for f in project.lineage(lineage_id)["founders"]],
+                         ["small", "large", "small", "small"])
+        # The same again gives the same lineage, and it evolves.
+        again = changes.create(project, config, picks)
+        self.assertEqual([g for _, g in self.start(project, again)], [g for _, g in start])
+        score_randomly(self.client.project(project.name).lineage(again), 10, 1,
+                       lambda r: r.random())
+        self.assertEqual(self.client.project(project.name).lineages()[1]["num_evaluated"], 10)
+
+    def test_genes_from_one_lineage_still_line_up(self):
+        project = self.new_project()
+        picks = [self.pick(self.small, position=p) for p in (0, 39)]
+        old = [self.genome(p) for p in picks]
+        lineage_id = changes.create(project, changes.suggest_config(picks), picks)
+        new = [genome for _, genome in self.start(project, lineage_id)[:2]]
+
+        def shared(genomes):
+            a, b = ({c["innovation"] for c in g["connections"]} for g in genomes)
+            return len(a & b)
+        self.assertEqual(shared(new), shared(old))
+        self.assertGreater(shared(old), 6)
+        for a, b in zip(old, new):  # exactly the same: the order of the genes is kept
+            self.assertEqual(Network(a).activate([0.123, -4.5, 0.77]),
+                             Network(b).activate([0.123, -4.5, 0.77]))
+
+    def test_impossible_picks_leave_nothing_behind(self):
+        project = self.new_project()
+        picks = [self.pick(self.small), self.pick(self.large)]
+        config = changes.suggest_config(picks)
+        for change, wrong in (({"num_inputs": 4}, picks), ({"num_outputs": 1}, picks),
+                              ({"population_size": 1}, picks),
+                              ({}, [picks[0]._replace(individual=10**6)]),
+                              ({}, [picks[0]._replace(generation=20)]),
+                              ({}, [picks[0]._replace(lineage="000009")])):
+            with self.assertRaises(Problem):
+                changes.create(project, {**config, **change}, wrong)
+        self.assertEqual(list((project.path / "lineages").iterdir()), [])
+
+    # --- Shared files ---
+
+    def test_a_shared_generation(self):
+        project = self.new_project()
+        data = changes.share(self.small, "000001", 9)
+        config = changes.shared_config(data)
+        self.assertEqual(config, self.small.lineage("000001")["config"])
+        lineage_id = changes.create(project, config, data=data)
+        source = self.small.generation("000001", 9)
+        start = self.start(project, lineage_id)
+        groups = [s["members"] for s in source["species"]]
+        for individual, genome in start:
+            self.assertEqual(individual.id, individual.position)
+            self.assertIn(individual.id, groups[individual.species])
+            self.assertEqual(
+                Network(genome).activate([0.1, -4.5, 0.7]),
+                Network(self.small.genome("000001", 9, individual.id)).activate([0.1, -4.5, 0.7]))
+        with self.assertRaisesRegex(Problem, "can't start from"):
+            changes.create(project, {**config, "population_size": 39}, data=data)
+
+    def test_damaged_shared_files(self):
+        project = self.new_project()
+        data = changes.share(self.small, "000001", 9, self.pick(self.small, generation=9).individual)
+        refused = 0
+        for position in range(len(data)):
+            damaged = bytearray(data)
+            damaged[position] ^= (1, 0x80, 0xFF)[position % 3]
+            try:
+                changes.preview(bytes(damaged))
+                config = changes.shared_config(bytes(damaged))
+                lineage_id = changes.create(project, config, data=bytes(damaged))
+            except Problem:
+                refused += 1
+            else:
+                self.start(project, lineage_id)  # Tyrosine accepts what we accept
+        self.assertGreater(refused, len(data) // 4)
+
+        def refuse(message, change):
+            envelope = msgpack.unpackb(data)
+            change(envelope, envelope["body"])
+            with self.assertRaisesRegex(Problem, message):
+                changes.preview(msgpack.packb(envelope))
+        connections = lambda b: b["individuals"][0]["genome"]["connections"]
+        refuse("newer", lambda e, b: e.update(format_version=2))
+        refuse("another kind", lambda e, b: e.update(kind="tyrosine.lineage"))
+        refuse("too large", lambda e, b: b.update(population_size=2**40))
+        refuse("too large", lambda e, b: b.update(num_inputs=2**30))
+        refuse("no individuals", lambda e, b: b.update(individuals=[]))
+        refuse("finite", lambda e, b: b["individuals"][0].update(fitness=float("nan")))
+        refuse("gaps", lambda e, b: b["individuals"][0].update(species=1))
+        refuse("not a number", lambda e, b: connections(b)[0].__setitem__(3, float("inf")))
+        refuse("circle", lambda e, b: b["individuals"][0].update(genome={
+            "hidden_nodes": [6, 7],
+            "connections": [[0, 6, 7, 1.0, True], [1, 7, 6, 1.0, True]]}))
+
+    # --- Files and locks ---
+
+    def test_forks(self):
+        lineage_id = changes.fork(self.small, "000001", 11)
+        self.addCleanup(changes.delete, self.small, lineage_id)
+        theirs = self.client.project("small").inspect_lineage("000001").fork_from(11)
+        self.addCleanup(changes.delete, self.small, theirs.id)
+        self.assertEqual([i.genome() for i in theirs.current()],
+                         [g for _, g in sorted(self.start(self.small, lineage_id),
+                                               key=lambda i: i[0].position)])
+        ours, theirs = (self.small.lineage(i) for i in (lineage_id, theirs.id))
+        self.assertLess(theirs["created_at"] - ours["created_at"], 60)
+        for summary in (ours, theirs):
+            del summary["id"], summary["created_at"]
+        self.assertEqual(ours, theirs)
+        with self.assertRaises(Problem):
+            changes.fork(self.small, "000001", 20)
+
+    def test_a_fork_keeps_its_founders(self):
+        project = self.new_project()
+        picks = [self.pick(self.small), self.pick(self.large)]
+        source = changes.create(project, changes.suggest_config(picks), picks)
+        score_randomly(self.client.project(project.name).lineage(source), 2, 1,
+                       lambda r: r.random())
+        fork = changes.fork(project, source, 0)
+        self.assertEqual(project.lineage(fork)["founders"], project.lineage(source)["founders"])
+        self.client.project(project.name).lineage(fork).close()
+
+    def test_locks(self):
+        project = self.new_project()
+        lineage_id = changes.create(project, changes.default_config())
+        remote = self.client.project(project.name)
+        folder = project.path / "lineages" / lineage_id
+        # A program has it open.
+        with closing(remote.lineage(lineage_id)), \
+                self.assertRaisesRegex(Problem, "open in a program"):
+            changes.delete(project, lineage_id)
+        # The manager is busy with it.
+        with changes._lock(folder), self.assertRaises(ServerError) as raised:
+            remote.lineage(lineage_id)
+        self.assertEqual(raised.exception.code, "lineage_busy")
+        changes.delete(project, lineage_id)
+        self.assertFalse(folder.exists())
+        for missing in (lineage_id, "../x", ""):
+            with self.assertRaisesRegex(Problem, "There is no lineage"):
+                changes.delete(project, missing)
+        # A damaged one can be deleted.
+        lineage_id = changes.create(project, changes.default_config())
+        (folder / "lineage.msgpack").write_bytes(b"garbage")
+        changes.delete(project, lineage_id)
+        self.assertFalse(folder.exists())
+
+    def test_ids(self):
+        project = self.new_project()
+        lineages = project.path / "lineages"
+        create = lambda: changes.create(project, changes.default_config())
+        self.assertEqual(create(), "000001")
+        (lineages / "000007").mkdir()
+        (lineages / "notes").mkdir()
+        self.assertEqual(create(), "000008")
+        self.assertEqual(self.client.project(project.name).create_lineage(1, 1).id, "000009")
+        (lineages / str(2**64 - 1)).mkdir()
+        with self.assertRaisesRegex(Problem, "no lineage ID left"):
+            create()
+
+    def test_a_crash_leaves_no_lineage(self):
+        project = self.new_project()
+        source = changes.create(project, changes.default_config())
+        score_randomly(self.client.project(project.name).lineage(source), 3, 1,
+                       lambda r: r.random())
+        self.client.call("CloseLineage")
+        before = sorted(project.path.rglob("*"))
+        real = changes.os.replace
+        for writes in range(4):  # three generations, then lineage.msgpack
+            with mock.patch.object(changes.os, "replace",
+                                   side_effect=[mock.DEFAULT] * writes
+                                   + [OSError(28, "No space left on device")],
+                                   wraps=real), \
+                    self.assertRaisesRegex(Problem, "No space left"):
+                changes.fork(project, source, 2)
+            self.assertEqual(sorted(project.path.rglob("*")), before)
+        self.assertEqual(changes.fork(project, source, 2), "000002")
+
+    def test_checking_does_not_change_the_settings(self):
+        config = changes.default_config()
+        before = copy.deepcopy(config)
+        changes.check(config)
+        self.assertEqual(config, before)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,10 +19,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from support import SERVER, Client, score_randomly, spawned_server, xor
-from tyrosine_manager import files
+from tyrosine_manager import changes, files
 from tyrosine_manager.app import Window
 from tyrosine_manager.config_form import ConfigForm, from_toml, to_toml
-from tyrosine_manager.server import Problem, Server
 
 app = QApplication.instance() or QApplication([])
 
@@ -114,9 +113,7 @@ class ManagingTest(unittest.TestCase):
         dialog.reject()
 
     def test_settings_files(self):
-        config = Server(SERVER)
-        self.addCleanup(config.close)
-        config = config.default_config()
+        config = changes.default_config()
         for name in ("target_species", "initial_connectivity"):
             self.assertIn(name, config["neat"])
         config.update(num_inputs=3, seed=2**63 - 1)
@@ -135,6 +132,16 @@ class ManagingTest(unittest.TestCase):
                 from_toml(bad, config)
         with self.assertRaises(ValueError):
             to_toml({**config, "seed": 2**63})
+        # Off by default, with a good value once switched on.
+        config = changes.default_config()
+        form = ConfigForm(config)
+        self.assertEqual(form.config(), config)
+        for name, value in (("target_species", 10), ("toggle_enable_rate", 0.01)):
+            form.neat[name].check.setChecked(True)
+            self.assertEqual(form.config()["neat"][name], value)
+        config["neat"].update(target_species=4, toggle_enable_rate=0.05)
+        form.set(config)
+        self.assertEqual(form.config(), config)
         # From the dialog, and back.
         dialog = self.window.new_lineage()
         path = self.folder / "settings.toml"
@@ -363,25 +370,6 @@ class ManagingTest(unittest.TestCase):
         page._next_poll = 0
         self.window.poll()
         self.assertIs(self.window.content.currentWidget(), self.window.list_page)
-
-    def test_the_server(self):
-        with self.assertRaisesRegex(Problem, "Can't start"):
-            Server("/missing/tyrosine-server").default_config()
-        self.evolved("p")
-        server = Server(SERVER)
-        self.addCleanup(server.close)
-        project = files.Project(self.root / "projects" / "p")
-        server.set_label(project, "000001", "a", "")
-        scratch = server._root
-        server.close()
-        self.assertFalse(scratch.exists())
-        self.assertTrue(project.exists(), "closing must only remove the link")
-        server.set_label(project, "000001", "b", "")  # starts again
-        with mock.patch.object(server._client, "_receive", side_effect=ConnectionError), \
-                self.assertRaisesRegex(Problem, "Try again"):
-            server.default_config()
-        with self.assertRaisesRegex(Problem, "000009"):
-            server.delete(project, "000009")
 
 
 if __name__ == "__main__":

@@ -184,7 +184,8 @@ impl Population {
     /// The founders come first, unchanged, with the IDs `0..n`. The rest of the
     /// population is mutated copies of them in turn, so individual `i` comes from founder
     /// `i % n` and belongs to the same species. The genomes must already have the shape
-    /// and the innovation numbers of the new lineage (see `founders::merge`).
+    /// and the innovation numbers of the new lineage (whoever writes
+    /// the founders into `lineage.msgpack` renumbers them, such as `tyrosine-manager`).
     pub(crate) fn founded(
         num_inputs: usize,
         num_outputs: usize,
@@ -282,27 +283,6 @@ impl Population {
     #[cfg(test)]
     pub(crate) fn num_species(&self) -> usize {
         self.species.len()
-    }
-
-    /// The compiled network of the individual at `position`.
-    #[cfg(test)]
-    pub(crate) fn network(&self, position: usize) -> Result<&Network, TyrosineError> {
-        self.individuals.get(position).map(|i| &i.network).ok_or(
-            TyrosineError::PositionOutOfRange {
-                position,
-                size: self.size,
-            },
-        )
-    }
-
-    /// Activate the individual at `position` on one input vector.
-    #[cfg(test)]
-    pub(crate) fn activate(
-        &self,
-        position: usize,
-        inputs: &[f64],
-    ) -> Result<Vec<f64>, TyrosineError> {
-        self.network(position)?.try_activate(inputs)
     }
 
     /// Evolve to the next generation, given one finite fitness value per individual in
@@ -881,7 +861,7 @@ mod tests {
     fn fitness_of(pop: &Population) -> Vec<f64> {
         (0..pop.size())
             .map(|i| {
-                let out = pop.activate(i, &[0.3, -0.7]).unwrap();
+                let out = pop.individuals[i].network.activate(&[0.3, -0.7]);
                 out[0] * 10.0 - 4.0 // spans negative and positive values
             })
             .collect()
@@ -894,6 +874,33 @@ mod tests {
             pop.evolve(&f).unwrap();
         }
         pop
+    }
+
+    #[test]
+    fn founders_fill_any_population_they_fit_in() {
+        let config = NeatConfig::default();
+        let mut tracker = InnovationTracker::new(Genome::first_hidden_id(4, 3));
+        let mut rng = rng::from_seed(1);
+        let mut genome = || Genome::initial(4, 3, &config, &mut tracker, &mut rng);
+        let founders = [(genome(), 0), (genome(), 1)];
+        let founded = |size, founders: &[(Genome, u32)]| {
+            Population::founded(4, 3, size, 1, config.clone(), founders)
+        };
+        for size in 2..12 {
+            let population = founded(size, &founders).unwrap();
+            assert_eq!(population.individuals().len(), size);
+            assert_eq!(population.species().len(), 2);
+            for i in population.individuals() {
+                assert_eq!(i.species, i.id % 2);
+                if let Some((founder, _)) = founders.get(i.id as usize) {
+                    assert_eq!(&i.genome, founder);
+                }
+            }
+        }
+        assert!(founded(1, &founders).is_err(), "no room for both");
+        assert!(founded(9, &[]).is_err());
+        let gap = [founders[0].clone(), (founders[1].0.clone(), 2)];
+        assert!(founded(9, &gap).is_err(), "species 1 is missing");
     }
 
     #[test]
@@ -1467,23 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_for_bad_positions_and_inputs() {
-        let pop = Population::new(2, 1, 5, 1, NeatConfig::default()).unwrap();
-        assert_eq!(
-            pop.activate(5, &[0.0, 0.0]),
-            Err(TyrosineError::PositionOutOfRange {
-                position: 5,
-                size: 5
-            })
-        );
-        assert_eq!(
-            pop.activate(0, &[0.0]),
-            Err(TyrosineError::InputLength {
-                expected: 2,
-                actual: 1,
-                row: None
-            })
-        );
+    fn refuses_no_outputs_or_no_individuals() {
         assert!(Population::new(2, 0, 5, 1, NeatConfig::default()).is_err());
         assert!(Population::new(2, 1, 0, 1, NeatConfig::default()).is_err());
     }

@@ -30,12 +30,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tyrosine_manager import files
+from tyrosine_manager import changes, comments, files
 from tyrosine_manager.basket import Basket, Pick, describe
+from tyrosine_manager.changes import Problem
 from tyrosine_manager.dialogs import LabelDialog, NewLineageDialog, SharedDialog
 from tyrosine_manager.lineage_page import IndividualTable, LineagePage, busy
 from tyrosine_manager.links import number
-from tyrosine_manager.server import Problem, Server
 
 _NO_PARENT = QModelIndex()
 _SHARED = "Shared networks (*.tyrosine)"
@@ -144,10 +144,9 @@ class LineageTable(QAbstractTableModel):
 
 
 class Window(QMainWindow):
-    def __init__(self, root, server=None):
+    def __init__(self, root):
         super().__init__()
         self.root = Path(root) if root else None
-        self.server = server or Server()
         self.opened = []  # project folders opened by hand, outside the root
         self.resize(1200, 700)
         self.setAcceptDrops(True)
@@ -354,7 +353,7 @@ class Window(QMainWindow):
                 except OSError as e:
                     raise Problem(f"Can't create the project: {e}") from e
             with busy():
-                lineage_id = self.server.create(project, config, picks, data)
+                lineage_id = changes.create(project, config, picks, data)
             self.refresh()
             self._select_project(project.path)
             self.show_lineages()
@@ -377,11 +376,11 @@ class Window(QMainWindow):
         return dialog
 
     def new_lineage(self):
-        return self._new(self.server.default_config)
+        return self._new(changes.default_config)
 
     def new_from_basket(self):
         picks = list(self.basket.picks)
-        return self._new(lambda: self.server.suggest_config(picks), describe(picks), picks,
+        return self._new(lambda: changes.suggest_config(picks), describe(picks), picks,
                          minimum=len(picks)) if picks else None
 
     def pick(self):
@@ -403,9 +402,9 @@ class Window(QMainWindow):
 
         def save():
             try:
-                self.server.set_label(project, lineage_id, dialog.name.text().strip(),
-                                      dialog.notes.toPlainText())
-            except Problem as e:
+                comments.write(project.path, lineage_id, dialog.name.text(),
+                               dialog.notes.toPlainText())
+            except (OSError, UnicodeError) as e:
                 self.tell(e)
             self.show_lineages()
 
@@ -430,10 +429,12 @@ class Window(QMainWindow):
             if box.clickedButton() is yes:
                 try:
                     with busy():
-                        self.server.delete(project, lineage_id)
+                        changes.delete(project, lineage_id)
+                        # The ID can be used again, for a lineage this is not about.
+                        comments.write(project.path, lineage_id)
                     self.basket.keep(lambda p: (p.project.path, p.lineage)
                                      != (project.path, lineage_id))
-                except Problem as e:
+                except (Problem, OSError, UnicodeError) as e:
                     self.tell(e)
                 self.show_lineages()
 
@@ -453,7 +454,7 @@ class Window(QMainWindow):
             if box.clickedButton() is yes:
                 try:
                     with busy():
-                        fork = self.server.fork(page.project, page.lineage_id, number_shown)
+                        fork = changes.fork(page.project, page.lineage_id, number_shown)
                 except Problem as e:
                     self.tell(e)
                     return
@@ -481,7 +482,7 @@ class Window(QMainWindow):
     def share_to(self, path, generation, individual=None):
         try:
             with busy():
-                Path(path).write_bytes(self.server.share(self.page.project, self.page.lineage_id,
+                Path(path).write_bytes(changes.share(self.page.project, self.page.lineage_id,
                                                          generation, individual))
             self.statusBar().showMessage(
                 f"Saved {path}. Also tell people what the inputs and outputs mean: that is not in "
@@ -501,17 +502,17 @@ class Window(QMainWindow):
                 if Path(path).stat().st_size > _LARGEST_FILE:
                     raise Problem(f"{path} is too large to be a shared file.")
                 data = Path(path).read_bytes()
-                summary, individuals = self.server.preview(data)
+                config, individuals = changes.preview(data)
         except (OSError, Problem) as e:
             self.tell(e)
             return None
-        dialog = SharedDialog(self, Path(path).name, summary, individuals)
+        dialog = SharedDialog(self, Path(path).name, config, individuals)
         intro = ("Generation 0 will be the shared generation: the same networks in the same "
                  "species, not scored yet." if len(individuals) > 1 else
                  "Generation 0 will be the shared individual and mutated copies of it, not scored "
                  "yet.")
         dialog.accepted.connect(lambda: self._new(
-            lambda: self.server.shared_config(data), intro, data=data, minimum=len(individuals)))
+            lambda: changes.shared_config(data), intro, data=data, minimum=len(individuals)))
         dialog.open()
         return dialog
 
@@ -532,7 +533,6 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         self._timer.stop()
-        self.server.close()
         super().closeEvent(event)
 
     # --- Going places ---
@@ -577,16 +577,11 @@ def main():
     parser.add_argument("project", nargs="?", help="a project folder to open")
     parser.add_argument("--root", type=Path, default=files.default_root(),
                         help="the folder that holds the named projects (default: %(default)s)")
-    parser.add_argument("--server", help="the tyrosine-server program, which makes all changes "
-                        "(default: the installed one)")
     args = parser.parse_args()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("tyrosine-manager")
-    window = Window(args.root, Server(args.server))
+    window = Window(args.root)
     if args.project and not window.open_folder(args.project):
         parser.error(f"{args.project} is not a Tyrosine project")
     window.show()
-    try:
-        return app.exec()
-    finally:
-        window.server.close()
+    return app.exec()
