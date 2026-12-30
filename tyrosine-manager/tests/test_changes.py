@@ -35,7 +35,7 @@ class ChangesTest(unittest.TestCase):
         for name, inputs, outputs in (("small", 3, 2), ("large", 5, 1)):
             for seed in (1, 2):
                 lineage = cls.client.project(name).create_lineage(
-                    inputs, outputs, population=40, seed=seed, neat=GROWING)
+                    inputs, outputs, population_size=40, seed=seed, **GROWING)
                 score_randomly(lineage, 20, seed, lambda r: r.random())
                 lineage.close()
         cls.small, cls.large = (cls.project(n) for n in ("small", "large"))
@@ -95,11 +95,18 @@ class ChangesTest(unittest.TestCase):
             return ours
 
         accepted = refused = 0
-        for name, default in changes.default_config()["neat"].items():
+        top = ("num_inputs", "num_outputs", "population_size", "seed")  # below
+        for name, default in changes.default_config().items():
+            if name in top:
+                continue
             if name == "initial_connectivity":
                 values = ["None", {"Partial": 0.0}, {"Partial": 1.0}, {"Partial": 1.1}]
             elif name == "target_species":
                 values = [None, 0, 1, 2**32 - 1]
+            elif name == "weight_limit":
+                values = [None, -0.1, 0.0, 1e-9, 1.1, float("nan"), float("inf")]
+            elif name in changes._CAN_BE_OFF:
+                values = [None, 0, 1, 1000]
             elif isinstance(default, bool):
                 values = [False, True]
             elif isinstance(default, int):
@@ -108,14 +115,18 @@ class ChangesTest(unittest.TestCase):
                 values = [-0.1, 0.0, 1e-9, 1.0, 1.1, float("nan"), float("inf")]
             for value in values:
                 with self.subTest(name=name, value=value):
-                    good = accepted_by_both(lambda c, n=name, v=value: c["neat"].update({n: v}))
+                    good = accepted_by_both(lambda c, n=name, v=value: c.update({n: v}))
                     accepted += good
                     refused += not good
         for name, value, good in (("num_inputs", 0, True), ("num_outputs", 0, False),
                                   ("population_size", 0, False), ("seed", 2**64 - 1, True),
                                   ("num_inputs", 2**31, False)):
             self.assertEqual(accepted_by_both(lambda c, n=name, v=value: c.update({n: v})), good)
-        self.assertFalse(accepted_by_both(lambda c: c["neat"].update(add_nodes=0.1)))
+        self.assertFalse(accepted_by_both(lambda c: c.update(add_nodes=0.1)))
+        self.assertTrue(accepted_by_both(lambda c: c.pop("add_node_rate")))
+        for name in ("num_inputs", "num_outputs"):
+            with self.assertRaisesRegex(Problem, name):
+                changes.check({k: v for k, v in changes.default_config().items() if k != name})
         self.assertGreater(min(accepted, refused), 40)
 
     # --- Starting from picks ---
@@ -127,7 +138,7 @@ class ChangesTest(unittest.TestCase):
         config = changes.suggest_config(picks)
         self.assertEqual([config[k] for k in ("num_inputs", "num_outputs", "population_size")],
                          [5, 2, 152])
-        self.assertTrue(1.0 <= config["neat"]["compatibility_threshold"] <= 3.0)
+        self.assertTrue(1.0 <= config["species_compatibility_threshold"] <= 3.0)
         lineage_id = changes.create(project, config, picks)
         start = self.start(project, lineage_id)
         inputs = [0.4, -0.9, 0.2, 1.5, -0.3]
@@ -220,10 +231,11 @@ class ChangesTest(unittest.TestCase):
             with self.assertRaisesRegex(Problem, message):
                 changes.preview(msgpack.packb(envelope))
         connections = lambda b: b["individuals"][0]["genome"]["connections"]
-        refuse("newer", lambda e, b: e.update(format_version=2))
+        refuse("newer", lambda e, b: e.update(format_version=3))
+        refuse("older", lambda e, b: e.update(format_version=1))
         refuse("another kind", lambda e, b: e.update(kind="tyrosine.lineage"))
-        refuse("too large", lambda e, b: b.update(population_size=2**40))
-        refuse("too large", lambda e, b: b.update(num_inputs=2**30))
+        refuse("too large", lambda e, b: b["config"].update(population_size=2**40))
+        refuse("too large", lambda e, b: b["config"].update(num_inputs=2**30))
         refuse("no individuals", lambda e, b: b.update(individuals=[]))
         refuse("finite", lambda e, b: b["individuals"][0].update(fitness=float("nan")))
         refuse("gaps", lambda e, b: b["individuals"][0].update(species=1))
@@ -249,6 +261,60 @@ class ChangesTest(unittest.TestCase):
         self.assertEqual(ours, theirs)
         with self.assertRaises(Problem):
             changes.fork(self.small, "000001", 20)
+
+    def from_picks(self, project, lineage_id, generation):
+        first = project.generation(lineage_id, generation)["individuals"][0]
+        picks = [Pick(project, lineage_id, generation, first["id"], first["fitness"], 2, 1)]
+        return changes.create(project, changes.suggest_config(picks), picks)
+
+    def test_forks_with_other_settings(self):
+        project = self.new_project()
+        client = self.client.project(project.name)
+        source = client.create_lineage(2, 1, population_size=40, seed=3).id
+        score_randomly(client.lineage(source), 8, 1, lambda r: r.random())
+        # Fork a fork: at a later generation, where the settings changed, and before that.
+        steps = [(source, 4, {"species_stagnation_limit": 2, "target_species": 4}),
+                 (None, 6, {"species_compatibility_threshold": 0.5}),
+                 (None, 6, {"species_compatibility_threshold": 3.0, "weight_limit": None}),
+                 (None, 4, {}), (None, 2, {"add_node_rate": 0.5}),
+                 (None, 3, {"population_size": 60}),
+                 (None, 5, {"num_inputs": 4, "num_outputs": 2, "add_connection_rate": 0.9}),
+                 (None, 5, {"num_inputs": 5, "population_size": 30})]
+        previous = source
+        for origin, generation, changed in steps:
+            origin = origin or previous
+            theirs = client.inspect_lineage(origin).fork_from(generation, **changed)
+            config = files.config_at(project.lineage_file(origin), generation)
+            ours = changes.fork(project, origin, generation, {**config, **changed})
+            a, b = (project.lineage_file(i) for i in (ours, theirs.id))
+            for file in (a, b):
+                del file["lineage_id"], file["created_at"]
+            self.assertEqual(a, b)
+            self.assertEqual([i.genome() for i in theirs.current()],
+                             [i.genome() for i in client.lineage(ours).current()])
+            score_randomly(client.lineage(theirs.id), 4, 2, lambda r: r.random())
+            # The species of every generation are shown as the library has them.
+            history = client.inspect_lineage(theirs.id)
+            for number in range(project.num_evaluated(theirs.id)):
+                theirs_then = history.generation(number)
+                self.assertEqual(project.generation(theirs.id, number)["species"],
+                                 theirs_then.species)
+                self.assertEqual(project.genome(theirs.id, number, 7), theirs_then[7].genome())
+            previous = theirs.id
+        # The networks of generation 5 have the inputs and outputs from before the last fork,
+        # also when they are picked or shared.
+        shared = changes.share(project, previous, 5)
+        self.assertEqual(changes.shared_config(shared)["num_inputs"], 2)
+        for made in (changes.create(project, changes.shared_config(shared), data=shared),
+                     self.from_picks(project, previous, 5)):
+            self.assertEqual(client.lineage(made).info()["config"]["num_inputs"], 2)
+        count = len(project.lineage_ids())
+        for refused in ({"seed": 4}, {"num_inputs": 1}, {"population_size": 0},
+                        {"survival_rate": 0.0}):
+            with self.assertRaises(Problem):
+                changes.fork(project, source, 4,
+                             {**project.lineage_file(source)["config"], **refused})
+        self.assertEqual(len(project.lineage_ids()), count)
 
     def test_a_fork_keeps_its_founders(self):
         project = self.new_project()

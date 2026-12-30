@@ -37,7 +37,7 @@ use tyrosine::{
 };
 
 /// The protocol version. The server only talks to clients that send the same number.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The largest frame, in bytes, that either side accepts.
 pub const MAX_FRAME_BYTES: u32 = 256 * 1024 * 1024;
@@ -154,6 +154,9 @@ pub enum Op {
         source: LineageRef,
         /// The last generation to copy; the fork's current generation is the next one.
         generation: u64,
+        /// The settings to change from there on, by name. May be left out.
+        #[serde(default)]
+        changes: Changes,
     },
     /// Close the open lineage. Does nothing if none is open. → `Reply::Done`
     CloseLineage,
@@ -447,36 +450,54 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, rmp_serde::decode:
 pub(crate) fn unknown_setting(request: &[u8]) -> Option<String> {
     type Names = BTreeMap<String, IgnoredAny>;
     #[derive(Deserialize)]
-    enum Message<C> {
-        Request { op: HasConfig<C> },
+    enum Message {
+        Request { op: HasConfig },
     }
     #[derive(Deserialize)]
-    enum HasConfig<C> {
-        CreateLineage { config: C },
-        CreateTemporaryLineage { config: C },
+    enum HasConfig {
+        CreateLineage { config: Names },
+        CreateTemporaryLineage { config: Names },
     }
-    #[derive(Deserialize)]
-    struct Neat {
-        neat: Names,
-    }
-    fn config<C: DeserializeOwned>(request: &[u8]) -> Option<C> {
-        let Message::Request { op } = decode(request).ok()?;
-        match op {
-            HasConfig::CreateLineage { config } | HasConfig::CreateTemporaryLineage { config } => {
-                Some(config)
-            }
+    let Message::Request { op } = decode(request).ok()?;
+    let (HasConfig::CreateLineage { config } | HasConfig::CreateTemporaryLineage { config }) = op;
+    // The known names come from the type itself, so they cannot drift.
+    let known: Names = decode(&encode(&LineageConfig::new(1, 1)).ok()?).ok()?;
+    config.into_keys().find(|name| !known.contains_key(name))
+}
+
+/// Some of the settings of a [`LineageConfig`], by name.
+pub type Changes = BTreeMap<String, Setting>;
+
+/// The value of any setting, as it is sent. `Off` is null.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+#[allow(missing_docs, reason = "the names say it all")]
+pub enum Setting {
+    Whole(u64),
+    Number(f64),
+    Text(String),
+    Map(BTreeMap<String, f64>),
+    Off,
+}
+
+/// `config` with some settings changed. The error is for the client.
+pub(crate) fn changed(
+    config: &LineageConfig,
+    changes: Changes,
+) -> Result<LineageConfig, TyrosineError> {
+    let invalid = |e: rmp_serde::decode::Error| {
+        TyrosineError::InvalidConfig(format!("a changed setting has the wrong type: {e}"))
+    };
+    let all = encode(config).expect("a configuration can be encoded");
+    let mut settings: Changes = decode(&all).map_err(invalid)?;
+    for (name, value) in changes {
+        if settings.insert(name.clone(), value).is_none() {
+            return Err(TyrosineError::InvalidConfig(format!(
+                "unknown setting `{name}`"
+            )));
         }
     }
-    fn first_unknown(given: Option<Names>, known: &Names) -> Option<String> {
-        given?.into_keys().find(|name| !known.contains_key(name))
-    }
-
-    // The known names come from the types themselves, so they cannot drift.
-    let all = encode(&LineageConfig::new(1, 1)).ok()?;
-    let known: Names = decode(&all).ok()?;
-    let known_neat: Neat = decode(&all).ok()?;
-    first_unknown(config(request), &known)
-        .or_else(|| first_unknown(config::<Neat>(request).map(|c| c.neat), &known_neat.neat))
+    decode(&encode(&settings).expect("settings can be encoded")).map_err(invalid)
 }
 
 #[cfg(test)]
@@ -494,10 +515,36 @@ mod tests {
     }
 
     #[test]
+    fn settings_can_be_changed_by_name() {
+        let config = LineageConfig::new(2, 1)
+            .seed(u64::MAX)
+            .initial_connectivity(tyrosine::InitialConnectivity::Partial(0.5));
+        let change = |name: &str, value| changed(&config, [(name.to_owned(), value)].into());
+        assert_eq!(changed(&config, Changes::new()).unwrap(), config);
+        assert_eq!(
+            change("weight_limit", Setting::Off).unwrap(),
+            config.clone().weight_limit(None)
+        );
+        assert_eq!(
+            change("weight_limit", Setting::Whole(2)).unwrap(),
+            config.clone().weight_limit(Some(2.0))
+        );
+        for (name, value) in [
+            ("weight_limits", Setting::Off),
+            ("seed", Setting::Off),
+            ("target_species", Setting::Number(0.5)),
+            ("add_node_rate", Setting::Text("high".into())),
+        ] {
+            let error = change(name, value).unwrap_err();
+            assert!(matches!(error, TyrosineError::InvalidConfig(_)), "{error}");
+        }
+    }
+
+    #[test]
     fn generations_go_on_the_wire_without_networks() {
         let project = tyrosine::Project::temporary().unwrap();
         let mut lineage = project
-            .create_lineage(LineageConfig::new(2, 1).population(10))
+            .create_lineage(LineageConfig::new(2, 1).population_size(10))
             .unwrap();
         let summary = lineage.evolve(&[1.0; 10]).unwrap();
         let info = GenerationInfo::from(lineage.generation(0).unwrap().info());

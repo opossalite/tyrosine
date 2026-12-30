@@ -141,7 +141,9 @@ fn main() {
         .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_STEPS);
-    let config = LineageConfig::new(6, 1).population(POPULATION).seed(seed);
+    let config = LineageConfig::new(6, 1)
+        .population_size(POPULATION)
+        .seed(seed);
     let project = Project::temporary().expect("a temporary folder");
     let mut lineage = project.create_lineage(config).expect("valid configuration");
 

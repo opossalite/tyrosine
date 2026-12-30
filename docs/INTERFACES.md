@@ -57,7 +57,7 @@ After Phase 9 the crate's public items are exactly:
 `ForkOrigin`, `Generation`, `Individual`, `Networks`, `GenerationSummary`, `SpeciesView`,
 `IndividualView`, `GenerationInfo`, `GenomeView`, `NodeView`, `ConnectionView`,
 `Ancestry`, `Ancestor`, `AncestorRef`, `Parents`, `IndividualId`, `SpeciesId`,
-`Network`, `NodeId`, `NodeKind`, `Innovation`, `NeatConfig`,
+`Network`, `NodeId`, `NodeKind`, `Innovation`,
 `InitialConnectivity`, `TyrosineError`, and since §7 `Founder`.
 
 All plain-data types (`LineageConfig`, `LineageSummary`, `ForkOrigin`,
@@ -105,6 +105,7 @@ impl Project {
 pub struct LineageSummary {
     pub id: LineageId,
     pub config: LineageConfig,
+    pub earlier_configs: Vec<EarlierConfig>,   // §7.6
     pub num_evaluated: u64,
     pub forked_from: Option<ForkOrigin>,
     /// Of the newest evaluated generation; None while num_evaluated == 0.
@@ -125,7 +126,9 @@ generation file's summary.
 
 ### 2.3 `LineageConfig`
 
-`RunConfig` renamed; otherwise unchanged:
+The only configuration type. In December 2026 the maintainer asked for `NeatConfig` (the
+former `neat` field) to be merged into it, breaking the API, files and protocol, and for
+setters for every setting:
 
 ```rust
 pub struct LineageConfig {
@@ -133,15 +136,23 @@ pub struct LineageConfig {
     pub num_outputs: usize,
     pub population_size: usize,
     pub seed: u64,
-    pub neat: NeatConfig,
+    pub species_weight_coefficient: f64,
+    // ... and every other setting of the algorithm (`src/config.rs`)
 }
 impl LineageConfig {
-    pub fn new(num_inputs: usize, num_outputs: usize) -> LineageConfig; // population 150, seed 0
-    pub fn population(self, n: usize) -> LineageConfig;
-    pub fn seed(self, seed: u64) -> LineageConfig;
-    pub fn neat(self, neat: NeatConfig) -> LineageConfig;
+    pub fn new(num_inputs: usize, num_outputs: usize) -> LineageConfig; // defaults for the rest
+    pub fn validate(&self) -> Result<(), TyrosineError>;                // create_lineage does this too
+    // For every field:
+    pub fn <field>(self, value: T) -> LineageConfig; // chainable
+    pub fn set_<field>(&mut self, value: T);         // in place
 }
 ```
+
+Serialized (in `lineage.msgpack` and the protocol), it is one map with a name for every
+field. When it is read, only `num_inputs` and `num_outputs` must be there; any other missing
+one gets its default. The settings that can be off are `Option`s, and null when off:
+`target_species`, `species_normalize_min_connections`, `weight_limit`, `species_stagnation_limit`,
+`population_stagnation_limit` and `elitism_min_species_size`.
 
 The TOML readers (`from_toml_str`, `from_toml_file`) were removed in December 2026 with the
 maintainer's approval, to have fewer dependencies.
@@ -177,6 +188,11 @@ pub fn descendants(&self, id: IndividualId) -> Result<Vec<IndividualId>, Tyrosin
 /// one, copied. Its current generation is n + 1. GenerationNotFound unless
 /// n < num_evaluated. The source is not changed and need not be unlocked.
 pub fn fork_from(&self, n: u64) -> Result<Lineage, TyrosineError>;
+/// The same, with other settings from there on (§7.6).
+pub fn fork_from_with(&self, n: u64, change: impl FnOnce(&mut LineageConfig))
+    -> Result<Lineage, TyrosineError>;
+/// The configuration the offspring of evaluated generation `n` were made with.
+pub fn config_at(&self, n: u64) -> Result<&LineageConfig, TyrosineError>;
 
 // Lineage only:
 impl Lineage {
@@ -419,8 +435,8 @@ The exhaustive code test in `error.rs` stays.
 ```
 
 There is **no working file**. File kinds are `tyrosine.lineage` and
-`tyrosine.generation`. The format version is 2 for `tyrosine.lineage` (below) and 1 for
-the other; a lineage with founders has version 3 (§7.3). Encoding is
+`tyrosine.generation`. The format version is 4 for `tyrosine.lineage` (below) and 1 for
+the other. Encoding is
 unchanged: `lineage.msgpack` uses named fields, generation files are positional.
 
 - `lineage.msgpack` is the old `RunFile` with `run_id` → `lineage_id` and
@@ -432,6 +448,9 @@ unchanged: `lineage.msgpack` uses named fields, generation files are positional.
   `config.activation`. Version 2 has the same layout without that field; the version
   changed so that an older Tyrosine refuses the file instead of assuming its own default.
   Version 1 is no longer read (`Corrupt`), since 0.12.0.
+- **Version 4** (maintainer decision, December 2026): `config` is the whole `LineageConfig`
+  (§2.3), instead of the inputs, outputs, population size and seed next to a `config` with
+  the rest. Versions 2 and 3 (with founders) are no longer read (`Corrupt`).
 
 ### 3.2 Commit protocol
 
@@ -470,7 +489,7 @@ lock.
 
 ---
 
-## 4. Server protocol (version 3)
+## 4. Server protocol (version 4)
 
 ### 4.1 Unchanged
 
@@ -489,7 +508,7 @@ lock.
 ### 4.2 Messages
 
 ```rust
-pub const PROTOCOL_VERSION: u32 = 3; // 2 until 0.12.0
+pub const PROTOCOL_VERSION: u32 = 4; // 4: `config` is one flat map (§2.3)
 
 pub enum ClientMessage {
     Hello { protocol_version: u32, client_name: String },
@@ -517,7 +536,8 @@ pub enum Op {
     CreateLineage { project: String, config: LineageConfig },  // → LineageId; creates the project if needed
     CreateTemporaryLineage { config: LineageConfig },      // → LineageId; deleted when the connection closes
     OpenLineage { project: String, lineage: String },      // → Done
-    ForkLineage { source: LineageRef, generation: u64 },   // → LineageId; opens the fork
+    /// `changes`: settings to change, by name (§7.6); may be left out.
+    ForkLineage { source: LineageRef, generation: u64, changes: Changes },  // → LineageId; opens the fork
     CloseLineage,                                          // → Done
 
     // The open lineage
@@ -586,7 +606,7 @@ Notes:
   deleted. A second session opening the same lineage gets `lineage_busy`.
 - New protocol error code: `no_open_lineage` (was `no_open_run`).
 - `CreateLineage` and `CreateTemporaryLineage` refuse a `config` with a name that is not a
-  setting, at either level (`invalid_config`).
+  setting (`invalid_config`).
 - A session has one temporary project, made by its first `CreateTemporaryLineage` and
   shared by its later temporary lineages and their forks; it is deleted when the session
   ends. A `CreateTemporaryLineage` that fails leaves no project behind. A server that is
@@ -617,7 +637,7 @@ with Client() as c:                                   # Hello / Welcome
     project = c.project("xor")                        # no request; just a name
     project.lineages()                                # ListLineages → list of summaries
 
-    lineage = project.create_lineage(2, 1, population=150, seed=0, neat=None)  # CreateLineage
+    lineage = project.create_lineage(2, 1, **settings)  # CreateLineage
     lineage = project.lineage("000001")               # OpenLineage
     lineage = c.temporary_lineage(2, 1)               # CreateTemporaryLineage
 
@@ -666,7 +686,7 @@ sends `LineageRef.Open`. `Generation` objects hold `GenerationInfo` data; `g[i]`
 
 Approved by the maintainer and implemented in December 2026
 ([`GUI_ROADMAP.md`](GUI_ROADMAP.md) §3 gives the reasons). They add to §2–§5. No existing
-operation changed, so the protocol version stayed 2 then. It is 3 since 0.12.0, which
+operation changed, so the protocol version stayed 2 then. It became 3 in 0.12.0, which
 moved names and notes, starting from picks (§7.3) and sharing (§7.5) out of the library and
 the server into `tyrosine-manager`.
 
@@ -722,9 +742,7 @@ pub struct Founder {
 - **File.** `lineage.msgpack` has an optional `founders`: for each founder, its `Founder`
   fields, the index of its `species` in generation 0 (no gaps), and its `genome`, already in
   the numbering of the new lineage. An innovation number must mean the same connection in all
-  of them. These files have `format_version` 3, and ordinary lineages keep version 2.
-  Otherwise an older Tyrosine would ignore the unknown field and silently start from random
-  networks; this way it refuses with `UnsupportedFormat`.
+  of them. Every version that reads version 4 knows them.
 - **Opening** one with no generation files builds generation 0 from `founders` and the seed:
   the founders, unchanged, then mutated copies of each in turn. The genomes are checked
   (`Corrupt`).
@@ -738,4 +756,39 @@ Protocol: `DefaultConfig → Config(LineageConfig)`: 1 input, 1 output, and the 
 ### 7.5 Sharing
 
 Only in `tyrosine-manager` since 0.12.0 (`tyrosine_manager/changes.py`). The files are the
-same as before: kind `tyrosine.shared`, version 1, called `*.tyrosine`.
+same as before, except that `config` is a whole `LineageConfig`: kind `tyrosine.shared`,
+version 2, called `*.tyrosine`.
+
+### 7.6 Forks with other settings
+
+Maintainer decision, December 2026.
+
+```rust
+#[non_exhaustive]
+pub struct EarlierConfig {
+    pub config: LineageConfig,
+    /// The first generation it was no longer used for: the one forked from.
+    pub before: u64,
+}
+```
+
+- `fork_from_with(n, change)` evolves generation `n` with the changed configuration.
+  Generations before `n` keep the one they had.
+- **File.** `lineage.msgpack` (version 4) has an optional `earlier_configs`, oldest first. The
+  configuration of a generation `g` is the first one there with `g < before`, otherwise
+  `config`. A fork at `n` keeps the entries with `before <= n`, then adds the configuration of
+  `n` with `before: n`, unless there is one with that `before`. An entry equal to what
+  follows it is left out.
+- `num_inputs` and `num_outputs` can't go down, and `seed` and `initial_connectivity` can't
+  change, because they only affect generation 0 (`InvalidConfig`).
+- A generation `g` was *made* with the first entry with `g <= before`, otherwise `config`: that
+  gives its population size and the inputs and outputs of its networks. So generation `n`
+  itself keeps the old ones, and its species' `offspring` add up to the new population size.
+- **More inputs or outputs.** Before generation `n` is evolved, the nodes of all its genomes,
+  species representatives and innovation records are renumbered, in the same order: the new
+  inputs come after the old inputs, the new outputs after the old outputs, then the hidden
+  nodes. Innovation numbers stay the same. The new nodes have no connections.
+- If `species_compatibility_threshold` differs from that of the entry with `before: n`,
+  evolving generation `n` starts from the new value, not from the threshold saved in it.
+- **Server.** `Changes` is a map from setting names to values (null is off). An unknown name
+  or a wrong type is `invalid_config`.

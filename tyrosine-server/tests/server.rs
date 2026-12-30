@@ -15,7 +15,7 @@ use common::{
 use tyrosine::{Lineage, LineageConfig, LineageHistory, LineageSummary, Project};
 use tyrosine_server::protocol::{
     ClientMessage, ErrorLayer, GenerationInfo, LineageRef, MAX_FRAME_BYTES, Op, PROTOCOL_VERSION,
-    Reply, ServerMessage, SummaryInfo, encode,
+    Reply, ServerMessage, Setting, SummaryInfo, encode,
 };
 
 use ErrorLayer::{Application, Protocol};
@@ -263,8 +263,8 @@ fn deleting() {
 
 #[test]
 fn unknown_settings_are_refused_by_name() {
-    /// A framed creation request whose `config` has two extra names, if given.
-    fn create(id: u64, temporary: bool, extra: Option<&str>, extra_neat: Option<&str>) -> Vec<u8> {
+    /// A framed creation request whose `config` has an extra name, if given.
+    fn create(id: u64, temporary: bool, extra: Option<&str>) -> Vec<u8> {
         use std::collections::BTreeMap;
         #[derive(serde::Serialize)]
         struct Config<'a> {
@@ -272,7 +272,7 @@ fn unknown_settings_are_refused_by_name() {
             num_outputs: u32,
             population_size: u32,
             seed: u32,
-            neat: BTreeMap<&'a str, f64>,
+            add_node_rate: f64,
             #[serde(flatten)]
             extra: BTreeMap<&'a str, f64>,
         }
@@ -290,14 +290,12 @@ fn unknown_settings_are_refused_by_name() {
         enum Message<'a> {
             Request { id: u64, op: Op<'a> },
         }
-        let mut neat = BTreeMap::from([("add_node_rate", 0.1)]);
-        neat.extend(extra_neat.map(|name| (name, 0.2)));
         let config = Config {
             num_inputs: 2,
             num_outputs: 1,
             population_size: 10,
             seed: 1,
-            neat,
+            add_node_rate: 0.1,
             extra: extra.map(|name| (name, 1.0)).into_iter().collect(),
         };
         let op = if temporary {
@@ -327,17 +325,13 @@ fn unknown_settings_are_refused_by_name() {
         }
     };
     for temporary in [false, true] {
-        for (id, extra, extra_neat, name) in [
-            (7, None, Some("add_nod_rate"), "add_nod_rate"),
-            (8, None, Some("activation"), "activation"),
-            (9, Some("popluation"), None, "popluation"),
-        ] {
-            let result = request(create(id, temporary, extra, extra_neat), id);
+        for (id, name) in [(7, "add_nod_rate"), (8, "activation"), (9, "neat")] {
+            let result = request(create(id, temporary, Some(name)), id);
             let error = assert_error(result, Application, "invalid_config");
             assert!(error.message.contains(name), "{}", error.message);
         }
         // Nothing was created by the refused requests, and a correct one still works.
-        let id = lineage_id(request(create(10, temporary, None, None), 10));
+        let id = lineage_id(request(create(10, temporary, None), 10));
         assert_eq!(id, "000001");
     }
 }
@@ -398,6 +392,7 @@ fn operations_that_need_an_open_lineage_say_so() {
         Op::ForkLineage {
             source: LineageRef::Open,
             generation: 0,
+            changes: Default::default(),
         },
         Op::Info {
             lineage: LineageRef::Open,
@@ -546,6 +541,7 @@ fn fork_matches_the_library() {
     let fork_id = lineage_id(client.call(Op::ForkLineage {
         source: LineageRef::Open,
         generation: 2,
+        changes: Default::default(),
     }));
     let direct_fork = direct.fork_from(2).unwrap();
     assert_eq!(&fork_id, direct_fork.id());
@@ -554,10 +550,44 @@ fn fork_matches_the_library() {
     let origin = direct_fork.forked_from().unwrap();
     assert_eq!((&origin.lineage, origin.generation), (&id, 2));
 
+    // With other settings.
+    lineage_id(
+        client.call(Op::ForkLineage {
+            source: saved(&id),
+            generation: 2,
+            changes: [
+                ("species_stagnation_limit".to_owned(), Setting::Off),
+                ("add_node_rate".to_owned(), Setting::Number(0.5)),
+                ("population_size".to_owned(), Setting::Whole(35)),
+                ("num_inputs".to_owned(), Setting::Whole(4)),
+            ]
+            .into(),
+        }),
+    );
+    let direct_changed = direct
+        .fork_from_with(2, |c| {
+            c.set_species_stagnation_limit(None);
+            c.set_add_node_rate(0.5);
+            c.set_population_size(35);
+            c.set_num_inputs(4);
+        })
+        .unwrap();
+    assert_same_current(&mut client, &direct_changed);
+    assert_same_info(&mut client, LineageRef::Open, &direct_changed);
+    for name in ["seed", "species_stagnation_limits"] {
+        let error = client.call(Op::ForkLineage {
+            source: saved(&id),
+            generation: 2,
+            changes: [(name.to_owned(), Setting::Whole(9))].into(),
+        });
+        assert_error(error, Application, "invalid_config");
+    }
+
     // From a saved lineage: the same generations, a new ID.
     let again = lineage_id(client.call(Op::ForkLineage {
         source: saved(&id),
         generation: 2,
+        changes: Default::default(),
     }));
     let direct_again = direct.fork_from(2).unwrap();
     assert_eq!(&again, direct_again.id());
@@ -761,13 +791,14 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
         client.call(Op::ForkLineage {
             source: saved(&id),
             generation: 99,
+            changes: Default::default(),
         }),
         Application,
         "generation_not_found",
     );
     assert_error(
         client.call(Op::CreateTemporaryLineage {
-            config: config(1).population(0),
+            config: config(1).population_size(0),
         }),
         Application,
         "invalid_config",
@@ -787,6 +818,7 @@ fn clients_cannot_name_paths_outside_the_root() {
             Op::ForkLineage {
                 source: saved(bad),
                 generation: 0,
+                changes: Default::default(),
             },
             Op::Info {
                 lineage: saved(bad),
@@ -841,6 +873,7 @@ fn clients_cannot_name_projects_outside_the_root() {
             Op::ForkLineage {
                 source: elsewhere.clone(),
                 generation: 0,
+                changes: Default::default(),
             },
             Op::Info {
                 lineage: elsewhere.clone(),
@@ -1002,7 +1035,7 @@ fn temporary_projects_with_seed(seed: u64) -> Vec<std::path::PathBuf> {
     }
     #[derive(serde::Deserialize)]
     struct Body {
-        seed: u64,
+        config: LineageConfig,
     }
     let prefix = format!("tyrosine-temp-{}-", std::process::id());
     let mut found = Vec::new();
@@ -1018,7 +1051,7 @@ fn temporary_projects_with_seed(seed: u64) -> Vec<std::path::PathBuf> {
             std::fs::read(lineage.path().join("lineage.msgpack"))
                 .ok()
                 .and_then(|bytes| rmp_serde::from_slice::<File>(&bytes).ok())
-                .is_some_and(|file| file.body.seed == seed)
+                .is_some_and(|file| file.body.config.seed == seed)
         });
         if has_seed {
             found.push(entry.path());
@@ -1054,6 +1087,7 @@ fn a_temporary_lineage_is_deleted_when_its_connection_closes() {
     let fork = lineage_id(client.call(Op::ForkLineage {
         source: LineageRef::Open,
         generation: 0,
+        changes: Default::default(),
     }));
     assert_eq!(fork, "000002");
     let folders = temporary_projects_with_seed(SEED);

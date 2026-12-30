@@ -34,11 +34,13 @@ Tyrosine only handles the networks and evolution, but not fitness calculation. A
 use tyrosine::{GenerationSummary, Lineage, LineageConfig, Network, Project, TyrosineError};
 
 fn main() -> Result<(), TyrosineError> {
-    // A project is the folder where your lineages are saved (created if missing).
-    let project: Project = Project::open("my-project")?;
+    // A project is where your lineages are saved (created if missing). A named one is in
+    // Tyrosine's default folder, which `tyrosine-server` uses too. To choose the folder
+    // yourself, use its path instead: `Project::open("path/to/my-project")?`.
+    let project: Project = Project::named("my-project")?;
 
     // What to evolve: networks with 2 inputs and 1 output, 150 of them, from seed 42.
-    let config: LineageConfig = LineageConfig::new(2, 1).population(150).seed(42);
+    let config: LineageConfig = LineageConfig::new(2, 1).population_size(150).seed(42);
 
     // Create a new lineage. Tyrosine gives it an ID ("000001" for the first one);
     // keep the ID, because it is how you continue the lineage later.
@@ -64,13 +66,13 @@ fn main() -> Result<(), TyrosineError> {
 ```
 
 To keep a variety of networks instead of letting one kind take over, tell Tyrosine how many
-species to aim for (`use tyrosine::NeatConfig;`):
+species to aim for:
 
 ```rust
-let config = LineageConfig::new(2, 1).population(150).seed(42).neat(NeatConfig {
-    target_species: Some(10), // adjusts itself every generation to keep about 10 species
-    ..NeatConfig::default()
-});
+let config = LineageConfig::new(2, 1)
+    .population_size(150)
+    .seed(42)
+    .target_species(Some(10)); // adjusts itself every generation to keep about 10 species
 ```
 
 **Example projects** ([`examples/`](https://github.com/opossalite/tyrosine/blob/master/examples)), each a complete program to copy:
@@ -79,11 +81,74 @@ let config = LineageConfig::new(2, 1).population(150).seed(42).neat(NeatConfig {
 [Elixir through the server](https://github.com/opossalite/tyrosine/blob/master/examples/elixir-server-client) and
 [Rust through the server](https://github.com/opossalite/tyrosine/blob/master/examples/rust-server-client).
 
+## Settings
+
+Every setting of `LineageConfig`. Only the number of inputs and outputs must be given:
+`LineageConfig::new(num_inputs, num_outputs)`. Change any other by chaining
+(`.seed(7)`), in place (`config.set_seed(7)`) or as a field (`config.seed = 7`).
+Settings that can be turned off are `Some(value)` when on and `None` when off.
+
+A lineage keeps its settings for good. To continue with others, including another population
+size or more inputs and outputs, fork it:
+`lineage.fork_from_with(50, |config| config.set_population_size(300))`.
+
+**Lineage**
+
+| Setting | Default | What it does |
+|---|---|---|
+| `num_inputs` | **required** | Inputs of every network, without the bias, which is added. |
+| `num_outputs` | **required** | Outputs of every network. At least 1. |
+| `population_size` | 150 | Networks in every generation. |
+| `seed` | 0 | The same seed, settings and fitness values always give the same results. |
+
+**Species**
+
+| Setting | Default | What it does |
+|---|---|---|
+| `species_compatibility_threshold` | 3.0 | How different two networks must be to belong to different species. Lower: more species. |
+| `target_species` | `None` | Adjust the threshold every generation to keep about this many species, for example `Some(10)`. |
+| `species_weight_coefficient` | 0.4 | How much the average weight difference of shared connections adds to the difference between two networks. Each connection that only one has adds 1. |
+| `species_normalize_min_connections` | `Some(20)` | When two networks are compared, the number of connections that only one has is divided by the larger network's size if that has at least this many connections. `None`: never divide. `Some(1)`: always. |
+
+**First generation**
+
+| Setting | Default | What it does |
+|---|---|---|
+| `initial_connectivity` | `Full` | `Full`: every input connects to every output. `Partial(p)`: each connection exists with chance `p`. `None`: no connections. |
+| `weight_init_range` | 2.0 | New weights are between minus this and this. |
+
+**Mutation**
+
+| Setting | Default | What it does |
+|---|---|---|
+| `weight_mutation_rate` | 0.8 | Chance per network that its weights are changed. |
+| `weight_perturb_rate` | 0.9 | When they are, the chance per weight that it is shifted; otherwise it is replaced. |
+| `weight_perturb_range` | 3.0 | A weight shifts by at most this much. |
+| `weight_limit` | `Some(5.0)` | Weights stay between minus this and this. `None`: no limit. |
+| `add_node_rate` | 0.03 | Chance per network of gaining a node. |
+| `add_connection_rate` | 0.05 | Chance per network of gaining a connection. |
+| `connection_toggle_rate` | 0.0 | Chance per connection that it is switched off, or on again. |
+
+**Reproduction**
+
+| Setting | Default | What it does |
+|---|---|---|
+| `disable_inherit_rate` | 0.75 | Chance that a connection switched off in either parent is off in the child. |
+| `mutate_only_rate` | 0.25 | Chance that a child is a mutated copy of one parent. |
+| `interspecies_mating_rate` | 0.001 | Chance that the second parent comes from another species. |
+| `species_stagnation_limit` | `Some(15)` | Generations without improvement before a species stops reproducing. The species with the best network always reproduces. `None`: never. |
+| `population_stagnation_limit` | `None` | Generations without any improvement before only the two best species reproduce, for one generation. `None`: never. The NEAT papers use `Some(20)`. |
+| `survival_rate` | 0.2 | Part of each species, best first, that may reproduce. |
+| `elitism_min_species_size` | `Some(6)` | Species with at least this many members keep their best network unchanged. `None`: none do. |
+
 ## Implementation Specifics
 
 The original paper doesn't specify every implementation detail; here are some choices we made:
 - A bias node is included in the inputs.
 - Networks are feed-forward: cyclic (recurrent) connections are not created.
+
+To compare with the original, see [this C++ version of NEAT](https://github.com/f3270/NEAT), a
+tidied-up copy of the original code.
 
 ## Trivia
 Tyrosine is an amino acid. The word comes from the Greek "tyros", which means

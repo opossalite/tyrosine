@@ -49,7 +49,7 @@ class ManagingTest(unittest.TestCase):
 
     def evolved(self, project, generations=4, **settings):
         lineage = self.client.project(project).create_lineage(
-            **{"num_inputs": 2, "num_outputs": 1, "population": 30, "seed": 1, **settings})
+            **{"num_inputs": 2, "num_outputs": 1, "population_size": 30, "seed": 1, **settings})
         score_randomly(lineage, generations, 1, lambda r: r.random())
         lineage.close()
         self.window.refresh()
@@ -78,18 +78,18 @@ class ManagingTest(unittest.TestCase):
     def test_a_created_lineage_can_be_evolved_at_once(self):
         dialog = self.window.new_lineage()
         self.fill(dialog, "new-one", num_inputs=2, num_outputs=1, population_size=60, seed=5)
-        dialog.form.neat["add_node_rate"].set(0.25)
-        dialog.form.neat["initial_connectivity"].set({"Partial": 0.75})
-        dialog.form.neat["target_species"].set(7)
+        dialog.form.settings["add_node_rate"].set(0.25)
+        dialog.form.settings["initial_connectivity"].set({"Partial": 0.75})
+        dialog.form.settings["target_species"].set(7)
         dialog.accept()
         self.assertFalse(dialog.isVisible(), dialog.problem.text())
         self.assertEqual((self.window.project().name, self.ids()), ("new-one", ["000001"]))
         self.assertEqual(self.window.selected_id(), "000001")
         lineage = self.client.project("new-one").lineage("000001")  # not locked
         config = lineage.info()["config"]
-        self.assertEqual(config["neat"]["initial_connectivity"], {"Partial": 0.75})
-        self.assertEqual(config["neat"]["add_node_rate"], 0.25)
-        self.assertEqual(config["neat"]["target_species"], 7)
+        self.assertEqual(config["initial_connectivity"], {"Partial": 0.75})
+        self.assertEqual(config["add_node_rate"], 0.25)
+        self.assertEqual(config["target_species"], 7)
         self.assertEqual(config["seed"], 5)
         xor(lineage, 2)
 
@@ -107,7 +107,7 @@ class ManagingTest(unittest.TestCase):
             self.assertTrue(dialog.isVisible())
             self.assertIn(problem, dialog.problem.text())
         dialog.form.settings["num_outputs"].set(1)
-        dialog.form.neat["add_node_rate"].set(2.0)
+        dialog.form.settings["add_node_rate"].set(2.0)
         dialog.accept()
         self.assertIn("add_node_rate", dialog.problem.text())
         dialog.reject()
@@ -115,31 +115,33 @@ class ManagingTest(unittest.TestCase):
     def test_settings_files(self):
         config = changes.default_config()
         for name in ("target_species", "initial_connectivity"):
-            self.assertIn(name, config["neat"])
-        config.update(num_inputs=3, seed=2**63 - 1)
-        config["neat"].update(target_species=4, initial_connectivity={"Partial": 0.25},
-                              weight_limit=1e-7)
+            self.assertIn(name, config)
+        config.update(num_inputs=3, seed=2**63 - 1, target_species=4,
+                      initial_connectivity={"Partial": 0.25}, weight_limit=1e-7)
         self.assertEqual(from_toml(to_toml(config), config), config)
         form = ConfigForm(config)
         self.assertEqual(form.config(), config)
-        for name, value in form.config()["neat"].items():
-            self.assertIs(type(value), type(config["neat"][name]), name)
-        required = "num_inputs = 1\nnum_outputs = 1\npopulation_size = 5\nseed = 0\n"
-        self.assertEqual(from_toml(required, config)["neat"], config["neat"])
-        for bad in ("x", "num_inputs = 1", required + "sede = 1", required + "neat = 1",
-                    required + "[neat]\nadd_nodes = 1"):
+        for name, value in form.config().items():
+            self.assertIs(type(value), type(config[name]), name)
+        required = "num_inputs = 1\nnum_outputs = 1\n"
+        self.assertEqual(from_toml(required, config), {**config, "num_inputs": 1})
+        for bad in ("x", "num_inputs = 1", required + "sede = 1", required + "[neat]\nadd_node_rate = 0.1"):
             with self.assertRaises(ValueError):
                 from_toml(bad, config)
         with self.assertRaises(ValueError):
             to_toml({**config, "seed": 2**63})
+        off = {**config, **dict.fromkeys(changes._CAN_BE_OFF)}
+        self.assertEqual(from_toml(to_toml(off), config), off)
+        form.set(off)
+        self.assertEqual(form.config(), off)
         # Off by default, with a good value once switched on.
         config = changes.default_config()
         form = ConfigForm(config)
         self.assertEqual(form.config(), config)
-        for name, value in (("target_species", 10), ("toggle_enable_rate", 0.01)):
-            form.neat[name].check.setChecked(True)
-            self.assertEqual(form.config()["neat"][name], value)
-        config["neat"].update(target_species=4, toggle_enable_rate=0.05)
+        for name, value in (("target_species", 10), ("connection_toggle_rate", 0.01)):
+            form.settings[name].check.setChecked(True)
+            self.assertEqual(form.config()[name], value)
+        config.update(target_species=4, connection_toggle_rate=0.05)
         form.set(config)
         self.assertEqual(form.config(), config)
         # From the dialog, and back.
@@ -207,10 +209,22 @@ class ManagingTest(unittest.TestCase):
                              "one\ntwo")
         page = self.open_page("p", "000001")
         page.spin.setValue(2)
-        box = self.window.fork()
-        next(b for b in box.buttons() if "Fork" in b.text()).click()
+        dialog = self.window.fork()
+        self.assertFalse(dialog.form.settings["seed"].widget.isEnabled())
+        dialog.form.settings["add_node_rate"].set(2.0)
+        dialog.accept()
+        self.assertIn("add_node_rate", dialog.problem.text())
+        self.assertEqual(self.ids(), ["000001"])
+        dialog.form.settings["add_node_rate"].set(0.5)
+        dialog.form.settings["species_stagnation_limit"].set(None)
+        dialog.accept()
         self.assertEqual((self.ids(), self.window.selected_id()), (["000001", "000002"], "000002"))
         self.assertEqual(self.client.project("p").lineage("000002").current().number, 3)
+        info = files.Project(self.root / "projects" / "p").lineage("000002")
+        self.assertEqual((info["config"]["add_node_rate"],
+                          info["config"]["species_stagnation_limit"]), (0.5, None))
+        self.assertEqual(self.window.lineages.index(1, 8).data(),
+                         "Fork of 000001, generation 2, other settings")
 
     def test_a_lineage_from_picks(self):
         self.evolved("one")

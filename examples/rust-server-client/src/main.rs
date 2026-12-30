@@ -117,7 +117,7 @@ impl<S: Read + Write> Client<S> {
 }
 
 fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError> {
-    let config = LineageConfig::new(2, 1).population(POPULATION).seed(1);
+    let config = LineageConfig::new(2, 1).population_size(POPULATION).seed(1);
     // Lineages live in projects; the server creates ours with its first lineage.
     let Reply::LineageId(id) = client.call(Op::CreateLineage {
         project: PROJECT.into(),

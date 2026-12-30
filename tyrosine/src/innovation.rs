@@ -99,6 +99,25 @@ impl InnovationTracker {
         node
     }
 
+    /// Give every node another ID, and leave room for `added` more nodes. `None` if there are
+    /// too many.
+    pub(crate) fn renumber(&self, added: u32, id: impl Fn(NodeId) -> NodeId) -> Option<Self> {
+        Some(InnovationTracker {
+            next_innovation: self.next_innovation,
+            next_node_id: self.next_node_id.checked_add(added)?,
+            connections: self
+                .connections
+                .iter()
+                .map(|(&(s, t), &i)| ((id(s), id(t)), i))
+                .collect(),
+            splits: self
+                .splits
+                .iter()
+                .map(|(&i, nodes)| (i, nodes.iter().map(|&n| id(n)).collect()))
+                .collect(),
+        })
+    }
+
     /// Stored form: `(next innovation, next node id, connections, splits)`.
     #[allow(clippy::type_complexity)]
     pub(crate) fn to_record(

@@ -17,7 +17,7 @@
 
 use std::process::ExitCode;
 
-use tyrosine::{Lineage, LineageConfig, NeatConfig, Network, Project, TyrosineError};
+use tyrosine::{Lineage, LineageConfig, Network, Project, TyrosineError};
 
 /// The project: a folder holding this program's lineages, here next to the program. It
 /// is created the first time.
@@ -41,13 +41,10 @@ fn config() -> LineageConfig {
     // Two inputs (the bias is added by Tyrosine itself) and one output. The same seed,
     // configuration and fitness always give the same results.
     LineageConfig::new(2, 1)
-        .population(150)
+        .population_size(150)
         .seed(1)
-        .neat(NeatConfig {
-            compatibility_threshold: 3.0,
-            // target_species: Some(10), // steer the number of species automatically
-            ..NeatConfig::default()
-        })
+        // .target_species(Some(10)) // steer the number of species automatically
+        .species_compatibility_threshold(3.0)
 }
 
 fn main() -> ExitCode {

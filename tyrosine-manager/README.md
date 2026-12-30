@@ -5,7 +5,7 @@ A desktop app for the lineages that Tyrosine saves. (The name is a working name.
 - **Look** at lineages, generations, species and single networks, with their families, while
   they are still being evolved.
 - **Try** a network with a slider for every input.
-- **Manage** lineages: create, name, fork and delete them.
+- **Manage** lineages: create, name, fork (also with other settings) and delete them.
 - **Mix** individuals from any lineages, of any projects, into a new lineage, and see whose
   descendants win.
 - **Share** an individual or a generation as one file, and start lineages from files that

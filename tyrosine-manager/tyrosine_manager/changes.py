@@ -32,7 +32,7 @@ else:
     import fcntl
 
 _SHARED = "tyrosine.shared"
-_SHARED_VERSION = 1
+_SHARED_VERSION = 2
 
 # Shared files come from other people, so what they claim is checked before memory or time
 # is spent on it. Real files are far below these limits.
@@ -67,38 +67,38 @@ _DEFAULTS = {
     "num_outputs": 1,
     "population_size": 150,
     "seed": 0,
-    "neat": {
-        "excess_coefficient": 1.0,
-        "disjoint_coefficient": 1.0,
-        "weight_coefficient": 0.4,
-        "compatibility_threshold": 3.0,
-        "target_species": None,
-        "compatibility_threshold_step": 0.3,
-        "min_compatibility_threshold": 0.3,
-        "small_genome_threshold": 20,
-        "initial_connectivity": "Full",
-        "weight_init_range": 2.0,
-        "weight_mutation_rate": 0.8,
-        "weight_perturb_rate": 0.9,
-        "weight_perturb_power": 3.0,
-        "weight_limit": 5.0,
-        "add_node_rate": 0.03,
-        "add_connection_rate": 0.05,
-        "toggle_enable_rate": 0.0,
-        "disable_inherit_rate": 0.75,
-        "mutate_crossover_offspring": True,
-        "mutate_only_rate": 0.25,
-        "interspecies_mating_rate": 0.001,
-        "species_stagnation_limit": 15,
-        "population_stagnation_limit": 20,
-        "survival_threshold": 0.2,
-        "elitism_min_size": 5,
-    },
+    "species_weight_coefficient": 0.4,
+    "species_compatibility_threshold": 3.0,
+    "target_species": None,
+    "species_normalize_min_connections": 20,
+    "initial_connectivity": "Full",
+    "weight_init_range": 2.0,
+    "weight_mutation_rate": 0.8,
+    "weight_perturb_rate": 0.9,
+    "weight_perturb_range": 3.0,
+    "weight_limit": 5.0,
+    "add_node_rate": 0.03,
+    "add_connection_rate": 0.05,
+    "connection_toggle_rate": 0.0,
+    "disable_inherit_rate": 0.75,
+    "mutate_only_rate": 0.25,
+    "interspecies_mating_rate": 0.001,
+    "species_stagnation_limit": 15,
+    "population_stagnation_limit": None,
+    "survival_rate": 0.2,
+    "elitism_min_species_size": 6,
 }
-_NOT_NEGATIVE = {"excess_coefficient", "disjoint_coefficient", "weight_coefficient",
-                 "weight_perturb_power"}
-_POSITIVE = {"compatibility_threshold", "compatibility_threshold_step",
-             "min_compatibility_threshold", "weight_init_range"}
+_REQUIRED = ("num_inputs", "num_outputs")  # the values above are only a start for the form
+# Settings that None turns off, with the lowest value of the whole numbers among them.
+_CAN_BE_OFF = {"target_species": 1, "species_normalize_min_connections": 1, "weight_limit": None,
+               "species_stagnation_limit": 1, "population_stagnation_limit": 1,
+               "elitism_min_species_size": 1}
+_NOT_NEGATIVE = {"species_weight_coefficient", "weight_perturb_range"}
+_POSITIVE = {"species_compatibility_threshold", "weight_init_range", "weight_limit"}
+
+
+# These only affect generation 0, so a fork can't change them.
+FIXED_IN_FORKS = ("seed", "initial_connectivity")
 
 
 def default_config():
@@ -107,40 +107,36 @@ def default_config():
 
 
 def check(config):
-    """Raise Problem if Tyrosine would refuse this configuration (`NeatConfig::validate`).
-    Otherwise return it with every number in the type Tyrosine stores."""
-    checked = {name: _number(name, config[name], int) for name in _DEFAULTS if name != "neat"}
-    if checked["population_size"] < 1:
-        raise Problem("The population must have at least 1 network.")
-    if checked["num_outputs"] < 1:
-        raise Problem("A network needs at least one output.")
-    if checked["num_inputs"] + checked["num_outputs"] >= (2**32 - 1) // 2:
-        raise Problem("There are too many inputs or outputs.")
-    unknown = [name for name in config["neat"] if name not in _DEFAULTS["neat"]]
-    if unknown:
-        raise Problem(f"There is no setting {unknown[0]}.")
-    neat = checked["neat"] = {}
-    for name, default in _DEFAULTS["neat"].items():
-        value = config["neat"].get(name, default)
+    """Raise Problem if Tyrosine would refuse this configuration (`LineageConfig::validate`).
+    Otherwise return it complete, with every number in the type Tyrosine stores."""
+    for name in config:
+        if name not in _DEFAULTS:
+            raise Problem(f"There is no setting {name}.")
+    for name in _REQUIRED:
+        if name not in config:
+            raise Problem(f"The setting {name} is missing.")
+    checked = {}
+    for name, default in _DEFAULTS.items():
+        value = config.get(name, default)
         if name == "initial_connectivity":
             if isinstance(value, dict) and list(value) == ["Partial"]:
                 value = {"Partial": _number(name, value["Partial"], float)}
                 _require(0.0 <= value["Partial"] <= 1.0, name, "from 0 to 1", value["Partial"])
             else:
                 _require(value in ("Full", "None"), name, "Full, Partial or None", value)
-        elif name == "target_species":
-            if value is not None:
-                value = _number(name, value, int)
-                _require(1 <= value < 2**32, name, "at least 1", value)
+        elif value is None and name in _CAN_BE_OFF:
+            pass
+        elif _CAN_BE_OFF.get(name) is not None:
+            value = _number(name, value, int)
+            _require(value >= _CAN_BE_OFF[name], name, "at least 1", value)
+            _require(name != "target_species" or value < 2**32, name, "below 2^32", value)
         elif isinstance(default, bool):
             _require(isinstance(value, bool), name, "true or false", value)
         elif isinstance(default, int):
             value = _number(name, value, int)
         else:
             value = _number(name, value, float)
-            if name == "weight_limit":  # may be infinite
-                _require(value > 0.0, name, "above 0", value)
-            elif name == "survival_threshold":
+            if name == "survival_rate":
                 _require(0.0 < value <= 1.0, name, "above 0 and at most 1", value)
             elif name in _NOT_NEGATIVE:
                 _require(math.isfinite(value) and value >= 0.0, name, "0 or more", value)
@@ -148,7 +144,13 @@ def check(config):
                 _require(math.isfinite(value) and value > 0.0, name, "above 0", value)
             else:  # a chance
                 _require(0.0 <= value <= 1.0, name, "from 0 to 1", value)
-        neat[name] = value
+        checked[name] = value
+    if checked["population_size"] < 1:
+        raise Problem("The population must have at least 1 network.")
+    if checked["num_outputs"] < 1:
+        raise Problem("A network needs at least one output.")
+    if checked["num_inputs"] + checked["num_outputs"] >= (2**32 - 1) // 2:
+        raise Problem("There are too many inputs or outputs.")
     return checked
 
 
@@ -182,11 +184,7 @@ def create(project, config, picks=(), data=None):
         founders = _founders(_candidates(picks), config)
     file = {
         "lineage_id": None,
-        "num_inputs": config["num_inputs"],
-        "num_outputs": config["num_outputs"],
-        "population_size": config["population_size"],
-        "seed": config["seed"],
-        "config": config["neat"],
+        "config": config,
         "forked_from": None,
         "created_at": int(time.time()),
     }
@@ -198,16 +196,34 @@ def create(project, config, picks=(), data=None):
 
 
 @_problems
-def fork(project, lineage_id, generation):
-    """Create a lineage that continues after a generation of another one, and return its ID."""
+def fork(project, lineage_id, generation, config=None):
+    """Create a lineage that continues after a generation of another one, and return its ID.
+    With `config`, it has these settings from there on (`Lineage::fork_from_with`)."""
     file = project.lineage_file(lineage_id)
     project.generation(lineage_id, generation)  # refuse a damaged one before writing anything
+    current = files.config_at(file, generation)
+    config = current if config is None else check(config)
+    for name in FIXED_IN_FORKS:
+        if config[name] != current[name]:
+            raise Problem(f"A fork can't change {name}, which only affects generation 0.")
+    for name in ("num_inputs", "num_outputs"):
+        if config[name] < current[name]:
+            raise Problem(f"A fork can't have fewer {name}: {config[name]} instead of "
+                          f"{current[name]}.")
+    # Like `Core::fork_from` in Rust.
+    earlier = [e for e in file.pop("earlier_configs", ()) if e["before"] <= generation]
+    if not earlier or earlier[-1]["before"] < generation:
+        earlier.append({"config": current, "before": generation})
+    if earlier[-1]["config"] == config:
+        earlier.pop()
+    if earlier:
+        file["earlier_configs"] = earlier
     with _new_lineage(project) as (fork_id, folder):
         for number in range(generation + 1):
             path = project.generation_path(lineage_id, number)
             _write(folder / "generations" / path.name, path.read_bytes())
         _write_lineage(folder, {
-            **file, "lineage_id": fork_id, "created_at": int(time.time()),
+            **file, "lineage_id": fork_id, "config": config, "created_at": int(time.time()),
             "forked_from": {"lineage": lineage_id, "generation": generation}})
     return fork_id
 
@@ -273,10 +289,8 @@ def _lock(folder):
 
 
 def _write_lineage(folder, file):
-    """The commit of a new lineage. Founders need version 3: a Tyrosine that did not know
-    them would start from random networks instead."""
-    _write(folder / "lineage.msgpack",
-           _encode("tyrosine.lineage", 3 if file.get("founders") else 2, file))
+    """The commit of a new lineage."""
+    _write(folder / "lineage.msgpack", _encode("tyrosine.lineage", 4, file))
 
 
 def _encode(kind, version, body):
@@ -324,8 +338,8 @@ def suggest_config(picks):
 
     - As many inputs and outputs as the picks with the most. Fewer are not possible.
     - 10 individuals for each pick, at least 150, and the same number for each. With fewer
-      than 6, evolution can lose a pick at once, because only species with more members than
-      `elitism_min_size` keep their best network unchanged.
+      than 6, evolution can lose a pick at once, because only species with at least
+      `elitism_min_species_size` members keep their best network unchanged.
     - A compatibility threshold no larger than the smallest distance between two picks, so
       that they stay in different species at first (but at least 1).
     """
@@ -336,12 +350,11 @@ def suggest_config(picks):
     size = max(config["population_size"], 10 * len(picks))
     config["population_size"] = -(-size // len(picks)) * len(picks)
     genomes = [connections for _, connections in _merge(candidates, config)]
-    neat = config["neat"]
-    threshold = neat["compatibility_threshold"]
+    threshold = config["species_compatibility_threshold"]
     for i, a in enumerate(genomes):
         for b in genomes[:i]:
-            threshold = min(threshold, _distance(a, b, neat))
-    neat["compatibility_threshold"] = max(threshold, 1.0)
+            threshold = min(threshold, _distance(a, b, config))
+    config["species_compatibility_threshold"] = max(threshold, 1.0)
     return config
 
 
@@ -355,21 +368,22 @@ def _candidates(picks):
             raise Problem(f"Individual {pick.individual} is not in generation {pick.generation} "
                           f"of {pick.lineage}.")
         found.append(_candidate(
-            (pick.project.path.resolve(), pick.lineage), file, individuals[position]["genome"],
+            (pick.project.path.resolve(), pick.lineage),
+            files.config_before(file, pick.generation), individuals[position]["genome"],
             {"project": pick.project.path.resolve().name, "lineage": pick.lineage,
              "generation": pick.generation, "individual": pick.individual,
              "fitness": fitness[position], "species": species}))
     return found
 
 
-def _candidate(source, shape, genome, record):
+def _candidate(source, config, genome, record):
     hidden, connections = genome["hidden_nodes"], [tuple(c) for c in genome["connections"]]
     try:
-        _check_genome(shape["num_inputs"], shape["num_outputs"], hidden, connections)
+        _check_genome(config["num_inputs"], config["num_outputs"], hidden, connections)
     except (ValueError, TypeError) as e:
         raise Problem(f"Individual {record['individual']} is corrupt: {e}.") from e
-    return {"source": source, "num_inputs": shape["num_inputs"],
-            "num_outputs": shape["num_outputs"], "hidden": hidden, "connections": connections,
+    return {"source": source, "num_inputs": config["num_inputs"],
+            "num_outputs": config["num_outputs"], "hidden": hidden, "connections": connections,
             "record": record}
 
 
@@ -440,23 +454,18 @@ def _merge(candidates, config):
     return merged
 
 
-def _distance(a, b, neat):
+def _distance(a, b, config):
     """How different two networks are: `Genome::distance`."""
     a, b = {c[0]: c[3] for c in a}, {c[0]: c[3] for c in b}
-    last_a, last_b = max(a, default=-1), max(b, default=-1)
-    difference, matching, disjoint, excess = 0.0, 0, 0, 0
-    for innovation in sorted(a.keys() | b.keys()):
-        if innovation in a and innovation in b:
-            matching += 1
-            difference += abs(a[innovation] - b[innovation])
-        elif innovation < (last_b if innovation in a else last_a):
-            disjoint += 1
-        else:
-            excess += 1
+    shared = sorted(a.keys() & b.keys())
+    difference = 0.0
+    for innovation in shared:
+        difference += abs(a[innovation] - b[innovation])
     larger = max(len(a), len(b))
-    n = 1.0 if larger < neat["small_genome_threshold"] else float(max(larger, 1))
-    return (neat["excess_coefficient"] * excess / n + neat["disjoint_coefficient"] * disjoint / n
-            + neat["weight_coefficient"] * (difference / matching if matching else 0.0))
+    least = config["species_normalize_min_connections"]
+    n = 1.0 if least is None or larger < least else float(larger)
+    return ((len(a) + len(b) - 2 * len(shared)) / n
+            + config["species_weight_coefficient"] * (difference / len(shared) if shared else 0.0))
 
 
 def _check_genome(num_inputs, num_outputs, hidden, connections):
@@ -519,14 +528,13 @@ def share(project, lineage_id, generation, individual=None):
         raise Problem(f"Individual {individual} is not in generation {generation} of "
                       f"{lineage_id}.")
     return _encode(_SHARED, _SHARED_VERSION, {
-        **{name: file[name] for name in ("num_inputs", "num_outputs", "population_size", "seed",
-                                         "config")},
-        "lineage": lineage_id, "generation": generation, "individuals": shared})
+        "config": files.config_before(file, generation), "lineage": lineage_id, "generation": generation,
+        "individuals": shared})
 
 
 @_problems
 def shared_config(data):
-    """The settings in a shared file: those of the lineage it was shared from."""
+    """The settings in a shared file: those the shared generation was made with."""
     return _read_shared(data)["config"]
 
 
@@ -550,8 +558,9 @@ def _read_shared(data):
         version = envelope["format_version"]
         if type(version) is not int or version < 1 or type(envelope["tyrosine_version"]) is not str:
             raise ValueError("it has no version")
-        if version > _SHARED_VERSION:
-            raise Problem("The shared file is from a newer version of the manager.")
+        if version != _SHARED_VERSION:
+            age = "a newer" if version > _SHARED_VERSION else "an older"
+            raise Problem(f"The shared file is from {age} version of the manager.")
         body = envelope["body"]
         shared = {"lineage": body["lineage"], "generation": body["generation"],
                   "individuals": [
@@ -559,8 +568,9 @@ def _read_shared(data):
                        "genome": {name: i["genome"][name]
                                   for name in ("hidden_nodes", "connections")}}
                       for i in body["individuals"]]}
-        config = {"neat": body["config"],
-                  **{name: body[name] for name in _DEFAULTS if name != "neat"}}
+        config = body["config"]
+        if type(config) is not dict:
+            raise ValueError("it has no settings")
         individuals = shared["individuals"]
         if not individuals:
             raise ValueError("it holds no individuals")

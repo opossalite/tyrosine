@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime};
 
+use crate::config::LineageConfig;
 use crate::error::TyrosineError;
-use crate::lineage::{self, Lineage, LineageConfig, LineageHistory, io_error, is_plain_name};
+use crate::lineage::{self, Lineage, LineageHistory, io_error, is_plain_name};
 use crate::storage::{DirStorage, Storage};
 use crate::views::LineageSummary;
 
@@ -347,7 +348,7 @@ mod tests {
     use crate::storage::MemStorage;
 
     fn config() -> LineageConfig {
-        LineageConfig::new(2, 1).population(20).seed(11)
+        LineageConfig::new(2, 1).population_size(20).seed(11)
     }
 
     #[test]

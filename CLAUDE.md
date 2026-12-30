@@ -34,7 +34,7 @@ IPC server planned so other languages can use it.
   (except a new optional field that older versions can safely ignore, in a file with named
   fields) and update `tyrosine-manager`, which reads and writes these files itself
   (`tyrosine_manager/files.py` and `changes.py`). `changes.py` also repeats the defaults and
-  checks of `NeatConfig`. Its tests compare them with the library
+  checks of `LineageConfig`. Its tests compare them with the library
   (`tyrosine-manager/README.md`); run them if you touch any of these, or
   species allocation in `population.rs` and `selection.rs`.
 - The user-facing documentation is `docs/USER_GUIDE.md`. Keep it in step with any
@@ -71,5 +71,5 @@ operating system.
      100% (200/200), median generation about 22.
   2. If the rate is still close to 100%, it was bad luck. Say so to the maintainer and
      propose a fix to the test, such as more seeds or a different seed range. Do **not**
-     tune `NeatConfig` defaults to make it pass.
+     tune `LineageConfig` defaults to make it pass.
   3. If the rate really dropped, the change made evolution worse. Stop and report it.

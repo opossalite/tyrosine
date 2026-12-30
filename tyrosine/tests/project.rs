@@ -12,7 +12,7 @@ use tyrosine::{
 const SIZE: usize = 30;
 
 fn config(seed: u64) -> LineageConfig {
-    LineageConfig::new(2, 1).population(SIZE).seed(seed)
+    LineageConfig::new(2, 1).population_size(SIZE).seed(seed)
 }
 
 fn fitness(lineage: &Lineage) -> Vec<f64> {

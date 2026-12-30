@@ -42,7 +42,9 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let config = LineageConfig::new(2, 1).population(POPULATION).seed(seed);
+    let config = LineageConfig::new(2, 1)
+        .population_size(POPULATION)
+        .seed(seed);
     // A temporary project: deleted when the program ends. Use `Project::named("xor")`
     // to keep every generation.
     let project = Project::temporary().expect("a temporary folder");

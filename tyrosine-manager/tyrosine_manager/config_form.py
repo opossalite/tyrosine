@@ -29,64 +29,69 @@ from PySide6.QtWidgets import (
 _TOP = {"num_inputs": "Inputs", "num_outputs": "Outputs", "population_size": "Population",
         "seed": "Seed"}
 _CONNECTIVITY = ("Full", "Partial", "None")
-# Settings that are off by default: the value for off, and the one to start with when on.
-_OPTIONAL = {"target_species": (None, 10), "toggle_enable_rate": (0.0, 0.01)}
+# Settings that can be off: the value for off, and the one to start with when switched on.
+_OPTIONAL = {"target_species": (None, 10), "connection_toggle_rate": (0.0, 0.01),
+             "species_normalize_min_connections": (None, 20), "weight_limit": (None, 5.0),
+             "species_stagnation_limit": (None, 15), "population_stagnation_limit": (None, 20),
+             "elitism_min_species_size": (None, 6)}
 _TIPS = {
     "num_inputs": "Without the bias, which every network has.",
     "population_size": "The number of networks in every generation.",
     "seed": "The same seed, settings and scores always give the same evolution.",
-    "compatibility_threshold": "Networks that differ by more than this are different species. "
+    "species_compatibility_threshold": "Networks that differ by more than this are different species. "
                                "Higher means fewer species.",
     "target_species": "Changes the threshold after every generation to get about this many "
                       "species. Off: the threshold stays the same.",
-    "toggle_enable_rate": "The chance for each connection to be switched off, or on again.",
+    "connection_toggle_rate": "The chance for each connection to be switched off, or on again.",
     "initial_connectivity": "Whether the first networks connect every input to every output, "
                             "only some (with this chance), or none.",
     "species_stagnation_limit": "A species that does not improve for this many generations gets "
-                                "no more offspring. 0: no limit.",
+                                "no more offspring, unless it is the best one. Off: no limit.",
     "population_stagnation_limit": "If nothing improves for this many generations, only the two "
-                                   "best species get offspring. 0: no limit.",
-    "survival_threshold": "The part of each species, best first, that may have offspring.",
-    "elitism_min_size": "Species with more members than this keep their best network unchanged.",
+                                   "best species get offspring. Off: no limit.",
+    "survival_rate": "The part of each species, best first, that may have offspring.",
+    "elitism_min_species_size": "Species with at least this many members keep their best "
+                                "network unchanged. Off: none do.",
+    "species_normalize_min_connections": "How different two networks are is divided by their size if the "
+                                         "larger one has at least this many connections. "
+                                         "Off: never divided.",
+    "weight_limit": "Weights stay between minus this and this. Off: no limit.",
 }
 
 
 def to_toml(config):
-    """The configuration as TOML, for `from_toml` to read."""
+    """The configuration as TOML, for `from_toml` to read. TOML has no null, so a setting that
+    is off is "None"."""
     if config["seed"] >= 2**63:
         raise ValueError("TOML files can't hold a seed of 2^63 or more.")
 
     def text(value):
+        value = "None" if value is None else value
         if isinstance(value, bool):
             return "true" if value else "false"
         if isinstance(value, dict):
             return "{ " + ", ".join(f"{k} = {text(v)}" for k, v in value.items()) + " }"
         return f'"{value}"' if isinstance(value, str) else repr(value)
 
-    lines = [f"{name} = {text(config[name])}" for name in _TOP]
-    lines += ["", "[neat]"]
-    lines += [f"{name} = {text(v)}" for name, v in config["neat"].items() if v is not None]
-    return "\n".join(lines) + "\n"
+    return "".join(f"{name} = {text(v)}\n" for name, v in config.items())
 
 
 def from_toml(text, config):
-    """The configuration in a TOML file. NEAT settings it leaves out get the value they have
-    in `config`."""
+    """The configuration in a TOML file. Settings it leaves out get the value they have in
+    `config`, except the number of inputs and outputs, which it must have."""
     try:
         table = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"Not valid TOML: {e}") from e
-    neat = table.pop("neat", {})
-    if not isinstance(neat, dict):
-        raise ValueError("“neat” must be a table, written as [neat].")  # noqa: TRY004
-    for given, known in ((table, _TOP), (neat, config["neat"])):
-        unknown = [name for name in given if name not in known]
-        if unknown:
-            raise ValueError(f"Unknown setting “{unknown[0]}”.")
-    missing = [name for name in _TOP if name not in table]
-    if missing:
-        raise ValueError(f"The setting “{missing[0]}” is missing.")
-    return {**table, "neat": {**config["neat"], **neat}}
+    for name in table:
+        if name not in config:
+            raise ValueError(f"Unknown setting “{name}”.")
+    for name in ("num_inputs", "num_outputs"):
+        if name not in table:
+            raise ValueError(f"The setting “{name}” is missing.")
+    off = {name: None for name, (value, _) in _OPTIONAL.items()
+           if value is None and table.get(name) == "None"}
+    return {**config, **table, **off}
 
 
 class _Setting:
@@ -166,35 +171,39 @@ def title(name):
 
 
 class ConfigForm(QWidget):
-    """`minimum` holds the lowest allowed value of some of the settings at the top."""
+    """`minimum` holds the lowest allowed value of some of the settings at the top. `locked`
+    names the settings that can't be changed."""
 
-    def __init__(self, config, minimum=None):
+    def __init__(self, config, minimum=None, locked=()):
         super().__init__()
         self.minimum = minimum or {}
-        self.settings = {name: _Setting(name, config[name]) for name in _TOP}
-        self.neat = {name: _Setting(name, value) for name, value in config["neat"].items()}
+        self.settings = {name: _Setting(name, value) for name, value in config.items()}
         self._defaults = config
 
         top = QGridLayout()
-        for k, (name, setting) in enumerate(self.settings.items()):
+        for k, name in enumerate(_TOP):
             text = title(name)
             if self.minimum.get(name, 0) > 1:
                 text += f" (at least {self.minimum[name]})"
             top.addWidget(QLabel(text), 0, k)
-            top.addWidget(setting.widget, 1, k)
+            top.addWidget(self.settings[name].widget, 1, k)
         dice = QPushButton("Random")
         dice.setToolTip("Choose a random seed")
         dice.clicked.connect(self.random_seed)
-        top.addWidget(dice, 1, len(self.settings))
+        dice.setEnabled("seed" not in locked)
+        top.addWidget(dice, 1, len(_TOP))
+        for name in locked:
+            self.settings[name].widget.setEnabled(False)
 
         rows = QWidget()
         form = QFormLayout(rows)
-        for name, setting in self.neat.items():
-            form.addRow(title(name), setting.widget)
+        for name, setting in self.settings.items():
+            if name not in _TOP:
+                form.addRow(title(name), setting.widget)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(rows)
-        group = QGroupBox("NEAT settings")
+        group = QGroupBox("How evolution behaves")
         QVBoxLayout(group).addWidget(scroll)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -205,8 +214,6 @@ class ConfigForm(QWidget):
     def set(self, config):
         for name, setting in self.settings.items():
             setting.set(config[name])
-        for name, setting in self.neat.items():
-            setting.set(config["neat"][name])
 
     def random_seed(self):
         self.settings["seed"].set(random.randrange(2**32))
@@ -218,7 +225,7 @@ class ConfigForm(QWidget):
         for name, lowest in self.minimum.items():
             if config[name] < lowest:
                 raise ValueError(f"{title(name)} must be at least {lowest}.")
-        return {**config, "neat": {name: s.value() for name, s in self.neat.items()}}
+        return config
 
     def load(self, text):
         self.set(from_toml(text, self._defaults))

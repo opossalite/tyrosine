@@ -8,7 +8,7 @@ Its only dependency is the `msgpack` package. It mirrors the Rust library:
 
     with Client() as c:
         project = c.project("xor")
-        lineage = project.create_lineage(2, 1, population=150, seed=1)
+        lineage = project.create_lineage(2, 1, population_size=150, seed=1)
         summary = lineage.evolve_with(inputs, score)
         history = project.inspect_lineage(lineage.id)   # read-only, never locks
         best = history.generation(0).best()
@@ -37,7 +37,7 @@ import time
 
 import msgpack
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 
 
 def default_socket():
@@ -105,9 +105,10 @@ class Client:
         """A configuration with every setting at its default, for 1 input and 1 output."""
         return self.call("DefaultConfig")["Config"]
 
-    def temporary_lineage(self, num_inputs, num_outputs, population=150, seed=0, neat=None):
-        """Create a lineage that is deleted when this connection closes, and open it."""
-        config = _config(num_inputs, num_outputs, population, seed, neat)
+    def temporary_lineage(self, num_inputs, num_outputs, **settings):
+        """Like `Project.create_lineage`, but the lineage is deleted when this connection
+        closes."""
+        config = {"num_inputs": num_inputs, "num_outputs": num_outputs, **settings}
         reply = self.call({"CreateTemporaryLineage": {"config": config}})
         return self._opened(Lineage(self, None, reply["LineageId"]))
 
@@ -158,10 +159,11 @@ class Project:
         there is no such project yet."""
         return self._client.call({"ListLineages": {"project": self.name}})["Lineages"]
 
-    def create_lineage(self, num_inputs, num_outputs, population=150, seed=0, neat=None):
+    def create_lineage(self, num_inputs, num_outputs, **settings):
         """Create a lineage and open it. Keep its `id`: it is how it is continued later.
-        `neat` holds NEAT settings by name (anything missing keeps its default)."""
-        config = _config(num_inputs, num_outputs, population, seed, neat)
+        `settings` are any others by name, such as `population_size=300, seed=7`. Anything
+        missing keeps its default (see `Client.default_config`)."""
+        config = {"num_inputs": num_inputs, "num_outputs": num_outputs, **settings}
         reply = self._client.call({"CreateLineage": {"project": self.name, "config": config}})
         return self._client._opened(Lineage(self._client, self.name, reply["LineageId"]))
 
@@ -213,10 +215,15 @@ class _Reading:
         op = {"Descendants": {"lineage": self._ref(), "individual": individual_id}}
         return self._client.call(op)["Descendants"]
 
-    def fork_from(self, generation):
+    def fork_from(self, generation, **changes):
         """A new lineage whose first generations are copies of 0..=`generation` of this
-        one; it continues from `generation + 1`. The session now has the fork open."""
-        op = {"ForkLineage": {"source": self._ref(), "generation": generation}}
+        one; it continues from `generation + 1`. The session now has the fork open.
+
+        To change settings from there on, name them: `fork_from(10, add_node_rate=0.1,
+        species_stagnation_limit=None)`. `None` turns one off. Inputs and outputs can only be
+        added, and `seed` and `initial_connectivity` can't change."""
+        op = {"ForkLineage": {"source": self._ref(), "generation": generation,
+                              "changes": changes}}
         reply = self._client.call(op)
         return self._client._opened(Lineage(self._client, self._project(), reply["LineageId"]))
 
@@ -377,16 +384,6 @@ def _rows(reply):
     rows, values = outputs["rows"], outputs["values"]
     width = len(values) // rows if rows else 0
     return [values[i * width:(i + 1) * width] for i in range(rows)]
-
-
-def _config(num_inputs, num_outputs, population, seed, neat):
-    return {
-        "num_inputs": num_inputs,
-        "num_outputs": num_outputs,
-        "population_size": population,
-        "seed": seed,
-        "neat": neat or {},
-    }
 
 
 @contextlib.contextmanager

@@ -9,10 +9,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::LineageConfig;
 use crate::generation::GenerationSummary;
 use crate::genome::{Genome, Innovation, NodeId, NodeKind};
-use crate::lineage::{ForkOrigin, LineageConfig, LineageId};
-use crate::persist::v1;
+use crate::lineage::{ForkOrigin, LineageId};
+use crate::persist::body;
 use crate::population::{IndividualId, Parents};
 use crate::species::{Species, SpeciesId};
 
@@ -22,8 +23,12 @@ use crate::species::{Species, SpeciesId};
 pub struct LineageSummary {
     /// The lineage's ID.
     pub id: LineageId,
-    /// The configuration the lineage was created with.
+    /// The configuration the lineage evolves with.
     pub config: LineageConfig,
+    /// The configurations its first generations evolved with, oldest first. Empty unless the
+    /// lineage is a fork with changed settings
+    /// ([`Lineage::fork_from_with`](crate::Lineage::fork_from_with)) or a fork of one.
+    pub earlier_configs: Vec<EarlierConfig>,
     /// The number of evaluated generations, which is also the number of the current one.
     pub num_evaluated: u64,
     /// Where the lineage was forked from, if it is a fork.
@@ -45,6 +50,18 @@ pub struct LineageSummary {
     pub founders: Vec<Founder>,
 }
 
+/// A configuration that the first generations of a lineage evolved with, before a fork
+/// changed it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct EarlierConfig {
+    /// The configuration.
+    pub config: LineageConfig,
+    /// The first generation it was no longer used for: the one forked from. That one was
+    /// made with this configuration, but its offspring with the next.
+    pub before: u64,
+}
+
 /// One of the individuals a lineage started from. Founder `i` is the individual with the
 /// ID `i`, in generation 0.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,8 +79,8 @@ pub struct Founder {
     pub fitness: f64,
 }
 
-impl From<&v1::FounderRecord> for Founder {
-    fn from(r: &v1::FounderRecord) -> Founder {
+impl From<&body::FounderRecord> for Founder {
+    fn from(r: &body::FounderRecord) -> Founder {
         Founder {
             project: r.project.clone(),
             lineage: r.lineage.clone(),

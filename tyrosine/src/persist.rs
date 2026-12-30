@@ -8,13 +8,8 @@
 //! stable while the implementation changes. Every file starts with an envelope that names
 //! the file kind and its format version; a reader rejects versions newer than its own.
 //!
-//! Everything is at version 1, except `lineage.msgpack`. Its versions have the same
-//! layout:
-//!
-//! - Version 1, from before every network used `tanh`, is no longer read.
-//! - Version 2 is written for ordinary lineages.
-//! - Version 3 is written only for lineages with `founders`. A version that did not know
-//!   them would start from random networks instead, so it must refuse the file.
+//! Generation files are at version 1. `lineage.msgpack` is at version 4, and older ones are
+//! no longer read: version 4 keeps the whole [`LineageConfig`] in `config`.
 //!
 //! Encoding: `lineage.msgpack` uses named fields (MessagePack maps) so
 //! it is readable with generic tools. Generation files use positional encoding
@@ -23,14 +18,15 @@
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
-use crate::config::NeatConfig;
+use crate::config::LineageConfig;
+use crate::views::EarlierConfig;
 
 pub(crate) const KIND_LINEAGE: &str = "tyrosine.lineage";
 pub(crate) const KIND_GENERATION: &str = "tyrosine.generation";
 
 /// The newest format version of a file kind that this build reads.
 pub(crate) fn format_version(kind: &str) -> u16 {
-    if kind == KIND_LINEAGE { 3 } else { 1 }
+    if kind == KIND_LINEAGE { 4 } else { 1 }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,15 +65,13 @@ fn envelope<'a, T: Serialize>(kind: &str, body: &'a T) -> Envelope<&'a T> {
     }
 }
 
-/// Encode `lineage.msgpack`, in the oldest version that can express it.
-pub(crate) fn encode_lineage(file: &v1::LineageFile) -> Vec<u8> {
-    let mut envelope = envelope(KIND_LINEAGE, file);
-    envelope.format_version = if file.founders.is_empty() { 2 } else { 3 };
-    rmp_serde::to_vec_named(&envelope).expect("in-memory encoding cannot fail")
+/// Encode `lineage.msgpack`, with named fields.
+pub(crate) fn encode_lineage(file: &body::LineageFile) -> Vec<u8> {
+    rmp_serde::to_vec_named(&envelope(KIND_LINEAGE, file)).expect("in-memory encoding cannot fail")
 }
 
 /// Encode a generation file, positionally.
-pub(crate) fn encode_generation(file: &v1::GenerationFile) -> Vec<u8> {
+pub(crate) fn encode_generation(file: &body::GenerationFile) -> Vec<u8> {
     rmp_serde::to_vec(&envelope(KIND_GENERATION, file)).expect("in-memory encoding cannot fail")
 }
 
@@ -94,18 +88,17 @@ pub(crate) fn decode<T: DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T,
     if header.format_version > format_version(kind) {
         return Err(DecodeError::UnsupportedVersion(header.format_version));
     }
-    if kind == KIND_LINEAGE && header.format_version < 2 {
+    if kind == KIND_LINEAGE && header.format_version < 4 {
         return Err(DecodeError::Corrupt("its format is too old".into()));
     }
-    // Both versions of `lineage.msgpack` have the same layout. When a layout changes,
-    // decode the old body type here and convert it.
+    // To keep reading an old layout, decode its body type here and convert it.
     let envelope: Envelope<T> =
         rmp_serde::from_slice(bytes).map_err(|e| DecodeError::Corrupt(e.to_string()))?;
     Ok(envelope.body)
 }
 
-/// The file bodies, as first defined in format version 1.
-pub(crate) mod v1 {
+/// The file bodies.
+pub(crate) mod body {
     use super::*;
 
     /// `lineage.msgpack`: static metadata. The full configuration is stored so that later
@@ -113,11 +106,11 @@ pub(crate) mod v1 {
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub(crate) struct LineageFile {
         pub lineage_id: String,
-        pub num_inputs: u32,
-        pub num_outputs: u32,
-        pub population_size: u64,
-        pub seed: u64,
-        pub config: NeatConfig,
+        pub config: LineageConfig,
+        /// The settings of earlier generations, oldest first, if the lineage is a fork that
+        /// changed them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub earlier_configs: Vec<EarlierConfig>,
         /// Set when the lineage was forked from another one.
         pub forked_from: Option<ForkRecord>,
         /// When the lineage was created, in seconds since 1970 (UTC). Only information:
@@ -228,7 +221,7 @@ pub(crate) mod v1 {
         /// Oldest first.
         pub species: Vec<SpeciesRecord>,
         /// The compatibility threshold for the next speciation, saved only when
-        /// `NeatConfig::target_species` makes it change (F5).
+        /// `LineageConfig::target_species` makes it change (F5).
         ///
         /// Generation files store this struct positionally (as an array), so this field
         /// must stay **last**: files written before it existed, and lineages with a fixed
@@ -306,9 +299,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lineage_files_from_before_version_2_are_refused() {
+    fn lineage_files_from_before_version_4_are_refused() {
         let mut old = envelope(KIND_LINEAGE, &());
-        old.format_version = 1;
+        old.format_version = 3;
         let bytes = rmp_serde::to_vec_named(&old).unwrap();
         match decode::<()>(KIND_LINEAGE, &bytes) {
             Err(DecodeError::Corrupt(message)) => assert!(message.contains("too old")),
@@ -318,28 +311,25 @@ mod tests {
 
     #[test]
     fn round_trip_and_version_checks() {
-        let lineage = v1::LineageFile {
+        let lineage = body::LineageFile {
             lineage_id: "000001".into(),
-            num_inputs: 2,
-            num_outputs: 1,
-            population_size: 150,
-            seed: 7,
-            config: NeatConfig::default(),
+            config: LineageConfig::new(2, 1).seed(7),
+            earlier_configs: Vec::new(),
             forked_from: None,
             created_at: None,
             founders: Vec::new(),
         };
         let bytes = encode_lineage(&lineage);
         assert_eq!(
-            decode::<v1::LineageFile>(KIND_LINEAGE, &bytes).unwrap(),
+            decode::<body::LineageFile>(KIND_LINEAGE, &bytes).unwrap(),
             lineage
         );
         assert!(matches!(
-            decode::<v1::LineageFile>(KIND_GENERATION, &bytes),
+            decode::<body::LineageFile>(KIND_GENERATION, &bytes),
             Err(DecodeError::Corrupt(_))
         ));
         assert!(matches!(
-            decode::<v1::LineageFile>(KIND_LINEAGE, &bytes[..bytes.len() / 2]),
+            decode::<body::LineageFile>(KIND_LINEAGE, &bytes[..bytes.len() / 2]),
             Err(DecodeError::Corrupt(_))
         ));
 
@@ -347,8 +337,8 @@ mod tests {
         future.format_version = format_version(KIND_LINEAGE) + 1;
         let bytes = rmp_serde::to_vec_named(&future).unwrap();
         assert!(matches!(
-            decode::<v1::LineageFile>(KIND_LINEAGE, &bytes),
-            Err(DecodeError::UnsupportedVersion(4))
+            decode::<body::LineageFile>(KIND_LINEAGE, &bytes),
+            Err(DecodeError::UnsupportedVersion(5))
         ));
     }
 

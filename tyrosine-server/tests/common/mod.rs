@@ -171,7 +171,7 @@ pub fn assert_error(
 }
 
 pub fn config(seed: u64) -> LineageConfig {
-    LineageConfig::new(3, 2).population(24).seed(seed)
+    LineageConfig::new(3, 2).population_size(24).seed(seed)
 }
 
 /// Row-major inputs for the whole population.

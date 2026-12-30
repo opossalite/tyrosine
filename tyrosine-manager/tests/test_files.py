@@ -34,24 +34,24 @@ class AgainstTheServer(unittest.TestCase):
         p = cls.client.project("main")
         xor(p.create_lineage(2, 1, seed=1), 30)
         # Uneven values, so any difference in the order of additions shows.
-        score_randomly(p.create_lineage(3, 2, population=97, seed=2**64 - 1,
-                                        neat={"target_species": 8}),
+        score_randomly(p.create_lineage(3, 2, population_size=97, seed=2**64 - 1,
+                                        target_species=8),
                        25, 1, lambda r: r.uniform(-1e3, 1e-3))
         # Few distinct values: many ties, and both zeros.
-        score_randomly(p.create_lineage(2, 2, population=50, seed=3,
-                                        neat={"compatibility_threshold": 1.0}),
+        score_randomly(p.create_lineage(2, 2, population_size=50, seed=3,
+                                        species_compatibility_threshold=1.0),
                        25, 2, lambda r: r.choice([-0.0, 0.0, 0.1, 0.3]))
         # Stagnation of species, then of the population.
-        stagnating = {"compatibility_threshold": 0.8, "species_stagnation_limit": 2}
-        score_randomly(p.create_lineage(2, 1, population=80, seed=4, neat=stagnating),
+        stagnating = {"species_compatibility_threshold": 0.8, "species_stagnation_limit": 2}
+        score_randomly(p.create_lineage(2, 1, population_size=80, seed=4, **stagnating),
                        25, 3, lambda r: r.random())
-        score_randomly(p.create_lineage(2, 1, population=80, seed=5,
-                                        neat={**stagnating, "species_stagnation_limit": 0,
-                                              "population_stagnation_limit": 3}),
+        score_randomly(p.create_lineage(2, 1, population_size=80, seed=5,
+                                        species_compatibility_threshold=0.8, species_stagnation_limit=None,
+                                        population_stagnation_limit=3),
                        25, 4, lambda r: r.random())
-        score_randomly(p.create_lineage(1, 1, population=1, seed=6), 3, 5, lambda r: r.random())
+        score_randomly(p.create_lineage(1, 1, population_size=1, seed=6), 3, 5, lambda r: r.random())
         score_randomly(p.inspect_lineage("000002").fork_from(9), 3, 6, lambda r: r.random())
-        p.create_lineage(4, 3, population=10).close()  # nothing evaluated yet
+        p.create_lineage(4, 3, population_size=10).close()  # nothing evaluated yet
         cls.remote = p
         cls.local = files.projects(cls.root)[0]
         picks = [Pick(cls.local, i, g, cls.local.generation(i, g)["summary"]["best_id"], 0.0, 0, 0)
@@ -176,7 +176,7 @@ class DamagedFiles(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.folder)
         with spawned_server(SERVER, self.folder) as name, Client(name) as client:
             for seed in (1, 2):
-                lineage = client.project("p").create_lineage(2, 1, population=5, seed=seed)
+                lineage = client.project("p").create_lineage(2, 1, population_size=5, seed=seed)
                 lineage.evolve([1.0, 2.0, 3.0, 4.0, 5.0])
         self.project = files.projects(self.folder)[0]
         self.lineage = self.project.path / "lineages" / "000001"
@@ -194,10 +194,10 @@ class DamagedFiles(unittest.TestCase):
     def test_newer_versions_are_refused(self):
         self.change(self.generation, lambda e: e.__setitem__(1, 2))
         self.refused("format version 2")
-        self.change(self.lineage / "lineage.msgpack", lambda e: e.update(format_version=4))
+        self.change(self.lineage / "lineage.msgpack", lambda e: e.update(format_version=5))
         (first, summary, error), second = self.project.lineages()
         self.assertEqual((first, summary), ("000001", None))
-        self.assertIn("format version 4", str(error))
+        self.assertIn("format version 5", str(error))
         self.assertIsNotNone(second[1], "one bad lineage must not hide the others")
 
     def test_another_layout_is_refused(self):
@@ -220,7 +220,7 @@ class DamagedFiles(unittest.TestCase):
             self.project.lineage("../000001")
 
     def test_too_old(self):
-        self.change(self.lineage / "lineage.msgpack", lambda e: e.update(format_version=1))
+        self.change(self.lineage / "lineage.msgpack", lambda e: e.update(format_version=3))
         with self.assertRaisesRegex(files.FileError, "too old"):
             self.project.lineage("000001")
 

@@ -5,14 +5,13 @@
 //! Tests of the public `Lineage` API, written against public items only.
 
 use tyrosine::{
-    GenomeView, Lineage, LineageConfig, NeatConfig, Network, NodeKind, Parents, Project,
-    TyrosineError,
+    GenomeView, Lineage, LineageConfig, Network, NodeKind, Parents, Project, TyrosineError,
 };
 
 const SIZE: usize = 40;
 
 fn config(seed: u64) -> LineageConfig {
-    LineageConfig::new(3, 2).population(SIZE).seed(seed)
+    LineageConfig::new(3, 2).population_size(SIZE).seed(seed)
 }
 
 /// A new lineage in its own temporary project (kept alive by the lineage).
@@ -366,13 +365,10 @@ where
 #[test]
 fn a_species_target_survives_reopening() {
     let config = LineageConfig::new(3, 2)
-        .population(SIZE)
+        .population_size(SIZE)
         .seed(11)
-        .neat(NeatConfig {
-            compatibility_threshold: 0.5,
-            target_species: Some(4),
-            ..NeatConfig::default()
-        });
+        .species_compatibility_threshold(0.5)
+        .target_species(Some(4));
     let project = Project::temporary().unwrap();
     let mut reference = project.create_lineage(config.clone()).unwrap();
     let mut reopened = project.create_lineage(config).unwrap();

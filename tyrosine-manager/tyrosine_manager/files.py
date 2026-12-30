@@ -28,7 +28,7 @@ import msgpack
 from tyrosine_manager import comments
 
 # The newest format version of each file kind that this module understands.
-_VERSIONS = {"tyrosine.lineage": 3, "tyrosine.generation": 1}
+_VERSIONS = {"tyrosine.lineage": 4, "tyrosine.generation": 1}
 
 _GENERATION = ("fitness", "summary", "state")
 _SUMMARY = ("best_fitness", "mean_fitness", "num_species", "best_species", "best_id",
@@ -126,7 +126,7 @@ class Project:
         path = self.generation_path(lineage_id, number)
         fitness, summary, state = self._generation_file(path)
         with _decoding(path):
-            species = _evaluated_species(fitness, state, lineage["config"])
+            species = _evaluated_species(fitness, state, config_at(lineage, number))
             return {
                 "number": state["generation"],
                 "summary": {"generation": state["generation"], **summary},
@@ -144,7 +144,8 @@ class Project:
         _, individuals, _ = self.genomes(lineage_id, number)
         with _decoding(self.generation_path(lineage_id, number)):
             genome = individuals[position]["genome"]
-            return genome_view(lineage["num_inputs"], lineage["num_outputs"],
+            config = config_before(lineage, number)
+            return genome_view(config["num_inputs"], config["num_outputs"],
                                genome["hidden_nodes"], genome["connections"])
 
     def genomes(self, lineage_id, number):
@@ -173,7 +174,7 @@ class Project:
         path = self._folder(lineage_id) / "lineage.msgpack"
         with _decoding(path):
             version, body = _body(path, "tyrosine.lineage")
-            if version < 2:
+            if version < 4:
                 raise FileError("its format is too old")
             return body
 
@@ -205,10 +206,8 @@ class Project:
         with _decoding(self._folder(lineage_id) / "lineage.msgpack"):
             return {
                 "id": lineage_id,
-                "config": {
-                    **{k: file[k] for k in ("num_inputs", "num_outputs", "population_size", "seed")},
-                    "neat": file["config"],
-                },
+                "config": file["config"],
+                "earlier_configs": file.get("earlier_configs", []),
                 "num_evaluated": evaluated,
                 "forked_from": file["forked_from"],
                 "best_fitness": newest["best_fitness"],
@@ -509,6 +508,20 @@ def _best_first(indices, value):
     return sorted(indices, key=lambda i: sort_key(value(i)), reverse=True)
 
 
+def config_at(file, generation):
+    """The settings that the offspring of a generation were made with, from what is in the
+    lineage.msgpack. A fork can change them; the earlier ones are kept, oldest first."""
+    return next((e["config"] for e in file.get("earlier_configs", ())
+                 if generation < e["before"]), file["config"])
+
+
+def config_before(file, generation):
+    """The settings a generation was made with. Its size and the inputs and outputs of its
+    networks follow from these."""
+    return next((e["config"] for e in file.get("earlier_configs", ())
+                 if generation <= e["before"]), file["config"])
+
+
 def _evaluated_species(fitness, state, config):
     """The species of a generation, with the effects of evaluating it."""
     if len(fitness) != len(state["individuals"]):
@@ -537,15 +550,15 @@ def _evaluated_species(fitness, state, config):
 
     by_best = _best_first(range(len(species)), lambda k: fitness[ranked[k][0]])
     limit = config["population_stagnation_limit"]
-    if limit > 0 and generation - population_improved >= limit:
+    if limit is not None and generation - population_improved >= limit:
         eligible = by_best[:2]
     else:
         limit = config["species_stagnation_limit"]
         eligible = [k for k, s in enumerate(species)
-                    if limit == 0 or generation - s["last_improved_generation"] < limit]
-    eligible = eligible or by_best[:1]
+                    if k == by_best[0] or limit is None
+                    or generation - s["last_improved_generation"] < limit]
     shares = [s["share"] if k in eligible else 0.0 for k, s in enumerate(species)]
-    for s, offspring in zip(species, _apportion(shares, len(fitness))):
+    for s, offspring in zip(species, _apportion(shares, config["population_size"])):
         s["offspring"] = offspring
     return species
 

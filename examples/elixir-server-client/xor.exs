@@ -43,10 +43,10 @@ defmodule Xor do
 
   defp create(client, options) do
     settings = [
-      population: 150,
+      population_size: 150,
       seed: options[:seed] || 1,
       # Any setting left out keeps its default.
-      neat: %{"compatibility_threshold" => 3.0}
+      species_compatibility_threshold: 3.0
     ]
 
     server = "on tyrosine-server #{client.server_version}"

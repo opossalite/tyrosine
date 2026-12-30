@@ -11,7 +11,7 @@
 //!   default location, [`Project::open`] in a folder you choose, and
 //!   [`Project::temporary`] deletes it when you are done.
 //! - [`LineageConfig`]: what to evolve. `LineageConfig::new(inputs, outputs)`, then
-//!   chain `.population(n)`, `.seed(s)` or `.neat(settings)` to change the defaults.
+//!   chain `.population_size(n)`, `.seed(s)` or any other setting to change the defaults.
 //! - [`Lineage`]: one evolving population and its saved history. Score the networks of
 //!   its [`current`](Lineage::current) generation, then [`evolve`](Lineage::evolve).
 //! - [`Network`]: one evolved network, to keep and use on its own.
@@ -27,7 +27,7 @@
 //! let project = Project::temporary().unwrap();
 //! // Networks with 2 inputs and 1 output, a population of 50.
 //! let mut lineage = project
-//!     .create_lineage(LineageConfig::new(2, 1).population(50))
+//!     .create_lineage(LineageConfig::new(2, 1).population_size(50))
 //!     .unwrap();
 //!
 //! for _ in 0..3 {
@@ -54,7 +54,7 @@
 //!
 //! # Settings
 //!
-//! [`NeatConfig`] holds how evolution behaves (mutation rates, species, ...). Its
+//! [`LineageConfig`] also holds how evolution behaves (mutation rates, species, ...). The
 //! defaults are a good start. The activation function is not a setting: every hidden and
 //! output node applies `tanh`, so outputs are between -1 and 1.
 //!
@@ -97,16 +97,16 @@ mod storage;
 mod views;
 
 pub use ancestry::{Ancestor, AncestorRef, Ancestry};
-pub use config::{InitialConnectivity, NeatConfig};
+pub use config::{InitialConnectivity, LineageConfig};
 pub use error::TyrosineError;
 pub use generation::{Generation, GenerationSummary, Individual, Networks};
 pub use genome::{Innovation, NodeId, NodeKind};
-pub use lineage::{ForkOrigin, Lineage, LineageConfig, LineageHistory, LineageId};
+pub use lineage::{ForkOrigin, Lineage, LineageHistory, LineageId};
 pub use network::Network;
 pub use population::{IndividualId, Parents};
 pub use project::Project;
 pub use species::SpeciesId;
 pub use views::{
-    ConnectionView, Founder, GenerationInfo, GenomeView, IndividualView, LineageSummary, NodeView,
-    SpeciesView,
+    ConnectionView, EarlierConfig, Founder, GenerationInfo, GenomeView, IndividualView,
+    LineageSummary, NodeView, SpeciesView,
 };

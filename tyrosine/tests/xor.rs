@@ -34,7 +34,9 @@ fn evaluate(lineage: &Lineage) -> (Vec<f64>, bool) {
 
 /// The generation in which XOR was first solved, if within `limit`.
 fn solve(seed: u64, limit: u64) -> Option<u64> {
-    let config = LineageConfig::new(2, 1).population(POPULATION).seed(seed);
+    let config = LineageConfig::new(2, 1)
+        .population_size(POPULATION)
+        .seed(seed);
     let project = Project::temporary().unwrap();
     let mut lineage = project.create_lineage(config).unwrap();
     while lineage.num_evaluated().unwrap() <= limit {

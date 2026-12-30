@@ -8,8 +8,7 @@
 use std::path::Path;
 
 use tyrosine::{
-    Generation, InitialConnectivity, Lineage, LineageConfig, NeatConfig, Parents, Project,
-    TyrosineError,
+    Generation, InitialConnectivity, Lineage, LineageConfig, Parents, Project, TyrosineError,
 };
 
 /// The `lineage.msgpack` of a lineage that `tyrosine-manager` made from two individuals of
@@ -137,10 +136,7 @@ fn dates_and_deleting() {
     }
     // The ID can be used again.
     let again = project
-        .create_lineage(LineageConfig::new(2, 1).neat(NeatConfig {
-            initial_connectivity: InitialConnectivity::None,
-            ..NeatConfig::default()
-        }))
+        .create_lineage(LineageConfig::new(2, 1).initial_connectivity(InitialConnectivity::None))
         .unwrap();
     assert_eq!(again.id(), &id);
 }

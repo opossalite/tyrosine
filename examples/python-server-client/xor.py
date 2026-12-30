@@ -25,9 +25,9 @@ def solve_xor(client, seed, max_generations, persistent):
     settings = dict(
         num_inputs=2,
         num_outputs=1,
-        population=POPULATION,
+        population_size=POPULATION,
         seed=seed,
-        neat={"compatibility_threshold": 3.0},  # any setting left out keeps its default
+        species_compatibility_threshold=3.0,  # any setting left out keeps its default
     )
     if persistent:
         # Lineages live in projects; the server creates this one with its first lineage.

@@ -62,6 +62,22 @@ projects of *lineages*, as fixed in [`INTERFACES.md`](INTERFACES.md) (rewritten 
 Phase 9; the Phase 5–8 version is in git history). The golden hash is unchanged and
 `tests/xor.rs` still solves 19/20. See the notes at the end of §6 Phase 9.
 
+**One configuration type** (December 2026): `NeatConfig` was merged into `LineageConfig`, in
+the API, `lineage.msgpack` (version 4) and the protocol (version 4). Mentions of `NeatConfig`
+below are from before that. `excess_coefficient` and `disjoint_coefficient` (now always 1)
+and `mutate_crossover_offspring` (now always on) were removed, and `elitism_min_size: 5`
+became `elitism_min_species_size: 6`, which means the same. `weight_perturb_power` is now
+`weight_perturb_range`, and `survival_threshold` is `survival_rate`. The
+species settings (`compatibility_threshold` with its `_step` and `min_`, and
+`weight_coefficient`) got `species_` in their names; the `_step` and `min_` ones
+were then removed (always 0.3). `small_genome_threshold` is now
+`species_normalize_min_connections`, where `None` means never instead of always.
+`toggle_enable_rate` is now `connection_toggle_rate`. `population_stagnation_limit` is off by
+default, because pole balancing (55 seeds) and a 6-input logic puzzle (35 seeds) went no
+better with it. The best species of a generation now always reproduces, even past
+`species_stagnation_limit`; that changed the golden hash (see its history in
+`population.rs`). Forks can change settings (`fork_from_with`, INTERFACES §7.6).
+
 The order of work followed [REQ] §15: correctness → determinism → persistence → workflow →
 API/IPC → inspection → performance.
 
@@ -334,7 +350,7 @@ See §4.
 | D5 | 🟠 | Disabled genes in crossover | If either parent has the gene disabled, the child has it disabled with probability 0.75 (the cycle check from B7 still applies) | 4 |
 | D6 | 🟠 | Add-node weights | Use in→new = 1.0 and new→out = the old weight (the current code has them swapped) | 3 |
 | D7 | 🟠 | New-link weight | Draw it from the random distribution instead of using 1.0 | 3 |
-| D8 | 🟠 | Stagnation | A species that has not improved for 15 generations gets no offspring. If the population has not improved for 20, only the top 2 species reproduce (F3) | 4 |
+| D8 | 🟠 | Stagnation | A species that has not improved for 15 generations gets no offspring. If the population has not improved for 20, only the top 2 species reproduce (F3). Since December 2026 the best species always reproduces, and the second limit is off by default | 4 |
 | D9 | 🟡 | Elitism | Only species with more than 5 members keep their champion (configurable) | 4 |
 | D10 | 🟠 | Kinds of reproduction | 25% of offspring by mutation only; interspecies mating 0.001 | 4 |
 | D11 | 🟡 | Mutating crossover children | Make it configurable | 4 |
@@ -670,7 +686,7 @@ Decided by the maintainer:
   (version 1). Project names are checked, so clients still cannot reach paths outside
   the root.
 - **Simpler interface** (approved by the maintainer; [`INTERFACES.md`](INTERFACES.md)
-  §1.1): `RunConfig::new(2, 1).population(150).seed(1)`, `Run::new` (was
+  §1.1): `RunConfig::new(2, 1).population_size(150).seed(1)`, `Run::new` (was
   `create_in_memory`), `Run::finish` (was `finalize_generation`), `Project::named`,
   `Network::activate` returning outputs directly (`try_activate` for the `Result`),
   `CreateRun` on the server creating its project, `Run::evolve_with` (score each

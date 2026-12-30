@@ -17,7 +17,7 @@ const OUTPUTS: usize = 3;
 /// A lineage that has evolved for a while, so the networks differ in size and shape.
 fn grown_lineage() -> Lineage {
     let config = LineageConfig::new(INPUTS, OUTPUTS)
-        .population(SIZE)
+        .population_size(SIZE)
         .seed(17);
     let mut lineage = Project::temporary()
         .unwrap()

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from tyrosine_manager import files
-from tyrosine_manager.changes import Problem
+from tyrosine_manager.changes import FIXED_IN_FORKS, Problem
 from tyrosine_manager.config_form import ConfigForm, to_toml
 from tyrosine_manager.individual_view import Playground
 from tyrosine_manager.links import number
@@ -142,6 +142,42 @@ class NewLineageDialog(QDialog):
                                               "Settings (*.toml)")
         if path:
             self.save(path)
+
+
+class ForkDialog(QDialog):
+    """Asks for the settings of a fork. `fork(config)` does the work; if it raises Problem,
+    the dialog shows why and stays open."""
+
+    def __init__(self, parent, lineage_id, generation, config, fork):
+        super().__init__(parent)
+        self.setWindowTitle(f"Fork {lineage_id}")
+        self.resize(620, 640)
+        self._fork = fork
+        lowest = {name: config[name] for name in ("num_inputs", "num_outputs")}
+        self.form = ConfigForm(config, {**lowest, "population_size": 1}, FIXED_IN_FORKS)
+        self.problem = _label("")
+        self.problem.hide()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.addButton("Fork", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(_label(
+            f"Create a new lineage that continues after generation {generation} of {lineage_id}. "
+            "You can change how it evolves from there on. New inputs and outputs come after the "
+            "existing ones, and evolution connects them over time."))
+        layout.addWidget(self.form, 1)
+        layout.addWidget(self.problem)
+        layout.addWidget(buttons)
+
+    def accept(self):
+        try:
+            self._fork(self.form.config())
+        except (ValueError, Problem) as e:
+            self.problem.setText(f"⚠ {e}")
+            self.problem.show()
+        else:
+            super().accept()
 
 
 class LabelDialog(QDialog):

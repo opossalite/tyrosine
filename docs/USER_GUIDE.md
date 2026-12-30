@@ -105,7 +105,7 @@ fn main() -> Result<(), TyrosineError> {
 
     // What to evolve: networks with 2 inputs and 1 output, 150 of them, from seed 1.
     // Everything else keeps its default (see 2.3).
-    let config: LineageConfig = LineageConfig::new(2, 1).population(150).seed(1);
+    let config: LineageConfig = LineageConfig::new(2, 1).population_size(150).seed(1);
 
     // A new lineage in the project. Every generation is saved as soon as it is evolved.
     let mut lineage: Lineage = project.create_lineage(config)?;
@@ -193,59 +193,69 @@ keep it, or to send it to another thread.
 
 ### 2.3 Settings
 
-A lineage is described by two types:
+A lineage is described by a `LineageConfig`:
 
-- **`LineageConfig`** is *what the lineage is*: `num_inputs` and `num_outputs` (the
-  shape of every network, given by your task), `population_size`, `seed`, and `neat`. A
-  lineage stores its `LineageConfig` and keeps it for good: reopening or forking it
-  always uses the original.
-- **`NeatConfig`** (the `neat` field) is *how evolution behaves*: the algorithm's
-  tuning, such as mutation rates, how species form and how stagnant species are culled.
-  The defaults follow the NEAT papers and are a good start.
+- **What the lineage is:** `num_inputs` and `num_outputs` (the shape of every network, given
+  by your task), `population_size` and `seed`.
+- **How evolution behaves:** the algorithm's tuning, such as mutation rates, how species
+  form and how stagnant species are culled. The defaults follow the NEAT papers and are a
+  good start.
 
-`LineageConfig::new(num_inputs, num_outputs)` starts from the defaults: a population of
-150, seed 0 and the default `NeatConfig`. Chain what you want to change:
+A lineage stores its `LineageConfig` and keeps it for good: reopening it always uses the
+original. To continue with other settings, make a fork that changes them
+([section 2.4](#24-projects-saving-continuing-and-forking-lineages)).
+
+Only `num_inputs` and `num_outputs` must be given. `LineageConfig::new(num_inputs,
+num_outputs)` starts from the defaults for the rest, with a population of 150 and seed 0.
+Chain what you want to change:
 
 ```rust
 let config = LineageConfig::new(2, 1)
-    .population(300)
+    .population_size(300)
     .seed(7)
-    .neat(NeatConfig {
-        add_node_rate: 0.05,      // change only what you need...
-        target_species: Some(10),
-        ..NeatConfig::default()   // ...and keep the defaults for the rest
-    });
+    .add_node_rate(0.05)
+    .target_species(Some(10));
 ```
 
-`LineageConfig` is also a plain struct with public fields, if you prefer to write it out.
+Every setting also has a `set_` method that changes it in place, and is a public field:
 
-Every setting is documented on
-[`NeatConfig`](https://docs.rs/tyrosine/latest/tyrosine/struct.NeatConfig.html). The
+```rust
+let mut config = LineageConfig::new(2, 1);
+config.set_population_size(300);
+config.set_add_node_rate(0.05);
+config.target_species = Some(10);
+config.species_stagnation_limit = None;
+```
+
+Settings that can be turned off are `Some(value)` when on and `None` when off.
+
+All settings and their defaults are listed in the
+[README](../README.md#settings) and documented on
+[`LineageConfig`](https://docs.rs/tyrosine/latest/tyrosine/struct.LineageConfig.html). The
 ones you are most likely to touch:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `compatibility_threshold` | 3.0 | How different two networks must be to belong to different species. Lower: more species. |
+| `species_compatibility_threshold` | 3.0 | How different two networks must be to belong to different species. Lower: more species. |
 | `target_species` | none | Set it (say, `Some(10)`) to adjust the threshold automatically each generation to keep about that many species. |
 | `add_node_rate` | 0.03 | Chance per offspring of gaining a node. |
 | `add_connection_rate` | 0.05 | Chance per offspring of gaining a connection. |
-| `toggle_enable_rate` | 0 (off) | Chance per connection that it is switched off, or on again. To use it, start with 0.01. |
+| `connection_toggle_rate` | 0 (off) | Chance per connection that it is switched off, or on again. To use it, start with 0.01. |
 | `weight_mutation_rate` | 0.8 | Chance per offspring that its weights are changed. |
-| `species_stagnation_limit` | 15 | Generations without improvement before a species stops reproducing (0: never). |
+| `species_stagnation_limit` | `Some(15)` | Generations without improvement before a species stops reproducing (`None`: never). The species with the best fitness of the generation always reproduces. |
+| `population_stagnation_limit` | `None` | Generations without improvement in the whole population before only its two best species reproduce (`None`: never). |
 
 #### Keeping a number of species
 
 Species protect new ideas while they mature, so it helps to have several. How many you get
-depends on `compatibility_threshold`, and the right value differs from problem to problem.
+depends on `species_compatibility_threshold`, and the right value differs from problem to problem.
 Instead of searching for it, set how many species you want:
 
 ```rust
-use tyrosine::{LineageConfig, NeatConfig};
+use tyrosine::LineageConfig;
 
-let config = LineageConfig::new(2, 1).neat(NeatConfig {
-    target_species: Some(10), // aim for about 10 species
-    ..NeatConfig::default()
-});
+// Aim for about 10 species.
+let config = LineageConfig::new(2, 1).target_species(Some(10));
 ```
 
 After every generation Tyrosine then moves the threshold a little: up if there are more than
@@ -260,22 +270,18 @@ not a limit. This is the number of species while evolving XOR with 150 networks 
 Without it, one species took over. With it, the number swings but variety comes back. A good
 start is about 10 species, or one for every 10 to 20 networks. The authors of NEAT used 10
 species with 256 networks in
-[a later paper](https://www.cs.cmu.edu/afs/cs/project/jair/pub/volume21/stanley04a-html/node9.html). `compatibility_threshold` is then only the
-starting value; `compatibility_threshold_step` (0.3) is how far it moves each generation, and
-`min_compatibility_threshold` (0.3) how low it can go. Through the server, it is
-`target_species` in the configuration's `neat` map; in Python,
-`create_lineage(2, 1, neat={"target_species": 10})`.
+[a later paper](https://www.cs.cmu.edu/afs/cs/project/jair/pub/volume21/stanley04a-html/node9.html). `species_compatibility_threshold` is then only the
+starting value; it moves by 0.3 each generation and never goes below 0.3. In Python,
+it is `create_lineage(2, 1, target_species=10)`.
 
 #### Switching connections off and on
 
-`toggle_enable_rate` lets evolution try a network without one of its connections, which can
+`connection_toggle_rate` lets evolution try a network without one of its connections, which can
 later be switched on again. It is off by default. To use it, start with 0.01:
 
 ```rust
-let config = LineageConfig::new(2, 1).neat(NeatConfig {
-    toggle_enable_rate: 0.01, // each connection has a 1% chance to be switched
-    ..NeatConfig::default()
-});
+// Each connection has a 1% chance to be switched.
+let config = LineageConfig::new(2, 1).connection_toggle_rate(0.01);
 ```
 
 Whether it helps depends on the task. With 0.01, balancing two poles took 25 generations
@@ -314,6 +320,27 @@ Inside a project:
   fitness function from that point. The original is not changed. Submitting the same
   fitness values as the original reproduces it exactly. The fork is opened and
   returned; `fork.forked_from()` says where it came from.
+- **Fork with other settings**: `fork_from_with` also changes settings, from there on:
+
+  ```rust
+  let fork = lineage.fork_from_with(30, |config| {
+      config.set_species_stagnation_limit(None);
+      config.set_add_node_rate(0.1);
+  })?;
+  ```
+
+  Generation 31 is the first one made with them.
+
+  - `population_size` can go up or down.
+  - `num_inputs` and `num_outputs` can go up, not down. The new ones come after the existing
+    ones, so input 1 must still mean the same. They start unconnected: every network ignores
+    its new inputs, and its new outputs are 0, until evolution connects them.
+  - `seed` and `initial_connectivity` can't change: they only affect generation 0.
+
+  Generations 0 to 30 keep their size and their networks. If you change
+  `species_compatibility_threshold`, a threshold that `target_species` has moved starts again
+  from your value. `config_at(n)` gives the settings used for the offspring of generation
+  `n`, and `summary()` lists the earlier ones in `earlier_configs`.
 - **Comments**: say what each lineage is in `lineage_comments.txt`, in the project folder.
   Write it by hand or in `tyrosine-manager`; Tyrosine itself never reads or changes it:
 
@@ -528,8 +555,7 @@ from tyrosine_client import Client
 
 with Client() as tyrosine:                    # connects on the default socket
     project = tyrosine.project("my-project")  # created with its first lineage
-    # population (150), seed (0) and neat (NEAT settings by name, for example
-    # neat={"add_node_rate": 0.05}) are optional.
+    # Any other setting is optional, by name: population_size=300, add_node_rate=0.05...
     lineage = project.create_lineage(2, 1, seed=1)
     print("lineage", lineage.id)              # "000001": keep it to continue later
     cases = [([0, 0], 0), ([0, 1], 1), ([1, 0], 1), ([1, 1], 0)]   # XOR
@@ -568,7 +594,8 @@ What the client offers:
   `inspect_lineage(id)` (read only), `delete_lineage(id)`.
 - `Lineage` (open) and `LineageHistory` (read only) both have `info()`,
   `num_evaluated()`, `generation(n)`, `ancestry(id, generations_back=None)`,
-  `descendants(id)` and `fork_from(n)` (which opens the fork). A `Lineage` also has
+  `descendants(id)` and `fork_from(n, **changes)` (which opens the fork; name settings to
+  change them: `fork_from(30, species_stagnation_limit=None)`). A `Lineage` also has
   `current()`, `activate`, `activate_all`, `evolve`, `evolve_with` and `close()`.
 - `Generation`: `number`, `summary`, `individuals`, `species`, `best()`, `ranked()`,
   `champions(count)` (as in Rust; `None` for the current generation), and `g[i]`,
@@ -600,7 +627,7 @@ the named pipe the server uses on Windows).
 
 ```elixir
 client = TyrosineClient.connect()             # connects on the default socket
-# population (150), seed (0) and neat (a map of NEAT settings by name) are optional.
+# Any other setting is optional, by name: population_size: 300, add_node_rate: 0.05...
 lineage = TyrosineClient.create_lineage(client, "my-project", 2, 1, seed: 1)
 
 inputs = [[0, 0], [0, 1], [1, 0], [1, 1]]     # XOR
@@ -753,10 +780,10 @@ complete reference implementation in about 350 lines.
 The first message must be:
 
 ```text
-{"Hello": {"protocol_version": 3, "client_name": "my-client"}}
+{"Hello": {"protocol_version": 4, "client_name": "my-client"}}
 ```
 
-The server answers `{"Welcome": {"protocol_version": 3, "server_version": "0.12.0"}}`,
+The server answers `{"Welcome": {"protocol_version": 4, "server_version": "0.12.0"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
 ### 5.4 Requests
@@ -782,7 +809,7 @@ it, even while another session evolves it).
 | `CreateLineage` | `project`, `config` (see below) | `{"LineageId": id}`; opens it |
 | `CreateTemporaryLineage` | `config` | `{"LineageId": id}`; opens it. Deleted when the connection closes. |
 | `OpenLineage` | `project`, `lineage` (an ID) | `"Done"`; opens it |
-| `ForkLineage` | `source` (`"Open"` or `{"Saved": ...}`), `generation` | `{"LineageId": new id}`; opens the fork, in the source's project |
+| `ForkLineage` | `source` (`"Open"` or `{"Saved": ...}`), `generation`, `changes` (optional: a map of the settings to change) | `{"LineageId": new id}`; opens the fork, in the source's project |
 | `CloseLineage` | none | `"Done"` |
 | `DeleteLineage` | `project`, `lineage` (an ID) | `"Done"` |
 | `DefaultConfig` | none | `{"Config": config}`, for 1 input and 1 output |
@@ -809,14 +836,16 @@ Inputs and outputs are flat and row-major: row `i` is the individual at position
 always happens on the server, so results are the same whatever language the client is
 written in.
 
-A `config` is a map with
-`num_inputs`, `num_outputs`, `population_size`, `seed` and `neat`; `neat` is a map of
-NEAT settings by name (as in [section 2.3](#23-settings)), and may be empty to use every
-default.
+A `config` is a map of settings by name (as in [section 2.3](#23-settings)). It must have
+`num_inputs` and `num_outputs`; any other that is missing gets its default. `null` turns off a
+setting that can be off, such as `species_stagnation_limit`. In replies, it has
+all of them.
 
 The shapes inside replies use these field names:
 
-- Lineage summary: `id`, `config`, `num_evaluated` (also the current generation's
+- Lineage summary: `id`, `config`, `earlier_configs` (a list of `{"config", "before"}`, oldest
+  first: what a fork changed, and the first generation each was no longer used for),
+  `num_evaluated` (also the current generation's
   number), `forked_from` (`null` or `{"lineage", "generation"}`), `best_fitness` and
   `best_species` (of the newest evaluated generation; `null` before the first),
   `created_at` (seconds since 1970, UTC; `null` if not known), and
@@ -893,7 +922,7 @@ look at it, read it instead (`inspect_lineage`, or `"Saved"` on the server): tha
 while it is open elsewhere.
 
 **`invalid_config: unknown setting ...`.** A setting name is misspelled. The names are
-the field names of `NeatConfig`.
+the field names of `LineageConfig`.
 
 **Evolution is not making progress.** Check that fitness really rewards what you want
 (higher is better) and that the inputs are scaled to roughly -1..1. Try a few seeds:

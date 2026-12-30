@@ -18,7 +18,7 @@ use tyrosine::{Generation, Lineage, LineageConfig, LineageHistory, Project, Tyro
 
 use crate::protocol::{
     ClientMessage, ErrorPayload, FrameError, GenerationInfo, LineageRef, MAX_FRAME_BYTES, Op,
-    PROTOCOL_VERSION, Reply, ServerMessage, SummaryInfo, decode, encode, read_frame,
+    PROTOCOL_VERSION, Reply, ServerMessage, SummaryInfo, changed, decode, encode, read_frame,
     unknown_setting, write_frame,
 };
 
@@ -313,8 +313,14 @@ impl Session<'_> {
                 self.lineage = Some(self.server.project(&project)?.lineage(&lineage)?);
                 Ok(Reply::Done)
             }
-            Op::ForkLineage { source, generation } => {
-                let fork = read!(self.source(&source)?, fork_from(generation))?;
+            Op::ForkLineage {
+                source,
+                generation,
+                changes,
+            } => {
+                let source = self.source(&source)?;
+                let config = changed(read!(&source, config_at(generation))?, changes)?;
+                let fork = read!(&source, fork_from_with(generation, |c| *c = config))?;
                 Ok(self.open(fork))
             }
             Op::CloseLineage => {

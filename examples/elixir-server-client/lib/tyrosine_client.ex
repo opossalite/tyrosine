@@ -10,7 +10,7 @@ defmodule TyrosineClient do
   the named pipe that the server uses on Windows.
 
       client = TyrosineClient.connect()
-      lineage = TyrosineClient.create_lineage(client, "xor", 2, 1, population: 150, seed: 1)
+      lineage = TyrosineClient.create_lineage(client, "xor", 2, 1, population_size: 150, seed: 1)
       summary = TyrosineClient.evolve_with(lineage, inputs, score)
 
       history = TyrosineClient.inspect_lineage(client, "xor", lineage.id)   # read-only
@@ -50,7 +50,7 @@ defmodule TyrosineClient do
 
   defstruct [:pid, :server_version]
 
-  @protocol_version 3
+  @protocol_version 4
 
   # --- Connecting ---
 
@@ -117,22 +117,22 @@ defmodule TyrosineClient do
   Create a lineage and open it. Keep its `id`: it is how it is continued later. The project
   is created with its first lineage.
 
-  Options: `:population` (150), `:seed` (0) and `:neat`, a map of NEAT settings by name
-  (anything missing keeps its default).
+  `settings` are any others by name, such as `population_size: 300, seed: 7`. Anything
+  missing keeps its default.
   """
-  def create_lineage(client, project, num_inputs, num_outputs, options \\ []) do
-    config = config(num_inputs, num_outputs, options)
+  def create_lineage(client, project, num_inputs, num_outputs, settings \\ []) do
+    config = config(num_inputs, num_outputs, settings)
     op = %{"CreateLineage" => %{"project" => project, "config" => config}}
     {%{"LineageId" => id}, open} = send_op(client, op, nil, :opens)
-    %Lineage{client: client, project: project, id: id, open: open, config: config}
+    opened(client, project, id, open)
   end
 
   @doc "Like `create_lineage/5`, but the lineage is deleted when the connection closes."
-  def temporary_lineage(client, num_inputs, num_outputs, options \\ []) do
-    config = config(num_inputs, num_outputs, options)
+  def temporary_lineage(client, num_inputs, num_outputs, settings \\ []) do
+    config = config(num_inputs, num_outputs, settings)
     op = %{"CreateTemporaryLineage" => %{"config" => config}}
     {%{"LineageId" => id}, open} = send_op(client, op, nil, :opens)
-    %Lineage{client: client, project: nil, id: id, open: open, config: config}
+    opened(client, nil, id, open)
   end
 
   @doc """
@@ -238,9 +238,19 @@ defmodule TyrosineClient do
   @doc """
   A new lineage whose first generations are copies of this one's, up to and including
   `generation`. It is open, and continues from `generation + 1`.
+
+  `changes` are settings to change from there on, such as
+  `add_node_rate: 0.1, species_stagnation_limit: nil`. `nil` turns one off. Inputs and
+  outputs can only be added, and `seed` and `initial_connectivity` can't change.
   """
-  def fork_from(%Lineage{client: client} = lineage, generation) do
-    op = %{"ForkLineage" => %{"source" => ref(lineage), "generation" => generation}}
+  def fork_from(%Lineage{client: client} = lineage, generation, changes \\ []) do
+    fork = %{
+      "source" => ref(lineage),
+      "generation" => generation,
+      "changes" => Map.new(changes, fn {name, value} -> {to_string(name), value} end)
+    }
+
+    op = %{"ForkLineage" => fork}
     {%{"LineageId" => id}, open} = send_op(client, op, lineage.open, :opens)
     opened(client, lineage.project, id, open)
   end
@@ -356,16 +366,10 @@ defmodule TyrosineClient do
     %{lineage | config: info(lineage)["config"]}
   end
 
-  defp config(num_inputs, num_outputs, options) do
-    options = Keyword.validate!(options, population: 150, seed: 0, neat: %{})
-
-    %{
-      "num_inputs" => num_inputs,
-      "num_outputs" => num_outputs,
-      "population_size" => options[:population],
-      "seed" => options[:seed],
-      "neat" => options[:neat]
-    }
+  defp config(num_inputs, num_outputs, settings) do
+    settings
+    |> Map.new(fn {name, value} -> {Atom.to_string(name), value} end)
+    |> Map.merge(%{"num_inputs" => num_inputs, "num_outputs" => num_outputs})
   end
 
   defp floats(numbers), do: Enum.map(numbers, &(&1 * 1.0))

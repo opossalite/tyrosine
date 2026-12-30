@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from tyrosine_manager import changes, comments, files
 from tyrosine_manager.basket import Basket, Pick, describe
 from tyrosine_manager.changes import Problem
-from tyrosine_manager.dialogs import LabelDialog, NewLineageDialog, SharedDialog
+from tyrosine_manager.dialogs import ForkDialog, LabelDialog, NewLineageDialog, SharedDialog
 from tyrosine_manager.lineage_page import IndividualTable, LineagePage, busy
 from tyrosine_manager.links import number
 
@@ -47,7 +47,9 @@ def _origin(summary):
     fork, founders = summary["forked_from"], summary["founders"]
     if fork:
         deleted = " (deleted)" if summary.get("source_deleted") else ""
-        return f"Fork of {fork['lineage']}{deleted}, generation {fork['generation']}"
+        changed = any(e["before"] == fork["generation"] for e in summary["earlier_configs"])
+        return (f"Fork of {fork['lineage']}{deleted}, generation {fork['generation']}"
+                f"{', other settings' if changed else ''}")
     if founders:
         several = f"{len(founders)} individual{'' if len(founders) == 1 else 's'}"
         return f"{several}{'' if founders[0]['project'] else ' from a file'}"
@@ -385,7 +387,7 @@ class Window(QMainWindow):
 
     def pick(self):
         page, individual = self.page, self.page.selected()
-        config = page.info["config"]
+        config = files.config_before(page.info, page.generation["number"])
         added = self.basket.add(Pick(page.project, page.lineage_id, page.generation["number"],
                                      individual["id"], individual["fitness"],
                                      config["num_inputs"], config["num_outputs"]))
@@ -443,29 +445,24 @@ class Window(QMainWindow):
         return box
 
     def fork(self):
-        page = self.page
-        number_shown = page.generation["number"]
-        box = QMessageBox(QMessageBox.Icon.Question, "Fork",
-                          f"Create a new lineage that continues after generation {number_shown} of "
-                          f"{page.lineage_id}?", QMessageBox.StandardButton.Cancel, self)
-        yes = box.addButton("Fork", QMessageBox.ButtonRole.AcceptRole)
+        project, lineage_id = self.page.project, self.page.lineage_id
+        number_shown = self.page.generation["number"]
 
-        def done(_):
-            if box.clickedButton() is yes:
-                try:
-                    with busy():
-                        fork = changes.fork(page.project, page.lineage_id, number_shown)
-                except Problem as e:
-                    self.tell(e)
-                    return
-                self.show_lineages()
-                self.select_lineage(fork)
-                self.statusBar().showMessage(f"Created {fork}, a fork of {page.lineage_id}.",
-                                             30_000)
+        def fork(config):
+            with busy():
+                fork_id = changes.fork(project, lineage_id, number_shown, config)
+            self.show_lineages()
+            self.select_lineage(fork_id)
+            self.statusBar().showMessage(f"Created {fork_id}, a fork of {lineage_id}.", 30_000)
 
-        box.finished.connect(done)
-        box.open()
-        return box
+        try:
+            config = files.config_at(project.lineage_file(lineage_id), number_shown)
+        except files.FileError as e:
+            self.tell(e)
+            return None
+        dialog = ForkDialog(self, lineage_id, number_shown, config, fork)
+        dialog.open()
+        return dialog
 
     # --- Sharing ---
 

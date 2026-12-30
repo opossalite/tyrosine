@@ -16,11 +16,12 @@
 //!    create a cycle, so every genome always yields a valid feed-forward network.
 //! 4. No connection targets the bias or an input node.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{InitialConnectivity, NeatConfig};
+use crate::config::{InitialConnectivity, LineageConfig};
 use crate::innovation::InnovationTracker;
 use crate::rng::{self, Rng};
 
@@ -104,7 +105,7 @@ impl Genome {
     pub(crate) fn initial(
         num_inputs: u32,
         num_outputs: u32,
-        config: &NeatConfig,
+        config: &LineageConfig,
         tracker: &mut InnovationTracker,
         rng: &mut Rng,
     ) -> Self {
@@ -132,6 +133,46 @@ impl Genome {
             }
         }
         genome
+    }
+
+    /// The new ID of a node when a network of shape `old` (inputs, outputs) gets the shape
+    /// `new`, which is not smaller. New inputs and outputs come after the existing ones, and
+    /// the order of the nodes stays the same.
+    pub(crate) fn renumbered(old: (u32, u32), new: (u32, u32), id: NodeId) -> NodeId {
+        if id <= old.0 {
+            id
+        } else if id <= old.0 + old.1 {
+            id + (new.0 - old.0)
+        } else {
+            id + (new.0 - old.0) + (new.1 - old.1)
+        }
+    }
+
+    /// This genome with more inputs and outputs, which are not connected yet. Innovation
+    /// numbers stay the same, and so do the values of the existing outputs.
+    pub(crate) fn grown(&self, num_inputs: u32, num_outputs: u32) -> Genome {
+        let id = |node| Genome::renumbered(self.shape(), (num_inputs, num_outputs), node);
+        let mut genome = Genome::empty(num_inputs, num_outputs);
+        let hidden = self.nodes.iter().filter(|n| n.kind == NodeKind::Hidden);
+        genome.nodes.extend(hidden.map(|n| NodeGene {
+            id: id(n.id),
+            kind: n.kind,
+        }));
+        genome.connections = self
+            .connections
+            .iter()
+            .map(|c| ConnectionGene {
+                source: id(c.source),
+                target: id(c.target),
+                ..*c
+            })
+            .collect();
+        genome
+    }
+
+    /// The number of inputs and outputs.
+    pub(crate) fn shape(&self) -> (u32, u32) {
+        (self.num_inputs, self.num_outputs)
     }
 
     pub(crate) fn num_inputs(&self) -> u32 {
@@ -262,7 +303,7 @@ impl Genome {
         fit: &Genome,
         other: &Genome,
         equal_fitness: bool,
-        config: &NeatConfig,
+        config: &LineageConfig,
         rng: &mut Rng,
     ) -> Genome {
         let mut child = Genome::empty(fit.num_inputs, fit.num_outputs);
@@ -326,16 +367,16 @@ impl Genome {
     /// Apply every kind of mutation, each with its configured probability.
     pub(crate) fn mutate(
         &mut self,
-        config: &NeatConfig,
+        config: &LineageConfig,
         tracker: &mut InnovationTracker,
         rng: &mut Rng,
     ) {
         if rng::chance(rng, config.weight_mutation_rate) {
             self.mutate_weights(config, rng);
         }
-        if config.toggle_enable_rate > 0.0 {
+        if config.connection_toggle_rate > 0.0 {
             for conn in &mut self.connections {
-                if rng::chance(rng, config.toggle_enable_rate) {
+                if rng::chance(rng, config.connection_toggle_rate) {
                     conn.enabled = !conn.enabled; // safe: invariant 3
                 }
             }
@@ -348,14 +389,16 @@ impl Genome {
         }
     }
 
-    fn mutate_weights(&mut self, config: &NeatConfig, rng: &mut Rng) {
+    fn mutate_weights(&mut self, config: &LineageConfig, rng: &mut Rng) {
         for conn in &mut self.connections {
             if rng::chance(rng, config.weight_perturb_rate) {
-                conn.weight += rng::symmetric(rng, config.weight_perturb_power);
+                conn.weight += rng::symmetric(rng, config.weight_perturb_range);
             } else {
                 conn.weight = rng::symmetric(rng, config.weight_init_range);
             }
-            conn.weight = conn.weight.clamp(-config.weight_limit, config.weight_limit);
+            if let Some(limit) = config.weight_limit {
+                conn.weight = conn.weight.clamp(-limit, limit);
+            }
         }
     }
 
@@ -412,7 +455,7 @@ impl Genome {
     /// the full list built.
     pub(crate) fn add_connection(
         &mut self,
-        config: &NeatConfig,
+        config: &LineageConfig,
         tracker: &mut InnovationTracker,
         rng: &mut Rng,
     ) {
@@ -493,61 +536,42 @@ impl Genome {
     // Compatibility distance
     // ------------------------------------------------------------------------------
 
-    /// δ = c1·E/N + c2·D/N + c3·W̄ (\[P1\] eq. 1).
+    /// δ = U/N + c3·W̄: \[P1\] eq. 1 with c1 = c2 = 1, so that disjoint and excess genes count
+    /// the same.
     ///
-    /// E = excess genes, D = disjoint genes, W̄ = mean absolute weight difference of
+    /// U = genes that only one of the genomes has, W̄ = mean absolute weight difference of
     /// matching genes (0 if there are none), N = number of genes in the larger genome,
-    /// or 1 if that is below `small_genome_threshold`.
-    pub(crate) fn distance(a: &Genome, b: &Genome, config: &NeatConfig) -> f64 {
+    /// or 1 if that is below `species_normalize_min_connections` or that is off.
+    pub(crate) fn distance(a: &Genome, b: &Genome, config: &LineageConfig) -> f64 {
         let (x, y) = (&a.connections, &b.connections);
-        let max_x = x.last().map(|c| c.innovation);
-        let max_y = y.last().map(|c| c.innovation);
-
         let (mut i, mut j) = (0, 0);
-        let (mut matching, mut disjoint, mut excess) = (0usize, 0usize, 0usize);
+        let mut matching = 0usize;
         let mut weight_diff = 0.0;
-        while i < x.len() || j < y.len() {
-            match (x.get(i), y.get(j)) {
-                (Some(g), Some(h)) if g.innovation == h.innovation => {
+        while let (Some(g), Some(h)) = (x.get(i), y.get(j)) {
+            match g.innovation.cmp(&h.innovation) {
+                Ordering::Equal => {
                     matching += 1;
                     weight_diff += (g.weight - h.weight).abs();
                     i += 1;
                     j += 1;
                 }
-                (Some(g), h) if h.is_none_or(|h| g.innovation < h.innovation) => {
-                    if max_y.is_some_and(|m| g.innovation < m) {
-                        disjoint += 1
-                    } else {
-                        excess += 1
-                    }
-                    i += 1;
-                }
-                (_, Some(h)) => {
-                    if max_x.is_some_and(|m| h.innovation < m) {
-                        disjoint += 1
-                    } else {
-                        excess += 1
-                    }
-                    j += 1;
-                }
-                (_, None) => unreachable!("the loop condition guarantees one side has a gene"),
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
             }
         }
+        let unmatched = x.len() + y.len() - 2 * matching;
 
         let larger = x.len().max(y.len());
-        let n = if larger < config.small_genome_threshold {
-            1.0
-        } else {
-            larger.max(1) as f64
+        let n = match config.species_normalize_min_connections {
+            Some(min) if larger >= min => larger as f64,
+            _ => 1.0,
         };
         let w = if matching > 0 {
             weight_diff / matching as f64
         } else {
             0.0
         };
-        config.excess_coefficient * excess as f64 / n
-            + config.disjoint_coefficient * disjoint as f64 / n
-            + config.weight_coefficient * w
+        unmatched as f64 / n + config.species_weight_coefficient * w
     }
 
     /// Rebuild a genome from stored parts, checking every invariant. Used when loading
@@ -742,9 +766,9 @@ impl Genome {
 mod tests {
     use super::*;
 
-    fn setup(inputs: u32, outputs: u32) -> (NeatConfig, InnovationTracker, Rng) {
+    fn setup(inputs: u32, outputs: u32) -> (LineageConfig, InnovationTracker, Rng) {
         (
-            NeatConfig::default(),
+            LineageConfig::new(2, 1),
             InnovationTracker::new(Genome::first_hidden_id(inputs, outputs)),
             rng::from_seed(1),
         )
@@ -806,18 +830,20 @@ mod tests {
                 (10, 1, 6, 0.5, true),
             ],
         );
-        let cfg = NeatConfig {
-            small_genome_threshold: 0,
-            ..NeatConfig::default()
+        let cfg = LineageConfig {
+            species_normalize_min_connections: Some(9),
+            ..LineageConfig::new(2, 1)
         };
         // N = 9; W̄ = 1.0 / 5 matching genes.
-        let expected = 2.0 / 9.0 + 3.0 / 9.0 + 0.4 * (1.0 / 5.0);
+        let expected = 5.0 / 9.0 + 0.4 * (1.0 / 5.0);
         assert!((Genome::distance(&p1, &p2, &cfg) - expected).abs() < 1e-12);
         assert!((Genome::distance(&p2, &p1, &cfg) - expected).abs() < 1e-12);
-        // Below the small-genome threshold, N = 1.
-        let cfg = NeatConfig::default();
-        let expected = 2.0 + 3.0 + 0.4 * (1.0 / 5.0);
-        assert!((Genome::distance(&p1, &p2, &cfg) - expected).abs() < 1e-12);
+        // With fewer connections than the setting, or when it is off, N = 1.
+        let expected = 5.0 + 0.4 * (1.0 / 5.0);
+        for off in [Some(10), None] {
+            let cfg = LineageConfig::new(2, 1).species_normalize_min_connections(off);
+            assert!((Genome::distance(&p1, &p2, &cfg) - expected).abs() < 1e-12);
+        }
     }
 
     #[test]
@@ -877,11 +903,11 @@ mod tests {
 
     #[test]
     fn mutation_keeps_invariants() {
-        let cfg = NeatConfig {
+        let cfg = LineageConfig {
             add_node_rate: 0.5,
             add_connection_rate: 0.5,
-            toggle_enable_rate: 0.05,
-            ..NeatConfig::default()
+            connection_toggle_rate: 0.05,
+            ..LineageConfig::new(2, 1)
         };
         let mut t = InnovationTracker::new(Genome::first_hidden_id(3, 2));
         let mut r = rng::from_seed(9);
@@ -922,7 +948,7 @@ mod tests {
                 (7, 6, 4, 0.9, true),
             ],
         );
-        let cfg = NeatConfig::default();
+        let cfg = LineageConfig::new(2, 1);
         let mut r = rng::from_seed(3);
         for _ in 0..20 {
             let child = Genome::crossover(&p1, &p2, false, &cfg, &mut r);
@@ -960,7 +986,7 @@ mod tests {
                 (7, 4, 3, 0.9, true),
             ],
         );
-        let cfg = NeatConfig::default();
+        let cfg = LineageConfig::new(2, 1);
         let mut r = rng::from_seed(4);
         let mut saw_both_sides = false;
         for _ in 0..200 {
@@ -980,7 +1006,7 @@ mod tests {
     fn disabled_genes_are_usually_inherited_disabled() {
         let p1 = Genome::from_parts(1, 1, &[], &[(0, 1, 2, 0.5, false)]);
         let p2 = Genome::from_parts(1, 1, &[], &[(0, 1, 2, 0.5, true)]);
-        let cfg = NeatConfig::default();
+        let cfg = LineageConfig::new(2, 1);
         let mut r = rng::from_seed(8);
         let disabled = (0..10_000)
             .filter(|_| !Genome::crossover(&p1, &p2, false, &cfg, &mut r).connections[0].enabled)
@@ -1013,7 +1039,7 @@ mod tests {
 
     /// Call `add_connection` many times on copies of `g` and count which pair was added.
     fn tally_added_connections(g: &Genome, trials: usize) -> BTreeMap<(NodeId, NodeId), usize> {
-        let cfg = NeatConfig::default();
+        let cfg = LineageConfig::new(2, 1);
         let mut tracker =
             InnovationTracker::new(Genome::first_hidden_id(g.num_inputs, g.num_outputs));
         let mut rng = rng::from_seed(99);
@@ -1109,7 +1135,7 @@ mod tests {
 
     #[test]
     fn add_connection_never_targets_inputs_or_creates_cycles() {
-        let cfg = NeatConfig::default();
+        let cfg = LineageConfig::new(2, 1);
         let mut t = InnovationTracker::new(Genome::first_hidden_id(2, 2));
         let mut r = rng::from_seed(5);
         let mut g = Genome::initial(2, 2, &cfg, &mut t, &mut r);

@@ -38,7 +38,9 @@
 //!   the folder is not a lineage. Then delete the rest of the folder.
 //! - `fork_from(n)`: claim an ID, take its lock, copy generation files `0..=n`, then
 //!   write `lineage.msgpack`. Until that last write the folder is not a lineage, and
-//!   listings skip it.
+//!   listings skip it. `fork_from_with` can change the settings: generation `n` is then
+//!   evolved with the new ones, after its networks got any new inputs and outputs. The file
+//!   keeps the earlier settings, because reading generations up to `n` needs them.
 //!
 //! A crash at any point leaves either the old state or the committed one. Reopening
 //! needs no repair beyond removing half-written temporary files, so a failed write
@@ -50,85 +52,19 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::ancestry::{self, Ancestry, GenerationIds};
-use crate::config::NeatConfig;
+use crate::config::LineageConfig;
 use crate::error::TyrosineError;
 use crate::generation::{Generation, GenerationSummary, summary_of};
 use crate::genome::Genome;
 use crate::network::Network;
-use crate::persist::{self, DecodeError, v1};
+use crate::persist::{self, DecodeError, body};
 use crate::population::{IndividualId, Parents, Population};
 use crate::project::TempDir;
 use crate::storage::{LockGuard, Storage};
-use crate::views::{Founder, LineageSummary};
+use crate::views::{EarlierConfig, Founder, LineageSummary};
 
 /// Identifies a lineage in its project: `000001`, `000002`, …
 pub type LineageId = String;
-
-/// Everything needed to create a lineage.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LineageConfig {
-    /// The number of inputs of every network (not counting the bias, which is added).
-    pub num_inputs: usize,
-    /// The number of outputs of every network. At least 1.
-    pub num_outputs: usize,
-    /// The number of individuals. At least 1.
-    pub population_size: usize,
-    /// The seed. The same seed, configuration and fitness values always give the same
-    /// results.
-    pub seed: u64,
-    /// The evolutionary hyper-parameters. Stored with the lineage, so later changes to
-    /// the defaults never alter an existing lineage.
-    pub neat: NeatConfig,
-}
-
-impl LineageConfig {
-    /// A configuration for networks with `num_inputs` inputs and `num_outputs` outputs,
-    /// with everything else at its default: a population of 150, seed 0 and the default
-    /// [`NeatConfig`]. Change those by chaining:
-    ///
-    /// ```
-    /// use tyrosine::{LineageConfig, NeatConfig};
-    ///
-    /// let config = LineageConfig::new(2, 1).population(300).seed(7);
-    /// assert_eq!(config.population_size, 300);
-    ///
-    /// let tuned = LineageConfig::new(2, 1).neat(NeatConfig {
-    ///     add_node_rate: 0.05,
-    ///     ..NeatConfig::default()
-    /// });
-    /// ```
-    pub fn new(num_inputs: usize, num_outputs: usize) -> LineageConfig {
-        LineageConfig {
-            num_inputs,
-            num_outputs,
-            population_size: 150,
-            seed: 0,
-            neat: NeatConfig::default(),
-        }
-    }
-
-    /// Set the number of individuals.
-    #[must_use]
-    pub fn population(mut self, population_size: usize) -> LineageConfig {
-        self.population_size = population_size;
-        self
-    }
-
-    /// Set the seed. The same seed, configuration and fitness values always give the
-    /// same results.
-    #[must_use]
-    pub fn seed(mut self, seed: u64) -> LineageConfig {
-        self.seed = seed;
-        self
-    }
-
-    /// Set the NEAT settings.
-    #[must_use]
-    pub fn neat(mut self, neat: NeatConfig) -> LineageConfig {
-        self.neat = neat;
-        self
-    }
-}
 
 /// Where a forked lineage came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,10 +83,12 @@ struct Core {
     storage: Arc<dyn Storage>,
     id: LineageId,
     config: LineageConfig,
+    /// What the first generations evolved with, if a fork changed it; oldest first.
+    earlier_configs: Vec<EarlierConfig>,
     forked_from: Option<ForkOrigin>,
     created_at: Option<u64>,
     /// What generation 0 is made from, if not from random networks.
-    founders: Vec<v1::FounderRecord>,
+    founders: Vec<body::FounderRecord>,
     /// Keeps a temporary project's folder alive.
     temp: Option<Arc<TempDir>>,
 }
@@ -193,22 +131,37 @@ macro_rules! read_methods {
             &self.core.id
         }
 
-        /// The configuration the lineage was created with.
+        /// The configuration the lineage evolves with.
         pub fn config(&self) -> &LineageConfig {
             &self.core.config
         }
 
-        /// The number of inputs of every network.
+        /// The configuration that the offspring of evaluated generation `n` were made with.
+        /// The same as [`config`](Self::config), unless a fork changed it later
+        /// ([`fork_from_with`](Self::fork_from_with)).
+        /// [`GenerationNotFound`](TyrosineError::GenerationNotFound) unless
+        /// `n < num_evaluated()`.
+        pub fn config_at(&self, n: u64) -> Result<&LineageConfig, TyrosineError> {
+            if n >= self.num_evaluated()? {
+                return Err(self.core.generation_not_found(n));
+            }
+            Ok(self.core.config_at(n))
+        }
+
+        /// The number of inputs of every network. A fork can add some: generations before
+        /// that keep fewer.
         pub fn num_inputs(&self) -> usize {
             self.core.config.num_inputs
         }
 
-        /// The number of outputs of every network.
+        /// The number of outputs of every network. A fork can add some: generations before
+        /// that keep fewer.
         pub fn num_outputs(&self) -> usize {
             self.core.config.num_outputs
         }
 
-        /// The number of individuals in every generation.
+        /// The number of individuals in every generation. A fork can change it: generations
+        /// before that keep their own [`len`](Generation::len).
         pub fn population_size(&self) -> usize {
             self.core.config.population_size
         }
@@ -268,10 +221,46 @@ macro_rules! read_methods {
         /// [`GenerationNotFound`](TyrosineError::GenerationNotFound) unless
         /// `n < num_evaluated()`.
         pub fn fork_from(&self, n: u64) -> Result<Lineage, TyrosineError> {
-            if n >= self.num_evaluated()? {
-                return Err(self.core.generation_not_found(n));
-            }
-            self.core.fork_from(n)
+            self.fork_from_with(n, |_| ())
+        }
+
+        /// Like [`fork_from`](Self::fork_from), with different settings from there on:
+        /// `change` gets the configuration of generation `n` ([`config_at`](Self::config_at))
+        /// to edit. The first generation made with the new settings is `n + 1`.
+        ///
+        /// ```
+        /// # use tyrosine::{LineageConfig, Project};
+        /// # let mut lineage = Project::temporary()?.create_lineage(LineageConfig::new(2, 1))?;
+        /// # lineage.evolve(&[0.0; 150])?;
+        /// let fork = lineage.fork_from_with(0, |config| {
+        ///     config.set_species_stagnation_limit(None);
+        ///     config.set_add_node_rate(0.1);
+        /// })?;
+        /// # assert_eq!(fork.config().add_node_rate, 0.1);
+        /// # Ok::<(), tyrosine::TyrosineError>(())
+        /// ```
+        ///
+        /// If `species_compatibility_threshold` changes, a threshold that `target_species`
+        /// has moved starts again from the new value.
+        ///
+        /// `population_size` can go up or down. `num_inputs` and `num_outputs` can only go
+        /// up: the new ones come after the existing ones, and evolution connects them over
+        /// time. Until then a network ignores its new inputs, and its new outputs are 0.
+        /// Generations up to `n` keep their size and their networks.
+        ///
+        /// `seed` and `initial_connectivity` can't change, because they only affect
+        /// generation 0. That, fewer inputs or outputs, and values out of range are
+        /// [`InvalidConfig`](TyrosineError::InvalidConfig).
+        pub fn fork_from_with(
+            &self,
+            n: u64,
+            change: impl FnOnce(&mut LineageConfig),
+        ) -> Result<Lineage, TyrosineError> {
+            let current = self.config_at(n)?;
+            let mut config = current.clone();
+            change(&mut config);
+            current.validate_fork(&config)?;
+            self.core.fork_from(n, config)
         }
     };
 }
@@ -470,6 +459,7 @@ impl Lineage {
             storage,
             id,
             config,
+            earlier_configs: Vec::new(),
             forked_from: None,
             created_at: now(),
             founders: Vec::new(),
@@ -566,7 +556,8 @@ impl Core {
     ) -> Result<Core, TyrosineError> {
         let file = read_lineage_file(storage.as_ref(), id)?;
         Ok(Core {
-            config: lineage_config(&file),
+            config: file.config,
+            earlier_configs: file.earlier_configs,
             forked_from: file.forked_from.map(|f| ForkOrigin {
                 lineage: f.lineage,
                 generation: f.generation,
@@ -589,6 +580,23 @@ impl Core {
             lineage: self.id.clone(),
             generation,
         }
+    }
+
+    /// The configuration the offspring of a generation are made with.
+    fn config_at(&self, generation: u64) -> &LineageConfig {
+        self.earlier_configs
+            .iter()
+            .find(|e| generation < e.before)
+            .map_or(&self.config, |e| &e.config)
+    }
+
+    /// The configuration a generation was made with, which its size and the shape of its
+    /// networks follow from.
+    fn config_before(&self, generation: u64) -> &LineageConfig {
+        self.earlier_configs
+            .iter()
+            .find(|e| generation <= e.before)
+            .map_or(&self.config, |e| &e.config)
     }
 
     /// The newest evaluated generation, if there is any.
@@ -621,13 +629,15 @@ impl Core {
                 }
             });
         };
-        let (population, fitness) = self.load(n)?;
+        let (mut population, fitness) = self.load(n)?;
+        let corrupt = |message| TyrosineError::Corrupt {
+            path: self.generation_path(n),
+            message,
+        };
+        population.grow().map_err(corrupt)?;
         population
             .evolved(&fitness)
-            .map_err(|e| TyrosineError::Corrupt {
-                path: self.generation_path(n),
-                message: e.to_string(),
-            })
+            .map_err(|e| corrupt(e.to_string()))
     }
 
     fn generation_path(&self, generation: u64) -> String {
@@ -641,19 +651,17 @@ impl Core {
     /// An evaluated generation's population and fitness, checked against the lineage.
     fn load(&self, generation: u64) -> Result<(Population, Vec<f64>), TyrosineError> {
         let path = self.generation_path(generation);
-        let record: v1::GenerationFile = self.read_generation(generation)?;
+        let record: body::GenerationFile = self.read_generation(generation)?;
         let corrupt = |message: String| TyrosineError::Corrupt {
             path: path.clone(),
             message,
         };
-        let population = Population::from_state(
-            self.config.neat.clone(),
-            self.config.num_inputs as u32,
-            self.config.num_outputs as u32,
-            self.config.population_size,
-            &record.state,
-        )
-        .map_err(corrupt)?;
+        let mut population =
+            Population::from_state(self.config_before(generation).clone(), &record.state)
+                .map_err(corrupt)?;
+        if self.earlier_configs.iter().any(|e| e.before == generation) {
+            population.change_config(self.config_at(generation).clone());
+        }
         if population.generation() != generation {
             return Err(corrupt(
                 "generation number does not match the file name".into(),
@@ -678,7 +686,7 @@ impl Core {
         let (best_fitness, best_species) = match num_evaluated {
             0 => (None, None),
             n => {
-                let file: v1::GenerationSummaryOnly = self.read_generation(n - 1)?;
+                let file: body::GenerationSummaryOnly = self.read_generation(n - 1)?;
                 (
                     Some(file.summary.best_fitness),
                     Some(file.summary.best_species),
@@ -690,6 +698,7 @@ impl Core {
             founders: self.founders.iter().map(Founder::from).collect(),
             id: self.id.clone(),
             config: self.config.clone(),
+            earlier_configs: self.earlier_configs.clone(),
             num_evaluated,
             forked_from: self.forked_from.clone(),
             best_fitness,
@@ -699,7 +708,7 @@ impl Core {
 
     fn ids_reader(&self) -> impl FnMut(u64) -> Result<GenerationIds, TyrosineError> + '_ {
         |g| {
-            let file: v1::GenerationIds = self.read_generation(g)?;
+            let file: body::GenerationIds = self.read_generation(g)?;
             let mut individuals = Vec::with_capacity(file.state.individuals.len());
             for i in file.state.individuals {
                 let parents = match i.parents[..] {
@@ -742,18 +751,25 @@ impl Core {
         ancestry::Reader::new(&self.id, num_evaluated, &mut read).descendants(id)
     }
 
-    /// Fork after generation `n`, which must exist.
-    fn fork_from(&self, n: u64) -> Result<Lineage, TyrosineError> {
-        // Compute the fork's current generation first: if the source is damaged,
-        // nothing is written.
-        let population = self.population_after(Some(n))?;
-
-        let id = claim_id(self.storage.as_ref())?;
-        let lock = lock_lineage(self.storage.as_ref(), &id)?;
-        let core = Core {
+    /// Fork after generation `n`, which must exist, and evolve it with `config`.
+    fn fork_from(&self, n: u64, config: LineageConfig) -> Result<Lineage, TyrosineError> {
+        let mut earlier_configs = self.earlier_configs.clone();
+        earlier_configs.retain(|e| e.before <= n);
+        // If the settings already changed at `n`, the ones in between made nothing here.
+        if earlier_configs.last().is_none_or(|e| e.before < n) {
+            earlier_configs.push(EarlierConfig {
+                config: self.config_at(n).clone(),
+                before: n,
+            });
+        }
+        if earlier_configs.last().is_some_and(|e| e.config == config) {
+            earlier_configs.pop();
+        }
+        let mut core = Core {
             storage: self.storage.clone(),
-            id,
-            config: self.config.clone(),
+            id: self.id.clone(), // for now
+            config,
+            earlier_configs,
             forked_from: Some(ForkOrigin {
                 lineage: self.id.clone(),
                 generation: n,
@@ -762,6 +778,12 @@ impl Core {
             founders: self.founders.clone(),
             temp: self.temp.clone(),
         };
+        // Compute the fork's current generation first, from the files of the source: if they
+        // are damaged, nothing is written.
+        let population = core.population_after(Some(n))?;
+
+        core.id = claim_id(self.storage.as_ref())?;
+        let lock = lock_lineage(self.storage.as_ref(), &core.id)?;
         for g in 0..=n {
             let from = self.generation_path(g);
             let to = core.generation_path(g);
@@ -783,14 +805,11 @@ impl Core {
     }
 
     fn write_lineage_file(&self) -> Result<(), TyrosineError> {
-        let file = v1::LineageFile {
+        let file = body::LineageFile {
             lineage_id: self.id.clone(),
-            num_inputs: self.config.num_inputs as u32,
-            num_outputs: self.config.num_outputs as u32,
-            population_size: self.config.population_size as u64,
-            seed: self.config.seed,
-            config: self.config.neat.clone(),
-            forked_from: self.forked_from.as_ref().map(|f| v1::ForkRecord {
+            config: self.config.clone(),
+            earlier_configs: self.earlier_configs.clone(),
+            forked_from: self.forked_from.as_ref().map(|f| body::ForkRecord {
                 lineage: f.lineage.clone(),
                 generation: f.generation,
             }),
@@ -810,9 +829,9 @@ impl Core {
         fitness: &[f64],
         summary: &GenerationSummary,
     ) -> Result<(), TyrosineError> {
-        let record = v1::GenerationFile {
+        let record = body::GenerationFile {
             fitness: fitness.to_vec(),
-            summary: v1::Summary {
+            summary: body::Summary {
                 best_fitness: summary.best_fitness,
                 mean_fitness: summary.mean_fitness,
                 num_species: summary.num_species as u64,
@@ -862,30 +881,15 @@ fn claim_id(storage: &dyn Storage) -> Result<LineageId, TyrosineError> {
     }
 }
 
-fn lineage_config(file: &v1::LineageFile) -> LineageConfig {
-    LineageConfig {
-        num_inputs: file.num_inputs as usize,
-        num_outputs: file.num_outputs as usize,
-        population_size: file.population_size as usize,
-        seed: file.seed,
-        neat: file.config.clone(),
-    }
-}
-
 /// Generation 0: made from the founders if there are any, otherwise random.
 fn new_population(
     config: &LineageConfig,
-    founders: &[v1::FounderRecord],
+    founders: &[body::FounderRecord],
 ) -> Result<Population, TyrosineError> {
     if founders.is_empty() {
-        return Population::new(
-            config.num_inputs,
-            config.num_outputs,
-            config.population_size,
-            config.seed,
-            config.neat.clone(),
-        );
+        return Population::new(config.clone());
     }
+    config.validate()?; // before the counts are narrowed
     let genomes = founders
         .iter()
         .map(|f| {
@@ -899,14 +903,7 @@ fn new_population(
         })
         .collect::<Result<Vec<_>, String>>()
         .map_err(TyrosineError::InvalidConfig)?;
-    Population::founded(
-        config.num_inputs,
-        config.num_outputs,
-        config.population_size,
-        config.seed,
-        config.neat.clone(),
-        &genomes,
-    )
+    Population::founded(config.clone(), &genomes)
 }
 
 /// Read and decode one file; `None` if it does not exist.
@@ -944,7 +941,7 @@ pub(crate) fn is_plain_name(name: &str) -> bool {
 }
 
 /// The `lineage.msgpack` of a lineage, or `LineageNotFound`.
-fn read_lineage_file(storage: &dyn Storage, id: &str) -> Result<v1::LineageFile, TyrosineError> {
+fn read_lineage_file(storage: &dyn Storage, id: &str) -> Result<body::LineageFile, TyrosineError> {
     let not_found = || TyrosineError::LineageNotFound { id: id.to_owned() };
     if !is_plain_name(id) {
         return Err(not_found());
@@ -973,30 +970,24 @@ mod tests {
     use crate::storage::{DirStorage, MemStorage};
 
     fn config() -> LineageConfig {
-        LineageConfig::new(2, 1).population(40).seed(99)
+        LineageConfig::new(2, 1).population_size(40).seed(99)
     }
 
     /// Fitness depends only on the networks, so a replayed generation gets the same values.
     fn fitness(generation: &Generation) -> Vec<f64> {
         generation
             .networks()
-            .map(|n| n.activate(&[1.0, -0.5])[0] * 8.0 - 3.0)
+            .map(|n| {
+                let mut inputs = vec![1.0, -0.5];
+                inputs.resize(n.num_inputs(), 0.7); // if a fork added some
+                n.activate(&inputs)[0] * 8.0 - 3.0
+            })
             .collect()
     }
 
     /// The population after `generations` evolutions, without any persistence.
     fn reference(generations: u64) -> Vec<u8> {
-        let c = config();
-        let mut generation = Generation::current(
-            Population::new(
-                c.num_inputs,
-                c.num_outputs,
-                c.population_size,
-                c.seed,
-                c.neat,
-            )
-            .unwrap(),
-        );
+        let mut generation = Generation::current(Population::new(config()).unwrap());
         while generation.number() < generations {
             let f = fitness(&generation);
             generation = Generation::current(generation.population().evolved(&f).unwrap());
@@ -1072,7 +1063,7 @@ mod tests {
         assert_eq!(read.summary(), Some(&summary));
         let saved = lineage
             .core
-            .read_generation::<v1::GenerationSummaryOnly>(0)
+            .read_generation::<body::GenerationSummaryOnly>(0)
             .unwrap()
             .summary;
         assert_eq!(saved.best_species, summary.best_species);
@@ -1093,7 +1084,7 @@ mod tests {
     fn species_statistics_explain_the_next_generation() {
         // Without interspecies mating, every child's parents are in one species.
         let mut c = config();
-        c.neat.interspecies_mating_rate = 0.0;
+        c.interspecies_mating_rate = 0.0;
         let storage = Arc::new(MemStorage::new());
         let mut lineage = project(&storage).create_lineage(c).unwrap();
         for _ in 0..30 {
@@ -1204,6 +1195,167 @@ mod tests {
             fork.summary().unwrap().forked_from,
             fork.forked_from().cloned()
         );
+    }
+
+    #[test]
+    fn a_fork_can_change_settings() {
+        let storage = evolved_lineage(5);
+        let source = project(&storage).inspect_lineage("000001").unwrap();
+        let old = source.config().clone();
+        let offspring = |l: &LineageHistory, g: u64| -> Vec<_> {
+            let info = l.generation(g).unwrap().info();
+            info.species.iter().map(|s| s.offspring).collect()
+        };
+
+        // The new settings count from the offspring of generation 2, also after reopening.
+        let mut fork = source
+            .fork_from_with(2, |c| {
+                c.set_target_species(Some(3));
+                c.set_species_compatibility_threshold(1.0);
+            })
+            .unwrap();
+        let new = fork.config().clone();
+        assert_eq!((new.target_species, old.target_species), (Some(3), None));
+        assert_ne!(state(&fork), reference(3));
+        let before = state(&fork);
+        drop(fork);
+        fork = project(&storage).lineage("000002").unwrap();
+        assert_eq!(state(&fork), before);
+        step(&mut fork).unwrap();
+        step(&mut fork).unwrap();
+        let earlier = fork.summary().unwrap().earlier_configs;
+        assert_eq!(earlier.len(), 1);
+        assert_eq!((&earlier[0].config, earlier[0].before), (&old, 2));
+        for (g, config) in [(0, &old), (1, &old), (2, &new), (4, &new)] {
+            assert_eq!(fork.config_at(g).unwrap(), config);
+        }
+        assert!(fork.config_at(5).is_err());
+
+        // Forks of the fork have the settings of the generation they start from.
+        let history = project(&storage).inspect_lineage("000002").unwrap();
+        assert_eq!(offspring(&history, 1), offspring(&source, 1));
+        assert_eq!(state(&history.fork_from(1).unwrap()), reference(2));
+        assert_eq!(state(&history.fork_from(2).unwrap()), before);
+        assert_eq!(state(&history.fork_from(4).unwrap()), state(&fork));
+
+        // A moved threshold continues, unless its setting changes.
+        let moved = history
+            .fork_from_with(3, |c| c.set_add_node_rate(0.5))
+            .unwrap();
+        assert_eq!(moved.summary().unwrap().earlier_configs.len(), 2);
+        let restarted = history
+            .fork_from_with(3, |c| c.set_species_compatibility_threshold(50.0))
+            .unwrap();
+        assert_eq!(restarted.current().info().species.len(), 1);
+
+        // Changing back where they changed leaves no trace.
+        let back = history.fork_from_with(2, |c| *c = old.clone()).unwrap();
+        assert_eq!(state(&back), reference(3));
+        assert!(back.summary().unwrap().earlier_configs.is_empty());
+    }
+
+    #[test]
+    fn a_fork_can_grow_or_shrink() {
+        let storage = Arc::new(MemStorage::new());
+        let growing = config().add_node_rate(0.5).add_connection_rate(0.5);
+        let mut source = project(&storage).create_lineage(growing).unwrap();
+        for _ in 0..6 {
+            step(&mut source).unwrap();
+        }
+        let inputs = [0.3, -0.8];
+        for (size, more_inputs, more_outputs) in [(90, 0, 0), (7, 2, 0), (40, 0, 3), (55, 3, 2)] {
+            // Without mutation, so that the children's outputs can be compared.
+            let mut fork = source
+                .fork_from_with(5, |c| {
+                    c.set_population_size(size);
+                    c.set_num_inputs(2 + more_inputs);
+                    c.set_num_outputs(1 + more_outputs);
+                    c.set_mutate_only_rate(1.0);
+                    c.set_weight_mutation_rate(0.0);
+                    c.set_add_node_rate(0.0);
+                    c.set_add_connection_rate(0.0);
+                })
+                .unwrap();
+            assert_eq!(fork.current().len(), size);
+            let parents = source.generation(5).unwrap();
+            let mut more = inputs.to_vec();
+            more.resize(2 + more_inputs, 9.0);
+            let find = |id| parents.individuals().find(|i| i.id() == id);
+            for child in fork.current().individuals() {
+                // An elite is its own parent here.
+                let parent = find(child.id()).or_else(|| match child.parents() {
+                    Parents::One(id) => find(id),
+                    _ => None,
+                });
+                let mut expected = parent.unwrap().network().activate(&inputs);
+                expected.resize(1 + more_outputs, 0.0);
+                assert_eq!(child.network().activate(&more), expected);
+            }
+
+            // Generation 5 and before are as they were; its offspring fill the new size.
+            let old = fork.generation(5).unwrap();
+            assert_eq!((old.len(), old[0].num_inputs()), (40, 2));
+            let offspring = old
+                .info()
+                .species
+                .iter()
+                .map(|s| s.offspring.unwrap())
+                .sum::<u32>();
+            assert_eq!(offspring as usize, size);
+
+            // It evolves on, connects the new nodes, and can be reopened and forked.
+            let id = fork.id().clone();
+            step(&mut fork).unwrap();
+            let mut fork = fork
+                .fork_from_with(6, |c| {
+                    c.set_add_connection_rate(1.0);
+                    c.set_add_node_rate(0.5);
+                })
+                .unwrap();
+            for _ in 0..20 {
+                step(&mut fork).unwrap();
+            }
+            if more_inputs > 0 {
+                let uses_new = |i: &crate::Individual| {
+                    i.genome()
+                        .connections
+                        .iter()
+                        .any(|c| (3..=2 + more_inputs as u32).contains(&c.source))
+                };
+                assert!(fork.current().individuals().any(|i| uses_new(&i)));
+            }
+            let (before, last) = (state(&fork), fork.id().clone());
+            drop(fork);
+            assert_eq!(state(&project(&storage).lineage(&last).unwrap()), before);
+            // From before the change, a fork has the old size and shape again.
+            let back = project(&storage)
+                .inspect_lineage(&id)
+                .unwrap()
+                .fork_from(4)
+                .unwrap();
+            assert_eq!(state(&back), state(&source.fork_from(4).unwrap()));
+        }
+    }
+
+    #[test]
+    fn settings_a_fork_refuses() {
+        let storage = evolved_lineage(2);
+        let source = project(&storage).inspect_lineage("000001").unwrap();
+        let changes: [fn(&mut LineageConfig); 6] = [
+            |c| c.num_inputs -= 1,
+            |c| c.num_outputs -= 1,
+            |c| c.population_size = 0,
+            |c| c.seed += 1,
+            |c| c.initial_connectivity = crate::InitialConnectivity::None,
+            |c| c.survival_rate = 2.0,
+        ];
+        for change in changes {
+            assert!(matches!(
+                source.fork_from_with(1, change),
+                Err(TyrosineError::InvalidConfig(_))
+            ));
+        }
+        assert_eq!(project(&storage).lineages().unwrap().len(), 1);
     }
 
     #[test]
@@ -1365,32 +1517,6 @@ mod tests {
     }
 
     #[test]
-    fn only_founded_lineages_use_the_newer_format() {
-        let storage = evolved_lineage(2);
-        let founded = include_bytes!("../tests/data/founders.msgpack");
-        storage
-            .write_atomic("lineages/000002/lineage.msgpack", founded)
-            .unwrap();
-        // A fork is written by the library, so compare those.
-        let p = project(&storage);
-        p.lineage("000002")
-            .unwrap()
-            .evolve_with(|network| network.activate(&[0.5; 5])[0])
-            .unwrap();
-        for (id, version) in [("000001", 2), ("000002", 3)] {
-            let fork = p.inspect_lineage(id).unwrap().fork_from(0).unwrap();
-            let path = format!("lineages/{}/lineage.msgpack", fork.id());
-            let bytes = storage.read(&path).unwrap().unwrap();
-            #[derive(serde::Deserialize)]
-            struct Header {
-                format_version: u16,
-            }
-            let header: Header = rmp_serde::from_slice(&bytes).unwrap();
-            assert_eq!(header.format_version, version);
-        }
-    }
-
-    #[test]
     fn missing_lineages_and_bad_files() {
         let storage = Arc::new(MemStorage::new());
         let p = project(&storage);
@@ -1498,11 +1624,11 @@ mod tests {
             persist::generation_file_name(2)
         );
         let bytes = storage.read(&path).unwrap().unwrap();
-        let full: v1::GenerationFile = persist::decode(persist::KIND_GENERATION, &bytes).unwrap();
-        let summary: v1::GenerationSummaryOnly =
+        let full: body::GenerationFile = persist::decode(persist::KIND_GENERATION, &bytes).unwrap();
+        let summary: body::GenerationSummaryOnly =
             persist::decode(persist::KIND_GENERATION, &bytes).unwrap();
         assert_eq!(summary.summary, full.summary);
-        let ids: v1::GenerationIds = persist::decode(persist::KIND_GENERATION, &bytes).unwrap();
+        let ids: body::GenerationIds = persist::decode(persist::KIND_GENERATION, &bytes).unwrap();
         assert_eq!(ids.state.generation, full.state.generation);
         assert_eq!(ids.state.next_individual_id, full.state.next_individual_id);
         let pairs: Vec<(u64, Vec<u64>)> = ids

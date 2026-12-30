@@ -19,11 +19,11 @@ from tyrosine_manager.app import Window
 app = QApplication.instance() or QApplication([])
 
 
-def write_lineage(project, lineage_id, seed, forked_from=None, version=2):
+def write_lineage(project, lineage_id, seed, forked_from=None, version=4):
     folder = project / "lineages" / lineage_id
     (folder / "generations").mkdir(parents=True)
-    body = {"lineage_id": lineage_id, "num_inputs": 2, "num_outputs": 1, "population_size": 150,
-            "seed": seed, "config": {}, "forked_from": forked_from}
+    config = {"num_inputs": 2, "num_outputs": 1, "population_size": 150, "seed": seed}
+    body = {"lineage_id": lineage_id, "config": config, "forked_from": forked_from}
     (folder / "lineage.msgpack").write_bytes(msgpack.packb(
         {"kind": "tyrosine.lineage", "format_version": version, "tyrosine_version": "0",
          "body": body}))
