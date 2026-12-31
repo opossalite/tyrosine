@@ -7,6 +7,6 @@ description = "Evolve XOR with Tyrosine used as a Rust library."
 license = "MPL-2.0"
 
 [dependencies]
-# In your own project, write just `tyrosine = "0.13.0-alpha.2"`. The `path` makes this example use
+# In your own project, write just `tyrosine = "0.13"`. The `path` makes this example use
 # the copy of Tyrosine in this repository instead of the published one.
-tyrosine = { version = "0.13.0-alpha.2", path = "../../tyrosine" }
+tyrosine = { version = "0.13", path = "../../tyrosine" }

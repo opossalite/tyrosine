@@ -20,5 +20,5 @@ time.
 
 The client in [`src/main.rs`](src/main.rs) uses the message types, framing and socket
 naming from the `tyrosine-server` crate, so it does not define the protocol again. To
-use it in your own project, depend on `tyrosine-server = "0.13.0-alpha.2"` and
-`tyrosine = "0.13.0-alpha.2"`.
+use it in your own project, depend on `tyrosine-server = "0.13"` and
+`tyrosine = "0.13"`.

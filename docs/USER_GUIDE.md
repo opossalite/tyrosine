@@ -91,7 +91,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-tyrosine = "0.13.0-alpha.2"
+tyrosine = "0.13"
 ```
 
 ### 2.2 A first lineage
@@ -593,7 +593,7 @@ It prints where it keeps projects and where it listens, then waits for programs 
 connect:
 
 ```text
-tyrosine-server 0.12.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
+tyrosine-server 0.13.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
 ```
 
 Clients work in **projects**, named folders of lineages (see [section 2.4](#24-projects-saving-continuing-and-forking-lineages)).
@@ -894,7 +894,7 @@ The first message must be:
 {"Hello": {"protocol_version": 4, "client_name": "my-client"}}
 ```
 
-The server answers `{"Welcome": {"protocol_version": 4, "server_version": "0.12.0"}}`,
+The server answers `{"Welcome": {"protocol_version": 4, "server_version": "0.13.0"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
 ### 6.4 Requests

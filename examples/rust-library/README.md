@@ -21,4 +21,4 @@ cargo run --release -- fork 000001 20    # a new lineage from generation 20 of 0
   `xor-project/` in [`tyrosine-manager`](../../tyrosine-manager/).
 
 To use this as the start of your own project, copy the folder and change the dependency
-in `Cargo.toml` to `tyrosine = "0.13.0-alpha.2"`.
+in `Cargo.toml` to `tyrosine = "0.13"`.

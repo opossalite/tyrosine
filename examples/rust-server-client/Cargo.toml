@@ -7,11 +7,11 @@ description = "Evolve XOR from a separate Rust program that talks to tyrosine-se
 license = "MPL-2.0"
 
 [dependencies]
-# In your own project, write just the versions: `tyrosine-server = "0.13.0-alpha.2"` and
-# `tyrosine = "0.13.0-alpha.2"`. The `path`s make this example use the copies in this repository.
+# In your own project, write just the versions: `tyrosine-server = "0.13"` and
+# `tyrosine = "0.13"`. The `path`s make this example use the copies in this repository.
 #
 # `tyrosine-server` provides the message types, the framing and the socket name rule,
 # so a Rust client does not have to define the protocol again. `tyrosine` provides the
 # configuration and view types that appear inside the messages.
-tyrosine-server = { version = "0.13.0-alpha.2", path = "../../tyrosine-server" }
-tyrosine = { version = "0.13.0-alpha.2", path = "../../tyrosine" }
+tyrosine-server = { version = "0.13", path = "../../tyrosine-server" }
+tyrosine = { version = "0.13", path = "../../tyrosine" }

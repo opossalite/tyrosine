@@ -4,4 +4,4 @@
 
 """Browse the NEAT lineages saved by Tyrosine."""
 
-__version__ = "0.1.0a1"
+__version__ = "0.1.0"
