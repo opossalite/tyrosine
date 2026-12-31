@@ -156,5 +156,5 @@ jobs:
         working-directory: tyrosine-python
       - run: python -m unittest discover tests
         working-directory: tyrosine-python
-      - run: python xor.py new
+      - run: python xor.py new walker
         working-directory: examples/python-library
