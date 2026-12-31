@@ -15,8 +15,8 @@ cargo run --release                       # connect on the default socket
 cargo run --release -- --socket <path>    # or on another one
 ```
 
-Its lineages are saved in the server's project `xor-example`, which it creates the first
-time.
+Its lineage, `xor`, is saved in the server's project `xor-example`, which it creates the first
+time. Running it again continues the same one.
 
 The client in [`src/main.rs`](src/main.rs) uses the message types, framing and socket
 naming from the `tyrosine-server` crate, so it does not define the protocol again. To

@@ -38,7 +38,7 @@ Ids are plain values. The type aliases only name them in signatures and docs; ca
 pass plain numbers and strings:
 
 ```rust
-pub type LineageId = String;        // generated: "000001", "000002", …
+pub type LineageId = String;        // chosen by the caller, such as "walker" (§7.7)
 pub type IndividualId = u64;
 pub type SpeciesId = u64;
 ```
@@ -84,8 +84,11 @@ impl Project {
 
     /// Every lineage, sorted by id.
     pub fn lineages(&self) -> Result<Vec<LineageSummary>, TyrosineError>;
-    /// Create a lineage with a new generated id, and open it.
-    pub fn create_lineage(&self, config: LineageConfig) -> Result<Lineage, TyrosineError>;
+    /// Whether there is a lineage with this id (§7.7).
+    pub fn lineage_exists(&self, id: impl AsRef<str>) -> bool;
+    /// Create a lineage with this id, and open it. LineageExists if there is one already (§7.7).
+    pub fn create_lineage(&self, id: impl AsRef<str>, config: LineageConfig)
+        -> Result<Lineage, TyrosineError>;
     /// Open a lineage to evolve it. Holds the lineage's lock for as long as the
     /// `Lineage` lives: LineageBusy if another `Lineage` (any process) has it open.
     pub fn lineage(&self, id: impl AsRef<str>) -> Result<Lineage, TyrosineError>;
@@ -172,10 +175,13 @@ pub fn population_size(&self) -> usize;
 pub fn forked_from(&self) -> Option<&ForkOrigin>;
 /// The number of evaluated generations. On a LineageHistory this is read from disk on
 /// every call, so it grows while the lineage is evolved elsewhere; it never shrinks.
-pub fn num_evaluated(&self) -> Result<u64, TyrosineError>;   // Lineage: never fails
+pub fn num_evaluated(&self) -> u64;                          // Lineage (since 0.13.1)
+pub fn num_evaluated(&self) -> Result<u64, TyrosineError>;   // LineageHistory
 pub fn summary(&self) -> Result<LineageSummary, TyrosineError>;
 /// An evaluated generation, read from disk. GenerationNotFound unless n < num_evaluated.
 pub fn generation(&self, n: u64) -> Result<Generation, TyrosineError>;
+/// The newest evaluated generation, read from disk; None if there is none yet (0.13.1).
+pub fn latest(&self) -> Result<Option<Generation>, TyrosineError>;
 /// The ancestors of an individual, through every evaluated generation.
 pub fn ancestry(&self, id: IndividualId) -> Result<Ancestry, TyrosineError>;
 /// The same, limited to ancestors alive in the `generations_back` generations before
@@ -184,13 +190,13 @@ pub fn ancestry_within(&self, id: IndividualId, generations_back: u64)
     -> Result<Ancestry, TyrosineError>;
 /// Every evaluated individual descending from `id`, in order of first appearance.
 pub fn descendants(&self, id: IndividualId) -> Result<Vec<IndividualId>, TyrosineError>;
-/// A new lineage (new id, opened and locked) whose history is generations 0..=n of this
+/// A new lineage (called `id`, opened and locked) whose history is generations 0..=n of this
 /// one, copied. Its current generation is n + 1. GenerationNotFound unless
 /// n < num_evaluated. The source is not changed and need not be unlocked.
-pub fn fork_from(&self, n: u64) -> Result<Lineage, TyrosineError>;
+pub fn fork_from(&self, id: impl AsRef<str>, n: u64) -> Result<Lineage, TyrosineError>;
 /// The same, with other settings from there on (§7.6).
-pub fn fork_from_with(&self, n: u64, change: impl FnOnce(&mut LineageConfig))
-    -> Result<Lineage, TyrosineError>;
+pub fn fork_from_with(&self, id: impl AsRef<str>, n: u64,
+                      change: impl FnOnce(&mut LineageConfig)) -> Result<Lineage, TyrosineError>;
 /// The configuration the offspring of evaluated generation `n` were made with.
 pub fn config_at(&self, n: u64) -> Result<&LineageConfig, TyrosineError>;
 
@@ -457,8 +463,9 @@ unchanged: `lineage.msgpack` uses named fields, generation files are positional.
 **Every operation has exactly one write that counts, and the current generation is never
 stored: it is always computed.**
 
-- **create**: claim a new id (create its folder), take the lock, write
-  `lineage.msgpack` (the commit: the lineage now exists). The current generation is
+- **create**: take the lock (which creates the folder), check that there is no
+  `lineage.msgpack`, delete generations left over from a crash, write `lineage.msgpack` (the
+  commit: the lineage now exists). The current generation is
   generation 0, created from the seed.
 - **evolve**: validate the fitness, evolve the next generation in memory, then write
   generation file `k` (the commit). Only after the write succeeds does the `Lineage`
@@ -467,7 +474,7 @@ stored: it is always computed.**
   file is `L`, load it and evolve it with its saved fitness to get generation `L + 1`;
   with no generation files, create generation 0 from the seed. Evolution is
   deterministic, so this is exactly the generation that was current before.
-- **fork_from(n)**: claim a new id, take its lock, copy generation files `0..=n`, then
+- **fork_from(id, n)**: claim the id as in *create*, copy generation files `0..=n`, then
   write `lineage.msgpack` (the commit). Until then the folder is not a lineage and is
   invisible. The current generation is computed as in *open*.
 - **Other programs** may create, fork and delete lineages in the same way, with the same
@@ -489,7 +496,7 @@ lock.
 
 ---
 
-## 4. Server protocol (version 4)
+## 4. Server protocol (version 5)
 
 ### 4.1 Unchanged
 
@@ -508,7 +515,7 @@ lock.
 ### 4.2 Messages
 
 ```rust
-pub const PROTOCOL_VERSION: u32 = 4; // 4: `config` is one flat map (§2.3)
+pub const PROTOCOL_VERSION: u32 = 5; // 5: the client chooses lineage ids (§7.7)
 
 pub enum ClientMessage {
     Hello { protocol_version: u32, client_name: String },
@@ -531,13 +538,14 @@ pub enum Op {
     // Projects
     ListProjects,                                          // → Projects
     ListLineages { project: String },                      // → Lineages; project_not_found if missing
+    LineageExists { project: String, lineage: String },    // → Exists; false if the project is missing
 
     // Session: at most one open lineage per connection. Opening one closes the previous one.
-    CreateLineage { project: String, config: LineageConfig },  // → LineageId; creates the project if needed
-    CreateTemporaryLineage { config: LineageConfig },      // → LineageId; deleted when the connection closes
+    CreateLineage { project: String, lineage: String, config: LineageConfig },  // → Done; creates the project if needed
+    CreateTemporaryLineage { lineage: String, config: LineageConfig },  // → Done; deleted when the connection closes
     OpenLineage { project: String, lineage: String },      // → Done
     /// `changes`: settings to change, by name (§7.6); may be left out.
-    ForkLineage { source: LineageRef, generation: u64, changes: Changes },  // → LineageId; opens the fork
+    ForkLineage { source: LineageRef, generation: u64, lineage: String, changes: Changes },  // → Done; opens the fork
     CloseLineage,                                          // → Done
 
     // The open lineage
@@ -557,7 +565,7 @@ pub enum Op {
 
 pub enum Reply {
     Done,
-    LineageId(String),
+    Exists(bool),
     Projects(Vec<String>),
     Lineages(Vec<LineageSummary>),
     Lineage(LineageSummary),
@@ -637,9 +645,9 @@ with Client() as c:                                   # Hello / Welcome
     project = c.project("xor")                        # no request; just a name
     project.lineages()                                # ListLineages → list of summaries
 
-    lineage = project.create_lineage(2, 1, **settings)  # CreateLineage
-    lineage = project.lineage("000001")               # OpenLineage
-    lineage = c.temporary_lineage(2, 1)               # CreateTemporaryLineage
+    lineage = project.create_lineage("walker", 2, 1, **settings)  # CreateLineage
+    lineage = project.lineage("walker")               # OpenLineage
+    lineage = c.temporary_lineage("test", 2, 1)       # CreateTemporaryLineage
 
     gen = lineage.current()                           # Current
     lineage.activate(3, [1.0, 0.0])                   # Activate
@@ -648,7 +656,7 @@ with Client() as c:                                   # Hello / Welcome
     summary = lineage.evolve_with(inputs, score)      # ActivateAll + Evolve
     lineage.close()                                   # CloseLineage
 
-    history = project.inspect_lineage("000001")       # no request; LineageRef.Saved
+    history = project.inspect_lineage("walker")       # no request; LineageRef.Saved
     history.num_evaluated()                           # Info
     g = history.generation(10)                        # Generation
     best = g.best()                                   # from g.summary.best_position
@@ -657,7 +665,7 @@ with Client() as c:                                   # Hello / Welcome
     best.genome()                                     # Genome, fetched on request
     history.ancestry(best.id, generations_back=20)    # Ancestry
     history.descendants(best.id)                      # Descendants
-    fork = history.fork_from(10)                      # ForkLineage; the session now has the fork open
+    fork = history.fork_from("walker-2", 10)          # ForkLineage; the session now has the fork open
 ```
 
 A Python `Lineage` and `LineageHistory` share the read methods, as in Rust; the open one
@@ -792,3 +800,19 @@ pub struct EarlierConfig {
   evolving generation `n` starts from the new value, not from the threshold saved in it.
 - **Server.** `Changes` is a map from setting names to values (null is off). An unknown name
   or a wrong type is `invalid_config`.
+
+### 7.7 Chosen lineage IDs (0.13.1)
+
+Maintainer decision, December 2026. Until 0.13.0 Tyrosine numbered lineages itself (`000001`,
+`000002`, …), so a program had to keep the ID to continue its lineage. Now whoever creates or
+forks a lineage chooses its ID, and Tyrosine never makes one up.
+
+- An ID is 1–64 of `[A-Za-z0-9_-]`; for a new lineage anything else is `InvalidLineageId`
+  (`invalid_lineage_id`). Lineages with numbered IDs stay as they are.
+- Creating or forking to an ID that is taken is `LineageExists` (`lineage_exists`), also if that
+  lineage is open or damaged. It never replaces anything.
+- `lineage(id)` never creates one (`LineageNotFound`), and takes no settings.
+- `lineage_exists(id)` never locks. It is `true` for a damaged lineage, and `false` for an
+  impossible ID or a folder that can't be read.
+- A folder without `lineage.msgpack` (left by a crash) does not take its ID.
+- `tyrosine-manager` asks for the ID of the lineages it makes.

@@ -10,7 +10,7 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    Client, PROJECT, TestServer, assert_error, config, fitness_of, inputs, lineage_id, outputs,
+    Client, PROJECT, TestServer, assert_error, config, done, fitness_of, inputs, outputs,
 };
 use tyrosine::{Lineage, LineageConfig, LineageHistory, LineageSummary, Project};
 use tyrosine_server::protocol::{
@@ -21,10 +21,20 @@ use tyrosine_server::protocol::{
 use ErrorLayer::{Application, Protocol};
 
 fn create_persistent(client: &mut Client, seed: u64) -> String {
-    lineage_id(client.call(Op::CreateLineage {
-        project: PROJECT.into(),
+    let project: String = PROJECT.into();
+    let number = match client.call(Op::ListLineages {
+        project: project.clone(),
+    }) {
+        Ok(Reply::Lineages(lineages)) => lineages.len() + 1,
+        _ => 1,
+    };
+    let lineage = format!("{number:06}");
+    done(client.call(Op::CreateLineage {
+        project,
+        lineage: lineage.clone(),
         config: config(seed),
-    }))
+    }));
+    lineage
 }
 
 fn saved(lineage: &str) -> LineageRef {
@@ -38,7 +48,7 @@ fn saved(lineage: &str) -> LineageRef {
 fn direct_lineage(seed: u64) -> Lineage {
     Project::temporary()
         .unwrap()
-        .create_lineage(config(seed))
+        .create_lineage("000001", config(seed))
         .unwrap()
 }
 
@@ -280,9 +290,11 @@ fn unknown_settings_are_refused_by_name() {
         enum Op<'a> {
             CreateLineage {
                 project: &'a str,
+                lineage: &'a str,
                 config: Config<'a>,
             },
             CreateTemporaryLineage {
+                lineage: &'a str,
                 config: Config<'a>,
             },
         }
@@ -298,11 +310,13 @@ fn unknown_settings_are_refused_by_name() {
             add_node_rate: 0.1,
             extra: extra.map(|name| (name, 1.0)).into_iter().collect(),
         };
+        let lineage = "walker";
         let op = if temporary {
-            Op::CreateTemporaryLineage { config }
+            Op::CreateTemporaryLineage { lineage, config }
         } else {
             Op::CreateLineage {
                 project: PROJECT,
+                lineage,
                 config,
             }
         };
@@ -331,8 +345,7 @@ fn unknown_settings_are_refused_by_name() {
             assert!(error.message.contains(name), "{}", error.message);
         }
         // Nothing was created by the refused requests, and a correct one still works.
-        let id = lineage_id(request(create(10, temporary, None), 10));
-        assert_eq!(id, "000001");
+        done(request(create(10, temporary, None), 10));
     }
 }
 
@@ -392,6 +405,7 @@ fn operations_that_need_an_open_lineage_say_so() {
         Op::ForkLineage {
             source: LineageRef::Open,
             generation: 0,
+            lineage: "fork".into(),
             changes: Default::default(),
         },
         Op::Info {
@@ -456,11 +470,11 @@ fn the_workflow_operations_match_the_library() {
     let server = TestServer::start();
     let mut client = server.client();
     let cfg = config(5);
-    let id = lineage_id(client.call(Op::CreateTemporaryLineage {
+    done(client.call(Op::CreateTemporaryLineage {
+        lineage: "000001".into(),
         config: cfg.clone(),
     }));
     let mut direct = direct_lineage(5);
-    assert_eq!(&id, direct.id());
 
     for generation in 0..6u64 {
         // Current
@@ -497,7 +511,7 @@ fn the_workflow_operations_match_the_library() {
         evolve_both(&mut client, &mut direct, generation as f64);
     }
     assert_same_current(&mut client, &direct);
-    assert_eq!(direct.num_evaluated().unwrap(), 6);
+    assert_eq!(direct.num_evaluated(), 6);
     drop(direct);
     disconnect_and_wait(client, 5);
 }
@@ -538,23 +552,25 @@ fn fork_matches_the_library() {
     }
 
     // From the open lineage: the fork is opened in its place.
-    let fork_id = lineage_id(client.call(Op::ForkLineage {
+    let fork_id = "fork".to_owned();
+    done(client.call(Op::ForkLineage {
         source: LineageRef::Open,
         generation: 2,
+        lineage: fork_id.clone(),
         changes: Default::default(),
     }));
-    let direct_fork = direct.fork_from(2).unwrap();
-    assert_eq!(&fork_id, direct_fork.id());
+    let direct_fork = direct.fork_from(&fork_id, 2).unwrap();
     assert_same_current(&mut client, &direct_fork);
     assert_same_info(&mut client, LineageRef::Open, &direct_fork);
     let origin = direct_fork.forked_from().unwrap();
     assert_eq!((&origin.lineage, origin.generation), (&id, 2));
 
     // With other settings.
-    lineage_id(
+    done(
         client.call(Op::ForkLineage {
             source: saved(&id),
             generation: 2,
+            lineage: "changed".into(),
             changes: [
                 ("species_stagnation_limit".to_owned(), Setting::Off),
                 ("add_node_rate".to_owned(), Setting::Number(0.5)),
@@ -565,7 +581,7 @@ fn fork_matches_the_library() {
         }),
     );
     let direct_changed = direct
-        .fork_from_with(2, |c| {
+        .fork_from_with("changed", 2, |c| {
             c.set_species_stagnation_limit(None);
             c.set_add_node_rate(0.5);
             c.set_population_size(35);
@@ -578,19 +594,21 @@ fn fork_matches_the_library() {
         let error = client.call(Op::ForkLineage {
             source: saved(&id),
             generation: 2,
+            lineage: "refused".into(),
             changes: [(name.to_owned(), Setting::Whole(9))].into(),
         });
         assert_error(error, Application, "invalid_config");
     }
 
     // From a saved lineage: the same generations, a new ID.
-    let again = lineage_id(client.call(Op::ForkLineage {
+    let again = "again".to_owned();
+    done(client.call(Op::ForkLineage {
         source: saved(&id),
         generation: 2,
+        lineage: again.clone(),
         changes: Default::default(),
     }));
-    let direct_again = direct.fork_from(2).unwrap();
-    assert_eq!(&again, direct_again.id());
+    let direct_again = direct.fork_from(&again, 2).unwrap();
     assert_same_current(&mut client, &direct_again);
 }
 
@@ -791,6 +809,7 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
         client.call(Op::ForkLineage {
             source: saved(&id),
             generation: 99,
+            lineage: "fork".into(),
             changes: Default::default(),
         }),
         Application,
@@ -798,6 +817,7 @@ fn library_errors_arrive_with_their_codes_and_the_session_survives() {
     );
     assert_error(
         client.call(Op::CreateTemporaryLineage {
+            lineage: "walker".into(),
             config: config(1).population_size(0),
         }),
         Application,
@@ -818,6 +838,7 @@ fn clients_cannot_name_paths_outside_the_root() {
             Op::ForkLineage {
                 source: saved(bad),
                 generation: 0,
+                lineage: "fork".into(),
                 changes: Default::default(),
             },
             Op::Info {
@@ -864,6 +885,7 @@ fn clients_cannot_name_projects_outside_the_root() {
             Op::ListLineages { project: p.clone() },
             Op::CreateLineage {
                 project: p.clone(),
+                lineage: "000001".into(),
                 config: config(1),
             },
             Op::OpenLineage {
@@ -873,6 +895,7 @@ fn clients_cannot_name_projects_outside_the_root() {
             Op::ForkLineage {
                 source: elsewhere.clone(),
                 generation: 0,
+                lineage: "fork".into(),
                 changes: Default::default(),
             },
             Op::Info {
@@ -920,9 +943,10 @@ fn projects_are_created_listed_and_shared_with_the_library() {
     for project in ["zeta", "alpha"] {
         let reply = client.call(Op::CreateLineage {
             project: project.into(),
+            lineage: "000001".into(),
             config: config(1),
         });
-        assert_eq!(reply, Ok(Reply::LineageId("000001".into())));
+        done(reply);
     }
     client.call(Op::CloseLineage).unwrap();
     assert_eq!(
@@ -939,7 +963,7 @@ fn projects_are_created_listed_and_shared_with_the_library() {
     assert_eq!(alpha.lineages().unwrap().len(), 1);
     let made_here =
         Project::open(Project::path_in_root(&server.root, "from-library").unwrap()).unwrap();
-    drop(made_here.create_lineage(config(2)).unwrap());
+    drop(made_here.create_lineage("000001", config(2)).unwrap());
     match client.call(Op::ListLineages {
         project: "from-library".into(),
     }) {
@@ -1078,18 +1102,19 @@ fn a_temporary_lineage_is_deleted_when_its_connection_closes() {
     const SEED: u64 = 0x7e3a_51c0_9d21;
     let server = TestServer::start();
     let mut client = server.client();
-    lineage_id(client.call(Op::CreateTemporaryLineage {
+    done(client.call(Op::CreateTemporaryLineage {
+        lineage: "000001".into(),
         config: config(SEED),
     }));
     let mut direct = direct_lineage(SEED);
     evolve_both(&mut client, &mut direct, 0.0);
     // A fork of a temporary lineage lands in the same temporary project.
-    let fork = lineage_id(client.call(Op::ForkLineage {
+    done(client.call(Op::ForkLineage {
         source: LineageRef::Open,
         generation: 0,
+        lineage: "000002".into(),
         changes: Default::default(),
     }));
-    assert_eq!(fork, "000002");
     let folders = temporary_projects_with_seed(SEED);
     assert_eq!(
         folders.len(),
@@ -1112,10 +1137,14 @@ fn sessions_run_independently_and_at_the_same_time() {
                 let op = if seed % 2 == 0 {
                     Op::CreateLineage {
                         project: PROJECT.into(),
+                        lineage: format!("seed-{seed}"),
                         config: cfg,
                     }
                 } else {
-                    Op::CreateTemporaryLineage { config: cfg }
+                    Op::CreateTemporaryLineage {
+                        lineage: "walker".into(),
+                        config: cfg,
+                    }
                 };
                 assert!(client.call(op).is_ok());
                 let mut direct = direct_lineage(seed);
@@ -1148,4 +1177,46 @@ fn the_socket_belongs_to_its_owner_only() {
         .mode();
     assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
     Client::connect(&server.socket); // and the owner can still connect
+}
+
+#[test]
+fn ids_are_chosen_and_unique() {
+    let server = TestServer::start();
+    let mut client = server.client();
+    let create = |lineage: &str| Op::CreateLineage {
+        project: PROJECT.into(),
+        lineage: lineage.into(),
+        config: config(1),
+    };
+    let exists = |lineage: &str| Op::LineageExists {
+        project: PROJECT.into(),
+        lineage: lineage.into(),
+    };
+    // Asking never creates the project.
+    let missing = Op::LineageExists {
+        project: "missing".into(),
+        lineage: "walker".into(),
+    };
+    assert_eq!(client.call(missing), Ok(Reply::Exists(false)));
+    let projects = Reply::Projects(vec![PROJECT.into()]);
+    assert_eq!(client.call(Op::ListProjects), Ok(projects));
+    assert_eq!(client.call(exists("walker")), Ok(Reply::Exists(false)));
+    done(client.call(create("walker")));
+    assert_eq!(client.call(exists("walker")), Ok(Reply::Exists(true)));
+    assert_eq!(client.call(exists("other")), Ok(Reply::Exists(false)));
+    let mut other = server.client();
+    assert_error(other.call(create("walker")), Application, "lineage_exists");
+    assert_error(client.call(create("walker")), Application, "lineage_exists");
+    assert_error(
+        client.call(create("a b")),
+        Application,
+        "invalid_lineage_id",
+    );
+    let fork = client.call(Op::ForkLineage {
+        source: saved("walker"),
+        generation: 0,
+        lineage: "walker".into(),
+        changes: Default::default(),
+    });
+    assert_error(fork, Application, "generation_not_found");
 }

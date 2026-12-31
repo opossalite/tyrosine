@@ -28,7 +28,9 @@ fn fitness(lineage: &Lineage) -> Vec<f64> {
 
 /// Create a lineage in `project` and evolve it for `generations` generations.
 fn evolved_lineage(project: &Project, seed: u64, generations: u64) -> Lineage {
-    let mut lineage = project.create_lineage(config(seed)).unwrap();
+    let mut lineage = project
+        .create_lineage(format!("{seed:06}"), config(seed))
+        .unwrap();
     for _ in 0..generations {
         let f = fitness(&lineage);
         lineage.evolve(&f).unwrap();
@@ -70,7 +72,7 @@ fn lists_lineages_and_their_progress() {
     assert_eq!(first.summary().unwrap(), lineages[0]);
 
     // Forks say where they came from.
-    let fork = first.fork_from(1).unwrap();
+    let fork = first.fork_from("fork", 1).unwrap();
     let lineages = project.lineages().unwrap();
     let listed = lineages.iter().find(|l| &l.id == fork.id()).unwrap();
     assert_eq!(listed.forked_from, fork.forked_from().cloned());
@@ -80,7 +82,7 @@ fn lists_lineages_and_their_progress() {
 #[test]
 fn evaluated_generations_are_what_was_submitted() {
     let project = Project::temporary().unwrap();
-    let mut lineage = project.create_lineage(config(5)).unwrap();
+    let mut lineage = project.create_lineage("walker", config(5)).unwrap();
     let mut submitted: Vec<(Vec<f64>, Vec<IndividualView>, Vec<GenomeView>)> = Vec::new();
     for _ in 0..4 {
         let f = fitness(&lineage);
@@ -152,9 +154,14 @@ fn a_history_reads_while_the_lineage_evolves() {
         let f = fitness(&lineage);
         lineage.evolve(&f).unwrap();
         assert_eq!(history.num_evaluated().unwrap(), expected + 1);
+        let latest = history.latest().unwrap().unwrap();
+        assert_eq!(latest.number(), expected);
+        assert_eq!(latest.info(), lineage.latest().unwrap().unwrap().info());
     }
+    let new = project.create_lineage("new", config(1)).unwrap();
+    assert!(new.latest().unwrap().is_none());
     // A history can fork while the lineage is open.
-    let fork = history.fork_from(4).unwrap();
+    let fork = history.fork_from("fork", 4).unwrap();
     assert_eq!(fork.current().info(), lineage.current().info());
 }
 
@@ -162,7 +169,7 @@ fn a_history_reads_while_the_lineage_evolves() {
 fn ancestry_follows_parents_and_descendants() {
     let project = Project::temporary().unwrap();
     let lineage = evolved_lineage(&project, 7, 12);
-    let last = lineage.num_evaluated().unwrap() - 1;
+    let last = lineage.num_evaluated() - 1;
 
     // An individual of the newest evaluated generation: ancestors, no descendants yet.
     let generation = lineage.generation(last).unwrap();
@@ -275,7 +282,7 @@ fn a_fork_keeps_its_ancestry_after_the_source_is_gone() {
     let project = Project::temporary().unwrap();
     let source = evolved_lineage(&project, 4, 6);
     let source_id = source.id().clone();
-    let mut fork = source.fork_from(4).unwrap();
+    let mut fork = source.fork_from("fork", 4).unwrap();
     drop(source);
     let f = fitness(&fork);
     fork.evolve(&f).unwrap();
@@ -284,7 +291,7 @@ fn a_fork_keeps_its_ancestry_after_the_source_is_gone() {
     let before = fork.ancestry(id).unwrap();
     std::fs::remove_dir_all(project.path().join("lineages").join(&source_id)).unwrap();
     assert_eq!(fork.ancestry(id).unwrap(), before);
-    assert_eq!(fork.num_evaluated().unwrap(), 6);
+    assert_eq!(fork.num_evaluated(), 6);
 }
 
 #[test]

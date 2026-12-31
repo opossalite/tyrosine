@@ -37,7 +37,7 @@ use tyrosine::{
 };
 
 /// The protocol version. The server only talks to clients that send the same number.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The largest frame, in bytes, that either side accepts.
 pub const MAX_FRAME_BYTES: u32 = 256 * 1024 * 1024;
@@ -114,6 +114,14 @@ pub enum Op {
         /// The project's name.
         project: String,
     },
+    /// Whether a project has a lineage with this ID. `false` if there is no such project.
+    /// → `Reply::Exists`
+    LineageExists {
+        /// The project's name.
+        project: String,
+        /// The lineage's ID.
+        lineage: String,
+    },
     /// Delete a saved lineage for good. `lineage_busy` if it is open in any session or
     /// program, including this session. → `Reply::Done`
     DeleteLineage {
@@ -127,16 +135,20 @@ pub enum Op {
 
     // --- Session: at most one open lineage; opening one closes the previous one ---
     /// Create a lineage in a project, and open it. The project is created if there is
-    /// none. → `Reply::LineageId`
+    /// none. `lineage_exists` if there is one with this ID. → `Reply::Done`
     CreateLineage {
         /// The project's name: 1 to 64 ASCII letters, digits, `-` or `_`.
         project: String,
+        /// The ID of the new lineage: 1 to 64 ASCII letters, digits, `-` or `_`.
+        lineage: String,
         /// The configuration of the lineage.
         config: LineageConfig,
     },
     /// Create a lineage in this session's temporary project, and open it. The project
-    /// is deleted when the connection closes. → `Reply::LineageId`
+    /// is deleted when the connection closes. → `Reply::Done`
     CreateTemporaryLineage {
+        /// The ID of the new lineage, unique in this session.
+        lineage: String,
         /// The configuration of the lineage.
         config: LineageConfig,
     },
@@ -148,12 +160,14 @@ pub enum Op {
         lineage: String,
     },
     /// Start a new lineage from an evaluated generation of another, and open it. The
-    /// fork is made in the source's project. → `Reply::LineageId`
+    /// fork is made in the source's project. → `Reply::Done`
     ForkLineage {
         /// The lineage to fork.
         source: LineageRef,
         /// The last generation to copy; the fork's current generation is the next one.
         generation: u64,
+        /// The ID of the fork.
+        lineage: String,
         /// The settings to change from there on, by name. May be left out.
         #[serde(default)]
         changes: Changes,
@@ -237,8 +251,8 @@ pub enum Op {
 pub enum Reply {
     /// The operation succeeded and has nothing to return.
     Done,
-    /// The ID of a lineage.
-    LineageId(String),
+    /// Whether it exists.
+    Exists(bool),
     /// The names of the projects.
     Projects(Vec<String>),
     /// The lineages of a project.
@@ -550,7 +564,7 @@ mod tests {
     fn generations_go_on_the_wire_without_networks() {
         let project = tyrosine::Project::temporary().unwrap();
         let mut lineage = project
-            .create_lineage(LineageConfig::new(2, 1).population_size(10))
+            .create_lineage("000001", LineageConfig::new(2, 1).population_size(10))
             .unwrap();
         let summary = lineage.evolve(&[1.0; 10]).unwrap();
         let info = GenerationInfo::from(lineage.generation(0).unwrap().info());

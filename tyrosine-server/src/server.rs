@@ -286,21 +286,36 @@ impl Session<'_> {
                     .delete_lineage(&lineage)?;
                 Ok(Reply::Done)
             }
+            Op::LineageExists { project, lineage } => {
+                let exists = match self.server.existing_project(&project) {
+                    Ok(project) => project.lineage_exists(lineage),
+                    Err(TyrosineError::ProjectNotFound { .. }) => false,
+                    Err(e) => return Err(e.into()),
+                };
+                Ok(Reply::Exists(exists))
+            }
             Op::DefaultConfig => Ok(Reply::Config(LineageConfig::new(1, 1))),
 
             // --- Session ---
-            Op::CreateLineage { project, config } => {
+            Op::CreateLineage {
+                project,
+                lineage,
+                config,
+            } => {
                 self.lineage = None;
-                let lineage = self.server.project(&project)?.create_lineage(config)?;
+                let lineage = self
+                    .server
+                    .project(&project)?
+                    .create_lineage(lineage, config)?;
                 Ok(self.open(lineage))
             }
-            Op::CreateTemporaryLineage { config } => {
+            Op::CreateTemporaryLineage { lineage, config } => {
                 self.lineage = None;
                 let project = match self.temporary.take() {
                     Some(project) => project,
                     None => Project::temporary()?,
                 };
-                let lineage = project.create_lineage(config);
+                let lineage = project.create_lineage(lineage, config);
                 // A project made for a request that failed, and so still empty, is
                 // deleted here rather than kept for the rest of the session.
                 if lineage.is_ok() || !project.lineages()?.is_empty() {
@@ -316,11 +331,15 @@ impl Session<'_> {
             Op::ForkLineage {
                 source,
                 generation,
+                lineage,
                 changes,
             } => {
                 let source = self.source(&source)?;
                 let config = changed(read!(&source, config_at(generation))?, changes)?;
-                let fork = read!(&source, fork_from_with(generation, |c| *c = config))?;
+                let fork = read!(
+                    &source,
+                    fork_from_with(&lineage, generation, |c| *c = config)
+                )?;
                 Ok(self.open(fork))
             }
             Op::CloseLineage => {
@@ -410,9 +429,8 @@ impl Session<'_> {
 
     /// Make `lineage` the open one, and reply with its ID.
     fn open(&mut self, lineage: Lineage) -> Reply {
-        let id = lineage.id().clone();
         self.lineage = Some(lineage);
-        Reply::LineageId(id)
+        Reply::Done
     }
 
     fn open_lineage(&self) -> Result<&Lineage, ErrorPayload> {

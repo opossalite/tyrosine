@@ -5,9 +5,9 @@
 //! Evolve a network that computes XOR, with Tyrosine used as a Rust library.
 //!
 //! ```text
-//! cargo run --release -- new                   start a lineage (settings in `config` below)
+//! cargo run --release -- new <id>              start a lineage (settings in `config` below)
 //! cargo run --release -- resume <id>           continue a saved lineage where it stopped
-//! cargo run --release -- fork <id> <gen>       start a new lineage from generation <gen> of <id>
+//! cargo run --release -- fork <id> <gen> <new> start lineage <new> from generation <gen> of <id>
 //! cargo run --release -- list                  list the saved lineages and their progress
 //! ```
 //!
@@ -57,13 +57,13 @@ fn main() -> ExitCode {
         }
     };
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["new"] => project.create_lineage(config()).and_then(evolve),
+        ["new", id] => project.create_lineage(id, config()).and_then(evolve),
         ["resume", id] => project.lineage(id).and_then(evolve),
-        ["fork", id, generation] => match generation.parse() {
+        ["fork", id, generation, new] => match generation.parse() {
             // Reading a lineage never locks it, so this works even while it is evolving.
             Ok(generation) => project
                 .inspect_lineage(id)
-                .and_then(|source| source.fork_from(generation))
+                .and_then(|source| source.fork_from(new, generation))
                 .and_then(evolve),
             Err(_) => usage(),
         },

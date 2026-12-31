@@ -53,10 +53,19 @@ defmodule Xor do
 
     if options[:temporary] do
       IO.puts("temporary lineage #{server}")
-      TyrosineClient.temporary_lineage(client, 2, 1, settings)
+      TyrosineClient.temporary_lineage(client, "xor", 2, 1, settings)
     else
       # Lineages live in projects; the server creates this one with its first lineage.
-      lineage = TyrosineClient.create_lineage(client, "xor-example", 2, 1, settings)
+      # Running this again with the same seed continues its lineage.
+      id = "seed-#{settings[:seed]}"
+
+      lineage =
+        if TyrosineClient.lineage_exists?(client, "xor-example", id) do
+          TyrosineClient.open_lineage(client, "xor-example", id)
+        else
+          TyrosineClient.create_lineage(client, "xor-example", id, 2, 1, settings)
+        end
+
       IO.puts("lineage #{lineage.id} in project #{lineage.project} #{server}")
       lineage
     end

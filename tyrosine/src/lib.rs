@@ -27,7 +27,7 @@
 //! let project = Project::temporary().unwrap();
 //! // Networks with 2 inputs and 1 output, a population of 50.
 //! let mut lineage = project
-//!     .create_lineage(LineageConfig::new(2, 1).population_size(50))
+//!     .create_lineage("walker", LineageConfig::new(2, 1).population_size(50))
 //!     .unwrap();
 //!
 //! for _ in 0..3 {
@@ -39,7 +39,7 @@
 //!         .unwrap();
 //!     println!("generation {}: best {:.3}", summary.generation, summary.best_fitness);
 //! }
-//! assert_eq!(lineage.num_evaluated().unwrap(), 3);
+//! assert_eq!(lineage.num_evaluated(), 3);
 //! ```
 //!
 //! When networks can't be scored one at a time (they compete, or a simulation steps

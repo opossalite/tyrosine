@@ -22,7 +22,7 @@ def score(network):    # higher is better
     return 4 - sum(abs(network.activate(inputs)[0] - target) for inputs, target in CASES)
 
 project = tyrosine.Project.named("my-project")   # or Project.open("path/to/folder")
-with project.create_lineage(num_inputs=2, num_outputs=1, seed=1) as lineage:
+with project.create_lineage("xor", num_inputs=2, num_outputs=1, seed=1) as lineage:
     print("lineage", lineage.id)                 # keep the ID, to continue it later
     for _ in range(300):
         summary = lineage.evolve_with(score)

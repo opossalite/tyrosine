@@ -45,10 +45,9 @@ fn main() -> Result<(), TyrosineError> {
     // What to evolve: networks with 2 inputs and 1 output, 150 of them, from seed 42.
     let config: LineageConfig = LineageConfig::new(2, 1).population_size(150).seed(42);
 
-    // Create a new lineage. Tyrosine gives it an ID ("000001" for the first one);
-    // keep the ID, because it is how you continue the lineage later.
-    let mut lineage: Lineage = project.create_lineage(config)?;
-    let id: String = lineage.id().clone();
+    // Create a new lineage. You choose its ID, which must not be taken yet
+    // (`project.lineage_exists("walker")` tells); it is how you continue the lineage later.
+    let mut lineage: Lineage = project.create_lineage("walker", config)?;
 
     for _ in 0..10 {
         // Score every network (higher is better). Tyrosine saves the generation,
@@ -62,7 +61,7 @@ fn main() -> Result<(), TyrosineError> {
     drop(lineage); // done for now (or the program ends, or even crashes)
 
     // Later, even from another program: continue it from the same project, by its ID.
-    let lineage: Lineage = project.lineage(&id)?;
+    let lineage: Lineage = project.lineage("walker")?;
     println!("lineage {id} continues at generation {}", lineage.current().number()); // 10
     Ok(())
 }
@@ -94,7 +93,7 @@ Settings that can be turned off are `Some(value)` when on and `None` when off.
 
 A lineage keeps its settings for good. To continue with others, including another population
 size or more inputs and outputs, fork it:
-`lineage.fork_from_with(50, |config| config.set_population_size(300))`.
+`lineage.fork_from_with("walker-2", 50, |config| config.set_population_size(300))`.
 
 **Lineage**
 

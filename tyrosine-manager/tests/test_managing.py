@@ -49,14 +49,15 @@ class ManagingTest(unittest.TestCase):
 
     def evolved(self, project, generations=4, **settings):
         lineage = self.client.project(project).create_lineage(
-            **{"num_inputs": 2, "num_outputs": 1, "population_size": 30, "seed": 1, **settings})
+            "000001", **{"num_inputs": 2, "num_outputs": 1, "population_size": 30, "seed": 1, **settings})
         score_randomly(lineage, generations, 1, lambda r: r.random())
         lineage.close()
         self.window.refresh()
         return lineage.id
 
-    def fill(self, dialog, project, **settings):
+    def fill(self, dialog, project, lineage_id="000001", **settings):
         dialog.project.setEditText(project)
+        dialog.lineage_id.setText(lineage_id)
         for name, value in settings.items():
             dialog.form.settings[name].set(value)
 
@@ -77,15 +78,15 @@ class ManagingTest(unittest.TestCase):
 
     def test_a_created_lineage_can_be_evolved_at_once(self):
         dialog = self.window.new_lineage()
-        self.fill(dialog, "new-one", num_inputs=2, num_outputs=1, population_size=60, seed=5)
+        self.fill(dialog, "new-one", "walker", num_inputs=2, num_outputs=1, population_size=60, seed=5)
         dialog.form.settings["add_node_rate"].set(0.25)
         dialog.form.settings["initial_connectivity"].set({"Partial": 0.75})
         dialog.form.settings["target_species"].set(7)
         dialog.accept()
         self.assertFalse(dialog.isVisible(), dialog.problem.text())
-        self.assertEqual((self.window.project().name, self.ids()), ("new-one", ["000001"]))
-        self.assertEqual(self.window.selected_id(), "000001")
-        lineage = self.client.project("new-one").lineage("000001")  # not locked
+        self.assertEqual((self.window.project().name, self.ids()), ("new-one", ["walker"]))
+        self.assertEqual(self.window.selected_id(), "walker")
+        lineage = self.client.project("new-one").lineage("walker")  # not locked
         config = lineage.info()["config"]
         self.assertEqual(config["initial_connectivity"], {"Partial": 0.75})
         self.assertEqual(config["add_node_rate"], 0.25)
@@ -110,6 +111,13 @@ class ManagingTest(unittest.TestCase):
         dialog.form.settings["add_node_rate"].set(2.0)
         dialog.accept()
         self.assertIn("add_node_rate", dialog.problem.text())
+        dialog.form.settings["add_node_rate"].set(0.1)
+        self.evolved("p")
+        for lineage_id, problem in (("", "Choose an ID"), ("a b", "Choose an ID"),
+                                    ("000001", "already a lineage 000001")):
+            dialog.lineage_id.setText(lineage_id)
+            dialog.accept()
+            self.assertIn(problem, dialog.problem.text())
         dialog.reject()
 
     def test_settings_files(self):
@@ -159,7 +167,7 @@ class ManagingTest(unittest.TestCase):
 
     def test_deleting(self):
         self.evolved("p")
-        fork = self.client.project("p").inspect_lineage("000001").fork_from(1)
+        fork = self.client.project("p").inspect_lineage("000001").fork_from("000002", 1)
         fork.close()
         self.show_project("p")
         self.window.show_lineages()
@@ -210,6 +218,7 @@ class ManagingTest(unittest.TestCase):
         page = self.open_page("p", "000001")
         page.spin.setValue(2)
         dialog = self.window.fork()
+        dialog.lineage_id.setText("walker-2")
         self.assertFalse(dialog.form.settings["seed"].widget.isEnabled())
         dialog.form.settings["add_node_rate"].set(2.0)
         dialog.accept()
@@ -218,9 +227,9 @@ class ManagingTest(unittest.TestCase):
         dialog.form.settings["add_node_rate"].set(0.5)
         dialog.form.settings["species_stagnation_limit"].set(None)
         dialog.accept()
-        self.assertEqual((self.ids(), self.window.selected_id()), (["000001", "000002"], "000002"))
-        self.assertEqual(self.client.project("p").lineage("000002").current().number, 3)
-        info = files.Project(self.root / "projects" / "p").lineage("000002")
+        self.assertEqual((self.ids(), self.window.selected_id()), (["000001", "walker-2"], "walker-2"))
+        self.assertEqual(self.client.project("p").lineage("walker-2").current().number, 3)
+        info = files.Project(self.root / "projects" / "p").lineage("walker-2")
         self.assertEqual((info["config"]["add_node_rate"],
                           info["config"]["species_stagnation_limit"]), (0.5, None))
         self.assertEqual(self.window.lineages.index(1, 8).data(),
@@ -313,6 +322,7 @@ class ManagingTest(unittest.TestCase):
             new.assert_called_once()
             dialog = other.findChildren(type(self.window.new_lineage()))[-1]
             dialog.project.setEditText("mine")
+            dialog.lineage_id.setText("000001" if count == 1 else "000002")
             if count > 1:
                 dialog.form.settings["population_size"].set(20)
                 dialog.accept()

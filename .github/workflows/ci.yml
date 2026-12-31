@@ -67,10 +67,10 @@ jobs:
       - name: Rust, using the library
         working-directory: examples/rust-library
         run: |
-          cargo run --release -- new
+          cargo run --release -- new walker
           cargo run --release -- list
-          cargo run --release -- resume 000001
-          cargo run --release -- fork 000001 5
+          cargo run --release -- resume walker
+          cargo run --release -- fork walker 5 walker-2
       - name: Rust, through the server
         run: |
           cargo build --release --manifest-path examples/rust-server-client/Cargo.toml

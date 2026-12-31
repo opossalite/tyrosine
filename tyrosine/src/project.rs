@@ -40,9 +40,9 @@ use crate::views::LineageSummary;
 /// // ...or a folder you choose.
 /// let mine: Project = Project::open("experiments/xor")?;
 ///
-/// let lineage: Lineage = project.create_lineage(LineageConfig::new(2, 1))?; // "000001"
+/// let lineage: Lineage = project.create_lineage("walker", LineageConfig::new(2, 1))?;
 /// drop(lineage);
-/// let lineage: Lineage = project.lineage("000001")?; // continued
+/// let lineage: Lineage = project.lineage("walker")?; // continued
 /// # Ok(())
 /// # }
 /// ```
@@ -215,10 +215,34 @@ impl Project {
         Ok(lineages)
     }
 
-    /// Create a lineage with the next free ID (`000001`, `000002`, …) and open it.
-    /// Its current generation is generation 0, made from the seed.
-    pub fn create_lineage(&self, config: LineageConfig) -> Result<Lineage, TyrosineError> {
-        Lineage::create_in(self.storage.clone(), config, self.temp.clone())
+    /// Create a lineage and open it. Its current generation is generation 0, made from the seed.
+    ///
+    /// `id` is what you call it, and how you open it later (with [`Project::lineage`]): 1 to 64
+    /// ASCII letters, digits, `-` or `_`. If the project already has a lineage with this ID,
+    /// this is [`TyrosineError::LineageExists`]. To continue it in that case:
+    ///
+    /// ```
+    /// # use tyrosine::{LineageConfig, Project};
+    /// # let project = Project::temporary()?;
+    /// let lineage = if project.lineage_exists("walker") {
+    ///     project.lineage("walker")?
+    /// } else {
+    ///     project.create_lineage("walker", LineageConfig::new(2, 1).seed(42))?
+    /// };
+    /// # Ok::<(), tyrosine::TyrosineError>(())
+    /// ```
+    pub fn create_lineage(
+        &self,
+        id: impl AsRef<str>,
+        config: LineageConfig,
+    ) -> Result<Lineage, TyrosineError> {
+        Lineage::create_in(self.storage.clone(), id.as_ref(), config, self.temp.clone())
+    }
+
+    /// Whether the project has a lineage with this ID. Also `true` if it is damaged, and
+    /// `false` if the project's folder cannot be read.
+    pub fn lineage_exists(&self, id: impl AsRef<str>) -> bool {
+        lineage::lineage_exists(self.storage.as_ref(), id.as_ref()).unwrap_or(false)
     }
 
     /// Delete a lineage for good. [`TyrosineError::LineageBusy`] if it is open in a
@@ -355,7 +379,7 @@ mod tests {
     fn listing_and_inspecting_never_write() {
         let storage = Arc::new(MemStorage::new());
         let project = Project::with_storage(storage.clone());
-        let mut lineage = project.create_lineage(config()).unwrap();
+        let mut lineage = project.create_lineage("000001", config()).unwrap();
         for _ in 0..4 {
             let fitness: Vec<f64> = (0..20).map(|i| f64::from(i % 7)).collect();
             lineage.evolve(&fitness).unwrap();
@@ -382,7 +406,7 @@ mod tests {
     #[test]
     fn a_missing_or_future_generation_is_not_found() {
         let project = Project::with_storage(Arc::new(MemStorage::new()));
-        let lineage = project.create_lineage(config()).unwrap();
+        let lineage = project.create_lineage("000001", config()).unwrap();
         let history = project.inspect_lineage(lineage.id()).unwrap();
         assert_eq!(history.num_evaluated().unwrap(), 0);
         assert!(matches!(
@@ -420,17 +444,17 @@ mod tests {
         assert!(project.lineages().unwrap().is_empty());
 
         // A lineage made through one handle is seen, continued and forked through another.
-        let mut lineage = project.create_lineage(config()).unwrap();
+        let mut lineage = project.create_lineage("000001", config()).unwrap();
         assert_eq!(lineage.id(), "000001");
         lineage.evolve(&[1.0; 20]).unwrap();
         drop(lineage);
         let other = Project::open(&path).unwrap();
         assert_eq!(other.lineages().unwrap()[0].id, "000001");
-        assert_eq!(other.lineage("000001").unwrap().num_evaluated().unwrap(), 1);
+        assert_eq!(other.lineage("000001").unwrap().num_evaluated(), 1);
         let fork = other
             .inspect_lineage("000001")
             .unwrap()
-            .fork_from(0)
+            .fork_from("000002", 0)
             .unwrap();
         assert_eq!(fork.id(), "000002");
         drop(fork);
@@ -461,12 +485,12 @@ mod tests {
             "each temporary project has its own folder"
         );
 
-        let mut lineage = project.create_lineage(config()).unwrap();
+        let mut lineage = project.create_lineage("000001", config()).unwrap();
         lineage.evolve(&[1.0; 20]).unwrap();
         let history = project.inspect_lineage(lineage.id()).unwrap();
         drop(project);
         assert!(path.is_dir(), "the lineages keep it alive");
-        let fork = history.fork_from(0).unwrap();
+        let fork = history.fork_from("000002", 0).unwrap();
         drop(lineage);
         drop(history);
         assert!(path.is_dir());

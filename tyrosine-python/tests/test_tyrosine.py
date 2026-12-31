@@ -25,8 +25,9 @@ class Test(unittest.TestCase):
     def setUp(self):
         self.project = Project.temporary()
 
-    def lineage(self, generations=0, **settings):
-        lineage = self.project.create_lineage(2, 1, **{"population_size": 30, "seed": 7} | settings)
+    def lineage(self, generations=0, lineage_id="walker", **settings):
+        settings = {"population_size": 30, "seed": 7} | settings
+        lineage = self.project.create_lineage(lineage_id, 2, 1, **settings)
         for _ in range(generations):
             lineage.evolve_with(xor)
         return lineage
@@ -39,7 +40,7 @@ class Test(unittest.TestCase):
 
     def test_results_are_those_of_the_rust_library(self):
         # `examples/rust-library` prints the same: solved in generation 22 by individual 3244.
-        lineage = self.project.create_lineage(2, 1, seed=1)
+        lineage = self.project.create_lineage("xor", 2, 1, seed=1)
         for _ in range(100):
             summary = lineage.evolve_with(xor)
             if all((summary.best.activate(i)[0] > 0.5) == (t > 0.5) for i, t in CASES):
@@ -60,17 +61,22 @@ class Test(unittest.TestCase):
         shape = {"num_inputs": 2, "num_outputs": 1, "population_size": 30, "seed": 7}
         self.assertEqual(lineage.config, defaults | shape | changes)
         # The settings of a lineage make another one.
-        self.assertEqual(self.project.create_lineage(**lineage.config).config, lineage.config)
+        same = self.project.create_lineage("same", **lineage.config)
+        self.assertEqual(same.config, lineage.config)
 
         create = self.project.create_lineage
-        self.assertIn("`sede`", self.assert_code("invalid_config", create, 2, 1, sede=1))
-        self.assertIn("seed", self.assert_code("invalid_config", create, 2, 1, seed=None))
+        self.assertIn("`sede`", self.assert_code("invalid_config", create, "new", 2, 1, sede=1))
+        self.assertIn("seed", self.assert_code("invalid_config", create, "new", 2, 1, seed=None))
         self.assertIn("add_node_rate",
-                      self.assert_code("invalid_config", create, 2, 1, add_node_rate="high"))
-        self.assert_code("invalid_config", create, 2, 0)
+                      self.assert_code("invalid_config", create, "new", 2, 1,
+                                       add_node_rate="high"))
+        self.assert_code("invalid_config", create, "new", 2, 0)
 
     def test_generations(self):
+        self.assertIsNone(self.lineage(lineage_id="new").latest())
         lineage = self.lineage(5)
+        self.assertEqual(lineage.latest().number, 4)
+        self.assertEqual(self.project.inspect_lineage("walker").latest().number, 4)
         current = lineage.current()
         self.assertEqual((current.number, len(current)), (5, 30))
         self.assertIsNone(current.summary)
@@ -115,20 +121,32 @@ class Test(unittest.TestCase):
 
     def test_forks(self):
         lineage = self.lineage(6)
-        same = lineage.fork_from(2)
+        same = lineage.fork_from("same", 2)
         for _ in range(3):
             same.evolve_with(xor)
         self.assertEqual(list(same.generation(5)), list(lineage.generation(5)))
         self.assertEqual((same.forked_from.lineage, same.forked_from.generation), (lineage.id, 2))
         self.assertIsNone(lineage.forked_from)
 
-        other = lineage.fork_from(2, population_size=40, num_inputs=3, weight_limit=None)
+        other = lineage.fork_from("other", 2, population_size=40, num_inputs=3,
+                                  weight_limit=None)
         self.assertEqual(len(other.current()), 40)
         self.assertEqual(other.current()[0].num_inputs, 3)
         self.assertEqual(other.config_at(1), lineage.config)
         self.assertEqual(other.config_at(2), other.config)
         self.assertEqual(other.summary().earlier_configs[0].before, 2)
-        self.assert_code("invalid_config", lineage.fork_from, 2, seed=8)
+        self.assert_code("invalid_config", lineage.fork_from, "new", 2, seed=8)
+        self.assert_code("lineage_exists", lineage.fork_from, "same", 2)
+
+    def test_ids(self):
+        self.assertFalse(self.project.lineage_exists("walker"))
+        self.assert_code("lineage_not_found", self.project.lineage, "walker")
+        with self.lineage(2) as lineage:
+            self.assertEqual(lineage.id, "walker")
+        self.assertTrue(self.project.lineage_exists("walker"))
+        self.assert_code("lineage_exists", self.project.create_lineage, "walker", 2, 1)
+        self.assertEqual(self.project.lineage("walker").num_evaluated(), 2)
+        self.assert_code("invalid_lineage_id", self.project.create_lineage, "a/b", 2, 1)
 
     def test_opening_and_closing(self):
         with self.lineage(2) as lineage:
@@ -192,7 +210,7 @@ class Test(unittest.TestCase):
         network = lineage.current()[0]
         self.assertEqual(pickle.loads(pickle.dumps(network)), network)
 
-        others = [self.lineage() for _ in range(4)]
+        others = [self.lineage(lineage_id=f"other-{n}") for n in range(4)]
 
         def evolve(lineage):
             for _ in range(5):

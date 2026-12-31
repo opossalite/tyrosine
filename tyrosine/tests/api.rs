@@ -18,7 +18,7 @@ fn config(seed: u64) -> LineageConfig {
 fn lineage_with_seed(seed: u64) -> Lineage {
     Project::temporary()
         .unwrap()
-        .create_lineage(config(seed))
+        .create_lineage("000001", config(seed))
         .unwrap()
 }
 
@@ -178,7 +178,7 @@ fn the_current_generation_describes_itself() {
     let mut lineage = lineage_with_seed(5);
     evolve(&mut lineage, 6);
 
-    assert_eq!(lineage.num_evaluated().unwrap(), 6);
+    assert_eq!(lineage.num_evaluated(), 6);
     assert_eq!(lineage.population_size(), SIZE);
     assert_eq!((lineage.num_inputs(), lineage.num_outputs()), (3, 2));
     assert!(lineage.forked_from().is_none());
@@ -370,8 +370,8 @@ fn a_species_target_survives_reopening() {
         .species_compatibility_threshold(0.5)
         .target_species(Some(4));
     let project = Project::temporary().unwrap();
-    let mut reference = project.create_lineage(config.clone()).unwrap();
-    let mut reopened = project.create_lineage(config).unwrap();
+    let mut reference = project.create_lineage("000001", config.clone()).unwrap();
+    let mut reopened = project.create_lineage("000002", config).unwrap();
     let id = reopened.id().clone();
     let mut species_counts = Vec::new();
     for generation in 0..20 {
@@ -442,5 +442,5 @@ fn evolve_with_refuses_bad_scores() {
         "every network is scored before anything is checked"
     );
     assert_eq!(lineage.current().info(), before, "nothing changed");
-    assert_eq!(lineage.num_evaluated().unwrap(), 0);
+    assert_eq!(lineage.num_evaluated(), 0);
 }

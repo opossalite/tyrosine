@@ -90,6 +90,18 @@ pub enum TyrosineError {
         name: String,
     },
 
+    /// The ID for a new lineage is not 1 to 64 ASCII letters, digits, `-` or `_`.
+    InvalidLineageId {
+        /// The ID that was given.
+        id: String,
+    },
+
+    /// The project already has a lineage with the ID for a new one.
+    LineageExists {
+        /// The lineage ID.
+        id: String,
+    },
+
     /// No lineage with this ID exists in the project.
     LineageNotFound {
         /// The lineage ID that was asked for.
@@ -172,6 +184,11 @@ impl fmt::Display for TyrosineError {
                 f,
                 "`{name}` is not a valid project name (use 1 to 64 letters, digits, - or _)"
             ),
+            TyrosineError::InvalidLineageId { id } => write!(
+                f,
+                "`{id}` is not a valid lineage ID (use 1 to 64 letters, digits, - or _)"
+            ),
+            TyrosineError::LineageExists { id } => write!(f, "lineage {id} already exists"),
             TyrosineError::LineageNotFound { id } => write!(f, "no lineage with ID {id}"),
             TyrosineError::LineageBusy { id } => {
                 write!(f, "lineage {id} is already open elsewhere")
@@ -217,6 +234,8 @@ impl TyrosineError {
             TyrosineError::UnsupportedFormat { .. } => "unsupported_format",
             TyrosineError::ProjectNotFound { .. } => "project_not_found",
             TyrosineError::InvalidProjectName { .. } => "invalid_project_name",
+            TyrosineError::InvalidLineageId { .. } => "invalid_lineage_id",
+            TyrosineError::LineageExists { .. } => "lineage_exists",
             TyrosineError::LineageNotFound { .. } => "lineage_not_found",
             TyrosineError::LineageBusy { .. } => "lineage_busy",
             TyrosineError::IndividualNotFound { .. } => "individual_not_found",
@@ -265,6 +284,8 @@ mod tests {
             },
             TyrosineError::ProjectNotFound { path: s() },
             TyrosineError::InvalidProjectName { name: s() },
+            TyrosineError::InvalidLineageId { id: s() },
+            TyrosineError::LineageExists { id: s() },
             TyrosineError::UnsupportedFormat {
                 path: s(),
                 found: 0,
@@ -306,6 +327,8 @@ mod tests {
             TyrosineError::PositionOutOfRange { .. } => 12,
             TyrosineError::ProjectNotFound { .. } => 13,
             TyrosineError::InvalidProjectName { .. } => 14,
+            TyrosineError::InvalidLineageId { .. } => 15,
+            TyrosineError::LineageExists { .. } => 16,
         }
     }
 
@@ -403,6 +426,14 @@ mod tests {
             (
                 TyrosineError::InvalidProjectName { name: "a".into() },
                 "`a` is not a valid project name (use 1 to 64 letters, digits, - or _)",
+            ),
+            (
+                TyrosineError::InvalidLineageId { id: "a b".into() },
+                "`a b` is not a valid lineage ID (use 1 to 64 letters, digits, - or _)",
+            ),
+            (
+                TyrosineError::LineageExists { id: "a".into() },
+                "lineage a already exists",
             ),
             (
                 TyrosineError::LineageNotFound { id: "a".into() },

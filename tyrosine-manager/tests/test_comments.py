@@ -36,6 +36,19 @@ class CommentsTest(unittest.TestCase):
                          {"000001": ("two lines", ""), "000010": entries["000010"]})
         self.assertEqual([p.name for p in self.project.iterdir()], [comments.NAME])
 
+    def test_named_lineages(self):
+        folder = self.project / "lineages" / "walker"
+        folder.mkdir(parents=True)
+        self.file.write_text("000001: first\nGoal: walk\nwalker: fast\n", encoding="utf-8")
+        self.assertEqual(comments.read(self.project),
+                         {"000001": ("first", "Goal: walk"), "walker": ("fast", "")})
+        comments.write(self.project, "walker", "faster", "Goal: run")
+        comments.write(self.project, "walker", "fastest", "Goal: run")
+        self.assertEqual(comments.read(self.project)["walker"], ("fastest", "Goal: run"))
+        folder.rmdir()  # a deleted lineage: the manager removes its comment afterwards
+        comments.write(self.project, "walker")
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "000001: first\nGoal: walk\n")
+
     def test_what_people_wrote_stays(self):
         text = ("My walkers\n\n# good ones\n000003:third\n\ttabs\nnot indented\n\n"
                 "# bad ones\n000001: first\n  note\n\n000002: second\n")

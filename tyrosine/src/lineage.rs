@@ -24,7 +24,8 @@
 //! submitted fitness. Evolution is deterministic, so evolving it again always gives the
 //! same next generation.
 //!
-//! - `create`: claim an ID (create its folder), take the lock, write `lineage.msgpack`.
+//! - `create`: take the lock (which creates the folder), check that the ID is free, delete
+//!   generations left over from a crash, write `lineage.msgpack`.
 //!   That is the commit; the current generation is generation 0, made from the seed.
 //! - `evolve`: compute the next generation in memory, then write generation file `k`.
 //!   That is the commit; only then does the `Lineage` move on to `k + 1`.
@@ -36,7 +37,7 @@
 //!   start from. Generation 0 is then made from those and the seed.
 //! - `delete`: take the lock, then delete `lineage.msgpack`. That is the commit: without it
 //!   the folder is not a lineage. Then delete the rest of the folder.
-//! - `fork_from(n)`: claim an ID, take its lock, copy generation files `0..=n`, then
+//! - `fork_from(id, n)`: claim the ID like `create`, copy generation files `0..=n`, then
 //!   write `lineage.msgpack`. Until that last write the folder is not a lineage, and
 //!   listings skip it. `fork_from_with` can change the settings: generation `n` is then
 //!   evolved with the new ones, after its networks got any new inputs and outputs. The file
@@ -63,7 +64,8 @@ use crate::project::TempDir;
 use crate::storage::{LockGuard, Storage};
 use crate::views::{EarlierConfig, Founder, LineageSummary};
 
-/// Identifies a lineage in its project: `000001`, `000002`, …
+/// Identifies a lineage in its project, such as `walker`: 1 to 64 ASCII letters, digits, `-` or
+/// `_`.
 pub type LineageId = String;
 
 /// Where a forked lineage came from.
@@ -142,7 +144,7 @@ macro_rules! read_methods {
         /// [`GenerationNotFound`](TyrosineError::GenerationNotFound) unless
         /// `n < num_evaluated()`.
         pub fn config_at(&self, n: u64) -> Result<&LineageConfig, TyrosineError> {
-            if n >= self.num_evaluated()? {
+            if n >= self.count_evaluated()? {
                 return Err(self.core.generation_not_found(n));
             }
             Ok(self.core.config_at(n))
@@ -173,17 +175,37 @@ macro_rules! read_methods {
 
         /// The lineage as [`Project::lineages`](crate::Project::lineages) lists it.
         pub fn summary(&self) -> Result<LineageSummary, TyrosineError> {
-            self.core.summary(self.num_evaluated()?)
+            self.core.summary(self.count_evaluated()?)
         }
 
         /// An evaluated generation, read from disk, with its fitness and summary.
         /// [`GenerationNotFound`](TyrosineError::GenerationNotFound) unless
         /// `n < num_evaluated()`.
         pub fn generation(&self, n: u64) -> Result<Generation, TyrosineError> {
-            if n >= self.num_evaluated()? {
+            if n >= self.count_evaluated()? {
                 return Err(self.core.generation_not_found(n));
             }
             self.core.generation(n)
+        }
+
+        /// The newest evaluated generation, read from disk like
+        /// [`generation`](Self::generation), or `None` if there is none yet. For example, to
+        /// let every network play against the last champion:
+        ///
+        /// ```
+        /// # use tyrosine::{LineageConfig, Network, Project};
+        /// # let mut lineage = Project::temporary()?.create_lineage("walker", LineageConfig::new(2, 1))?;
+        /// # assert!(lineage.latest()?.is_none());
+        /// # let summary = lineage.evolve(&[0.0; 150])?;
+        /// let champion: Option<Network> = lineage
+        ///     .latest()?
+        ///     .and_then(|generation| generation.best().map(|best| best.network().clone()));
+        /// # assert_eq!(champion, Some(summary.best));
+        /// # Ok::<(), tyrosine::TyrosineError>(())
+        /// ```
+        pub fn latest(&self) -> Result<Option<Generation>, TyrosineError> {
+            let newest = self.count_evaluated()?.checked_sub(1);
+            newest.map(|n| self.core.generation(n)).transpose()
         }
 
         /// The ancestors of the individual `id`, through every evaluated generation:
@@ -191,7 +213,7 @@ macro_rules! read_methods {
         /// [`IndividualNotFound`](TyrosineError::IndividualNotFound) unless `id` is in
         /// an evaluated generation.
         pub fn ancestry(&self, id: IndividualId) -> Result<Ancestry, TyrosineError> {
-            self.core.ancestry(self.num_evaluated()?, id, None)
+            self.core.ancestry(self.count_evaluated()?, id, None)
         }
 
         /// Like [`ancestry`](Self::ancestry), but only the ancestors alive in the
@@ -205,23 +227,24 @@ macro_rules! read_methods {
             generations_back: u64,
         ) -> Result<Ancestry, TyrosineError> {
             self.core
-                .ancestry(self.num_evaluated()?, id, Some(generations_back))
+                .ancestry(self.count_evaluated()?, id, Some(generations_back))
         }
 
         /// Every evaluated individual descending from `id`, in order of first
         /// appearance.
         pub fn descendants(&self, id: IndividualId) -> Result<Vec<IndividualId>, TyrosineError> {
-            self.core.descendants(self.num_evaluated()?, id)
+            self.core.descendants(self.count_evaluated()?, id)
         }
 
-        /// A new lineage, opened for evolving, whose history is a copy of generations
+        /// A new lineage called `id`, opened for evolving, whose history is a copy of generations
         /// `0..=n` of this one; its current generation is `n + 1`. Submitting the same
         /// fitness as this lineage did reproduces it exactly; different fitness gives a
         /// new, equally deterministic branch. This lineage is not changed.
         /// [`GenerationNotFound`](TyrosineError::GenerationNotFound) unless
-        /// `n < num_evaluated()`.
-        pub fn fork_from(&self, n: u64) -> Result<Lineage, TyrosineError> {
-            self.fork_from_with(n, |_| ())
+        /// `n < num_evaluated()`. The ID is as for
+        /// [`create_lineage`](crate::Project::create_lineage).
+        pub fn fork_from(&self, id: impl AsRef<str>, n: u64) -> Result<Lineage, TyrosineError> {
+            self.fork_from_with(id, n, |_| ())
         }
 
         /// Like [`fork_from`](Self::fork_from), with different settings from there on:
@@ -230,9 +253,9 @@ macro_rules! read_methods {
         ///
         /// ```
         /// # use tyrosine::{LineageConfig, Project};
-        /// # let mut lineage = Project::temporary()?.create_lineage(LineageConfig::new(2, 1))?;
+        /// # let mut lineage = Project::temporary()?.create_lineage("walker", LineageConfig::new(2, 1))?;
         /// # lineage.evolve(&[0.0; 150])?;
-        /// let fork = lineage.fork_from_with(0, |config| {
+        /// let fork = lineage.fork_from_with("fork", 0, |config| {
         ///     config.set_species_stagnation_limit(None);
         ///     config.set_add_node_rate(0.1);
         /// })?;
@@ -253,6 +276,7 @@ macro_rules! read_methods {
         /// [`InvalidConfig`](TyrosineError::InvalidConfig).
         pub fn fork_from_with(
             &self,
+            id: impl AsRef<str>,
             n: u64,
             change: impl FnOnce(&mut LineageConfig),
         ) -> Result<Lineage, TyrosineError> {
@@ -260,7 +284,7 @@ macro_rules! read_methods {
             let mut config = current.clone();
             change(&mut config);
             current.validate_fork(&config)?;
-            self.core.fork_from(n, config)
+            self.core.fork_from(id.as_ref(), n, config)
         }
     };
 }
@@ -269,10 +293,14 @@ impl Lineage {
     read_methods!();
 
     /// The number of evaluated generations, which is also the current generation's
-    /// number. Never fails on a `Lineage`; it returns a `Result` to match
-    /// [`LineageHistory::num_evaluated`].
-    pub fn num_evaluated(&self) -> Result<u64, TyrosineError> {
-        Ok(self.current.number())
+    /// number.
+    pub fn num_evaluated(&self) -> u64 {
+        self.current.number()
+    }
+
+    /// For `read_methods`: what `LineageHistory` has to read from disk.
+    fn count_evaluated(&self) -> Result<u64, TyrosineError> {
+        Ok(self.num_evaluated())
     }
 
     /// The generation being evaluated. Its [`number`](Generation::number) is
@@ -389,7 +417,7 @@ impl Lineage {
     ///     [([0.0, 0.0], 0.0), ([0.0, 1.0], 1.0), ([1.0, 0.0], 1.0), ([1.0, 1.0], 0.0)];
     ///
     /// let project = Project::temporary().unwrap();
-    /// let mut lineage = project.create_lineage(LineageConfig::new(2, 1).seed(1)).unwrap();
+    /// let mut lineage = project.create_lineage("walker", LineageConfig::new(2, 1).seed(1)).unwrap();
     /// for _ in 0..10 {
     ///     let summary = lineage
     ///         .evolve_with(|network| {
@@ -402,7 +430,7 @@ impl Lineage {
     ///         .unwrap();
     ///     println!("generation {}: best {:.3}", summary.generation, summary.best_fitness);
     /// }
-    /// assert_eq!(lineage.num_evaluated().unwrap(), 10);
+    /// assert_eq!(lineage.num_evaluated(), 10);
     /// ```
     ///
     /// When networks cannot be scored one at a time (they compete with each other, or a
@@ -428,7 +456,7 @@ impl Lineage {
     /// use tyrosine::{LineageConfig, Project};
     ///
     /// let project = Project::temporary().unwrap();
-    /// let mut lineage = project.create_lineage(LineageConfig::new(2, 1)).unwrap();
+    /// let mut lineage = project.create_lineage("walker", LineageConfig::new(2, 1)).unwrap();
     /// lineage
     ///     .evolve_with_parallel(|network| network.activate(&[1.0, 0.0])[0])
     ///     .unwrap();
@@ -449,15 +477,15 @@ impl Lineage {
     /// Create a lineage: claim an ID, take the lock, write `lineage.msgpack`.
     pub(crate) fn create_in(
         storage: Arc<dyn Storage>,
+        id: &str,
         config: LineageConfig,
         temp: Option<Arc<TempDir>>,
     ) -> Result<Lineage, TyrosineError> {
         let population = new_population(&config, &[])?; // checks everything first
-        let id = claim_id(storage.as_ref())?;
-        let lock = lock_lineage(storage.as_ref(), &id)?;
+        let lock = claim(storage.as_ref(), id)?;
         let core = Core {
             storage,
-            id,
+            id: id.to_owned(),
             config,
             earlier_configs: Vec::new(),
             forked_from: None,
@@ -505,6 +533,11 @@ impl LineageHistory {
     /// while the lineage is evolved elsewhere, and never shrinks.
     pub fn num_evaluated(&self) -> Result<u64, TyrosineError> {
         Ok(self.core.newest_generation()?.map_or(0, |g| g + 1))
+    }
+
+    /// For `read_methods`.
+    fn count_evaluated(&self) -> Result<u64, TyrosineError> {
+        self.num_evaluated()
     }
 
     pub(crate) fn open_in(
@@ -747,7 +780,7 @@ impl Core {
     }
 
     /// Fork after generation `n`, which must exist, and evolve it with `config`.
-    fn fork_from(&self, n: u64, config: LineageConfig) -> Result<Lineage, TyrosineError> {
+    fn fork_from(&self, id: &str, n: u64, config: LineageConfig) -> Result<Lineage, TyrosineError> {
         let mut earlier_configs = self.earlier_configs.clone();
         earlier_configs.retain(|e| e.before < n);
         let made_with = self.config_before(n);
@@ -774,8 +807,8 @@ impl Core {
         // are damaged, nothing is written.
         let population = core.population_after(Some(n))?;
 
-        core.id = claim_id(self.storage.as_ref())?;
-        let lock = lock_lineage(self.storage.as_ref(), &core.id)?;
+        let lock = claim(self.storage.as_ref(), id)?;
+        core.id = id.to_owned();
         for g in 0..=n {
             let from = self.generation_path(g);
             let to = core.generation_path(g);
@@ -850,27 +883,37 @@ fn lock_lineage(storage: &dyn Storage, id: &str) -> Result<LockGuard, TyrosineEr
     }
 }
 
-/// Claim the next free lineage ID by creating its folder.
-fn claim_id(storage: &dyn Storage) -> Result<LineageId, TyrosineError> {
-    let existing = storage
-        .list("lineages")
-        .map_err(|e| io_error("lineages", e))?;
-    let no_id_left = || TyrosineError::Persistence {
-        path: "lineages".into(),
-        message: "no lineage ID left: a folder is named with the largest possible number".into(),
-    };
-    let mut number = match existing.iter().filter_map(|n| n.parse::<u64>().ok()).max() {
-        None => 1,
-        Some(m) => m.checked_add(1).ok_or_else(no_id_left)?,
-    };
-    loop {
-        let id = format!("{number:06}");
-        let dir = format!("lineages/{id}");
-        if storage.create_dir(&dir).map_err(|e| io_error(&dir, e))? {
-            return Ok(id);
+/// Whether there is a lineage with this ID, readable or not.
+pub(crate) fn lineage_exists(storage: &dyn Storage, id: &str) -> Result<bool, TyrosineError> {
+    let path = format!("lineages/{id}/lineage.msgpack");
+    let file = is_plain_name(id).then(|| storage.read(&path));
+    let file = file.transpose().map_err(|e| io_error(&path, e))?;
+    Ok(file.flatten().is_some())
+}
+
+/// Lock the folder of a new lineage with this ID, and make sure that nothing is in it.
+///
+/// (Only a program that is deleting a lineage with the same ID at this very moment could still
+/// remove files of the new one.)
+fn claim(storage: &dyn Storage, id: &str) -> Result<LockGuard, TyrosineError> {
+    let must_be_free = || {
+        if lineage_exists(storage, id)? {
+            return Err(TyrosineError::LineageExists { id: id.to_owned() });
         }
-        number = number.checked_add(1).ok_or_else(no_id_left)?;
+        Ok(())
+    };
+    if !is_plain_name(id) {
+        return Err(TyrosineError::InvalidLineageId { id: id.to_owned() });
     }
+    must_be_free()?;
+    let lock = lock_lineage(storage, id)?;
+    must_be_free()?; // someone else may have created it before we had the lock
+    // A crash while forking or deleting leaves generations without a `lineage.msgpack`.
+    let generations = format!("lineages/{id}/generations");
+    storage
+        .remove_dir_all(&generations)
+        .map_err(|e| io_error(&generations, e))?;
+    Ok(lock)
 }
 
 /// Generation 0: made from the founders if there are any, otherwise random.
@@ -1003,8 +1046,10 @@ mod tests {
     /// A lineage evolved `generations` times; returns its storage.
     fn evolved_lineage(generations: u64) -> Arc<MemStorage> {
         let storage = Arc::new(MemStorage::new());
-        let mut lineage = project(&storage).create_lineage(config()).unwrap();
-        while lineage.num_evaluated().unwrap() < generations {
+        let mut lineage = project(&storage)
+            .create_lineage("000001", config())
+            .unwrap();
+        while lineage.num_evaluated() < generations {
             step(&mut lineage).unwrap();
         }
         storage
@@ -1013,7 +1058,9 @@ mod tests {
     #[test]
     fn reopening_continues_exactly_where_it_left_off() {
         let storage = Arc::new(MemStorage::new());
-        let mut lineage = project(&storage).create_lineage(config()).unwrap();
+        let mut lineage = project(&storage)
+            .create_lineage("000001", config())
+            .unwrap();
         assert_eq!(lineage.id(), "000001");
         assert_eq!(state(&lineage), reference(0));
         for _ in 0..4 {
@@ -1022,7 +1069,7 @@ mod tests {
         let before = state(&lineage);
         drop(lineage);
         let mut lineage = project(&storage).lineage("000001").unwrap();
-        assert_eq!(lineage.num_evaluated().unwrap(), 4);
+        assert_eq!(lineage.num_evaluated(), 4);
         assert_eq!(state(&lineage), before);
         assert_eq!(before, reference(4));
         step(&mut lineage).unwrap();
@@ -1032,7 +1079,9 @@ mod tests {
         files.retain(|f| f != "lineage.lock");
         assert_eq!(files, ["generations", "lineage.msgpack"]);
         // A second lineage gets the next ID.
-        let second = project(&storage).create_lineage(config()).unwrap();
+        let second = project(&storage)
+            .create_lineage("000002", config())
+            .unwrap();
         assert_eq!(second.id(), "000002");
     }
 
@@ -1065,7 +1114,9 @@ mod tests {
             Some(summary.best_fitness)
         );
         // evolve_with gives the same as evolve.
-        let mut other = project(&storage).create_lineage(config()).unwrap();
+        let mut other = project(&storage)
+            .create_lineage("000002", config())
+            .unwrap();
         let with = other
             .evolve_with(|n| n.activate(&[1.0, -0.5])[0] * 8.0 - 3.0)
             .unwrap();
@@ -1078,7 +1129,7 @@ mod tests {
         let mut c = config();
         c.interspecies_mating_rate = 0.0;
         let storage = Arc::new(MemStorage::new());
-        let mut lineage = project(&storage).create_lineage(c).unwrap();
+        let mut lineage = project(&storage).create_lineage("000001", c).unwrap();
         for _ in 0..30 {
             step(&mut lineage).unwrap();
         }
@@ -1140,7 +1191,7 @@ mod tests {
         let storage = evolved_lineage(4);
         let source = project(&storage).inspect_lineage("000001").unwrap();
 
-        let mut fork = source.fork_from(1).unwrap();
+        let mut fork = source.fork_from("000002", 1).unwrap();
         assert_eq!(fork.id(), "000002");
         assert_eq!(
             fork.forked_from(),
@@ -1150,7 +1201,7 @@ mod tests {
             })
         );
         // Generations 0 and 1 are history, 2 is current.
-        assert_eq!(fork.num_evaluated().unwrap(), 2);
+        assert_eq!(fork.num_evaluated(), 2);
         assert_eq!(state(&fork), reference(2));
         for g in 0..2 {
             let name = persist::generation_file_name(g);
@@ -1169,7 +1220,7 @@ mod tests {
         assert_eq!(state(&fork), reference(3));
 
         // Different fitness branches off.
-        let mut branch = source.fork_from(1).unwrap();
+        let mut branch = source.fork_from("000003", 1).unwrap();
         let reversed: Vec<f64> = fitness(branch.current()).iter().map(|x| -x).collect();
         branch.evolve(&reversed).unwrap();
         assert_ne!(state(&branch), reference(3));
@@ -1201,7 +1252,7 @@ mod tests {
 
         // The new settings count from the offspring of generation 2, also after reopening.
         let mut fork = source
-            .fork_from_with(2, |c| {
+            .fork_from_with("000002", 2, |c| {
                 c.set_target_species(Some(3));
                 c.set_species_compatibility_threshold(1.0);
             })
@@ -1226,22 +1277,30 @@ mod tests {
         // Forks of the fork have the settings of the generation they start from.
         let history = project(&storage).inspect_lineage("000002").unwrap();
         assert_eq!(offspring(&history, 1), offspring(&source, 1));
-        assert_eq!(state(&history.fork_from(1).unwrap()), reference(2));
-        assert_eq!(state(&history.fork_from(2).unwrap()), before);
-        assert_eq!(state(&history.fork_from(4).unwrap()), state(&fork));
+        assert_eq!(
+            state(&history.fork_from("000003", 1).unwrap()),
+            reference(2)
+        );
+        assert_eq!(state(&history.fork_from("000004", 2).unwrap()), before);
+        assert_eq!(
+            state(&history.fork_from("000005", 4).unwrap()),
+            state(&fork)
+        );
 
         // A moved threshold continues, unless its setting changes.
         let moved = history
-            .fork_from_with(3, |c| c.set_add_node_rate(0.5))
+            .fork_from_with("000006", 3, |c| c.set_add_node_rate(0.5))
             .unwrap();
         assert_eq!(moved.summary().unwrap().earlier_configs.len(), 2);
         let restarted = history
-            .fork_from_with(3, |c| c.set_species_compatibility_threshold(50.0))
+            .fork_from_with("000007", 3, |c| c.set_species_compatibility_threshold(50.0))
             .unwrap();
         assert_eq!(restarted.current().info().species.len(), 1);
 
         // Changing back where they changed leaves no trace.
-        let back = history.fork_from_with(2, |c| *c = old.clone()).unwrap();
+        let back = history
+            .fork_from_with("000008", 2, |c| *c = old.clone())
+            .unwrap();
         assert_eq!(state(&back), reference(3));
         assert!(back.summary().unwrap().earlier_configs.is_empty());
     }
@@ -1250,7 +1309,7 @@ mod tests {
     fn a_fork_can_grow_or_shrink() {
         let storage = Arc::new(MemStorage::new());
         let growing = config().add_node_rate(0.5).add_connection_rate(0.5);
-        let mut source = project(&storage).create_lineage(growing).unwrap();
+        let mut source = project(&storage).create_lineage("000001", growing).unwrap();
         for _ in 0..6 {
             step(&mut source).unwrap();
         }
@@ -1258,7 +1317,7 @@ mod tests {
         for (size, more_inputs, more_outputs) in [(90, 0, 0), (7, 2, 0), (40, 0, 3), (55, 3, 2)] {
             // Without mutation, so that the children's outputs can be compared.
             let mut fork = source
-                .fork_from_with(5, |c| {
+                .fork_from_with(format!("size-{size}"), 5, |c| {
                     c.set_population_size(size);
                     c.set_num_inputs(2 + more_inputs);
                     c.set_num_outputs(1 + more_outputs);
@@ -1299,7 +1358,7 @@ mod tests {
             let id = fork.id().clone();
             step(&mut fork).unwrap();
             let mut fork = fork
-                .fork_from_with(6, |c| {
+                .fork_from_with(format!("again-{size}"), 6, |c| {
                     c.set_add_connection_rate(1.0);
                     c.set_add_node_rate(0.5);
                 })
@@ -1323,9 +1382,12 @@ mod tests {
             let back = project(&storage)
                 .inspect_lineage(&id)
                 .unwrap()
-                .fork_from(4)
+                .fork_from(format!("back-{size}"), 4)
                 .unwrap();
-            assert_eq!(state(&back), state(&source.fork_from(4).unwrap()));
+            assert_eq!(
+                state(&back),
+                state(&source.fork_from(format!("same-{size}"), 4).unwrap())
+            );
         }
     }
 
@@ -1343,7 +1405,7 @@ mod tests {
         ];
         for change in changes {
             assert!(matches!(
-                source.fork_from_with(1, change),
+                source.fork_from_with("000001", 1, change),
                 Err(TyrosineError::InvalidConfig(_))
             ));
         }
@@ -1356,11 +1418,11 @@ mod tests {
         let source = project(&storage).lineage("000001").unwrap();
         // Generation 2 is current, not evaluated, so it cannot be forked yet.
         assert!(matches!(
-            source.fork_from(2),
+            source.fork_from("000001", 2),
             Err(TyrosineError::GenerationNotFound { generation: 2, .. })
         ));
         // Forking an open lineage is fine: the source is only read.
-        let fork = source.fork_from(0).unwrap();
+        let fork = source.fork_from("000002", 0).unwrap();
         assert_eq!(state(&fork), reference(1));
     }
 
@@ -1397,7 +1459,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let open = |storage: DirStorage| Project::with_storage(Arc::new(storage));
         let lineage = open(DirStorage::new(root.clone()))
-            .create_lineage(config())
+            .create_lineage("000001", config())
             .unwrap();
         // A second handle on the same folder is refused, as a second process would be.
         assert!(matches!(
@@ -1436,7 +1498,7 @@ mod tests {
             lineage.evolve(&f),
             Err(TyrosineError::NonFiniteFitness { position: 3, .. })
         ));
-        assert_eq!(lineage.num_evaluated().unwrap(), 1);
+        assert_eq!(lineage.num_evaluated(), 1);
         assert_eq!(lineage.core.newest_generation().unwrap(), Some(0));
     }
 
@@ -1448,7 +1510,7 @@ mod tests {
             let result = project(&storage)
                 .inspect_lineage("000001")
                 .unwrap()
-                .fork_from(1);
+                .fork_from("000002", 1);
             if !storage.crashed() {
                 result.unwrap();
                 break;
@@ -1485,17 +1547,89 @@ mod tests {
                 Err(TyrosineError::LineageNotFound { .. }) => {
                     assert!(p.lineages().unwrap().is_empty());
                     // What is left of the folder is never mistaken for a new lineage.
-                    let new = p.create_lineage(config()).unwrap();
+                    let new = p.create_lineage("000001", config()).unwrap();
                     assert_eq!(state(&new), reference(0));
-                    assert_eq!(new.num_evaluated().unwrap(), 0);
+                    assert_eq!(new.num_evaluated(), 0);
                 }
                 Err(e) => panic!("crash after {budget} operations: {e}"),
             }
             if !crashed {
-                assert!(after.list("lineages/000002").unwrap().is_empty());
                 break;
             }
         }
+    }
+
+    #[test]
+    fn crash_during_fork_leaves_the_id_usable() {
+        for budget in 0.. {
+            let storage = evolved_lineage(3);
+            storage.crash_after(budget);
+            let _ = project(&storage)
+                .inspect_lineage("000001")
+                .unwrap()
+                .fork_from("fork", 2);
+            let crashed = storage.crashed();
+            let p = project(&Arc::new(storage.restarted()));
+            if !p.lineage_exists("fork") {
+                // The generations that were copied already are not taken for its own.
+                let new = p.create_lineage("fork", config()).unwrap();
+                assert_eq!(new.num_evaluated(), 0);
+                assert_eq!(state(&new), reference(0));
+            }
+            if !crashed {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn ids_are_chosen_and_unique() {
+        let storage = Arc::new(MemStorage::new());
+        let p = project(&storage);
+        for id in ["", "a/b", "..", "a b", &"x".repeat(65)] {
+            assert!(!p.lineage_exists(id));
+            assert!(
+                matches!(
+                    p.create_lineage(id, config()),
+                    Err(TyrosineError::InvalidLineageId { .. })
+                ),
+                "{id:?}"
+            );
+        }
+        assert!(
+            p.create_lineage("bad", config().population_size(0))
+                .is_err()
+        );
+        assert!(storage.list("lineages").unwrap().is_empty());
+
+        assert!(!p.lineage_exists("walker"));
+        let mut walker = p.create_lineage("walker", config()).unwrap();
+        assert!(p.lineage_exists("walker"));
+        assert_eq!(walker.id(), "walker");
+        step(&mut walker).unwrap();
+        let before = state(&walker);
+        // Whether it is open or not, a new one never replaces it.
+        let exists = |r: Result<Lineage, TyrosineError>| {
+            assert!(matches!(r, Err(TyrosineError::LineageExists { .. })));
+        };
+        exists(p.create_lineage("walker", config()));
+        exists(walker.fork_from("walker", 0));
+        drop(walker);
+        exists(p.create_lineage("walker", config()));
+        let walker = p.lineage("walker").unwrap();
+        assert_eq!(state(&walker), before);
+        let fork = walker.fork_from("walker-b", 0).unwrap();
+        assert_eq!(fork.id(), "walker-b");
+        assert_eq!(fork.forked_from().unwrap().lineage, "walker");
+        assert_eq!(state(&fork), before);
+
+        // A damaged one is there too.
+        drop(walker);
+        storage
+            .write_atomic("lineages/walker/lineage.msgpack", b"garbage")
+            .unwrap();
+        assert!(p.lineage_exists("walker"));
+        exists(p.create_lineage("walker", config()));
     }
 
     #[test]
@@ -1520,7 +1654,7 @@ mod tests {
             p.lineage("../000001"),
             Err(TyrosineError::LineageNotFound { .. })
         ));
-        let mut lineage = p.create_lineage(config()).unwrap();
+        let mut lineage = p.create_lineage("000001", config()).unwrap();
         step(&mut lineage).unwrap();
         drop(lineage);
         storage
@@ -1559,9 +1693,9 @@ mod tests {
         fn session(storage: &Arc<MemStorage>) -> Result<(), TyrosineError> {
             let mut lineage = match existing(storage) {
                 Some(id) => project(storage).lineage(id)?,
-                None => project(storage).create_lineage(config())?,
+                None => project(storage).create_lineage("000001", config())?,
             };
-            while lineage.num_evaluated()? < TARGET {
+            while lineage.num_evaluated() < TARGET {
                 step(&mut lineage)?;
             }
             Ok(())
@@ -1598,7 +1732,7 @@ mod tests {
     #[test]
     fn works_on_a_real_directory() {
         let project = Project::temporary().unwrap();
-        let mut lineage = project.create_lineage(config()).unwrap();
+        let mut lineage = project.create_lineage("000001", config()).unwrap();
         for _ in 0..3 {
             step(&mut lineage).unwrap();
         }
@@ -1669,7 +1803,7 @@ mod tests {
     #[test]
     fn a_history_sees_the_lineage_grow_from_another_thread() {
         let project = Project::temporary().unwrap();
-        let mut lineage = project.create_lineage(config()).unwrap();
+        let mut lineage = project.create_lineage("000001", config()).unwrap();
         let history = project.inspect_lineage(lineage.id()).unwrap();
         assert_eq!(history.num_evaluated().unwrap(), 0);
         std::thread::scope(|scope| {

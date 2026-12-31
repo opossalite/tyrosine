@@ -40,19 +40,27 @@ def _label(text):
 
 
 class _SettingsDialog(QDialog):
-    """Asks for settings. `submit` uses them; if it raises Problem, the dialog shows why and
+    """Asks for the ID of a new lineage and its settings. `submit` uses them; if it raises Problem, the dialog shows why and
     stays open."""
 
     def __init__(self, parent, title, action):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(620, 640)
+        self.lineage_id = QLineEdit()
+        self.lineage_id.setPlaceholderText("What to call the new lineage, such as walker")
         self.problem = _label("")
         self.problem.hide()
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.buttons.addButton(action, QDialogButtonBox.ButtonRole.AcceptRole)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
+
+    def id_row(self):
+        row = QHBoxLayout()
+        row.addWidget(QLabel("ID"))
+        row.addWidget(self.lineage_id, 1)
+        return row
 
     def accept(self):
         try:
@@ -68,7 +76,7 @@ class _SettingsDialog(QDialog):
 
 
 class NewLineageDialog(_SettingsDialog):
-    """Also asks for a project. `create(project or new name, config)` does the work."""
+    """Also asks for a project. `create(project or new name, ID, config)` does the work."""
 
     def __init__(self, parent, projects, selected, config, create, intro="", minimum=None,
                  per_pick=0):
@@ -104,6 +112,7 @@ class NewLineageDialog(_SettingsDialog):
         row.addWidget(QLabel("Project"))
         row.addWidget(self.project, 1)
         layout.addLayout(row)
+        layout.addLayout(self.id_row())
         layout.addWidget(self.form, 1)
         layout.addWidget(self.advice)
         layout.addWidget(self.problem)
@@ -118,7 +127,7 @@ class NewLineageDialog(_SettingsDialog):
         if index < 0 and not files.is_name(text):
             raise ValueError("Choose a project, or type a name for a new one: 1 to 64 letters, "
                              "digits, - or _.")
-        self._create(project, self.form.config())
+        self._create(project, self.lineage_id.text().strip(), self.form.config())
 
     def load(self, path):
         try:
@@ -155,7 +164,7 @@ class NewLineageDialog(_SettingsDialog):
 
 
 class ForkDialog(_SettingsDialog):
-    """`fork(config)` does the work."""
+    """`fork(ID, config)` does the work."""
 
     def __init__(self, parent, lineage_id, generation, config, fork):
         super().__init__(parent, f"Fork {lineage_id}", "Fork")
@@ -167,12 +176,13 @@ class ForkDialog(_SettingsDialog):
             f"Create a new lineage that continues after generation {generation} of {lineage_id}. "
             "You can change how it evolves from there on. New inputs and outputs come after the "
             "existing ones, and evolution connects them over time."))
+        layout.addLayout(self.id_row())
         layout.addWidget(self.form, 1)
         layout.addWidget(self.problem)
         layout.addWidget(self.buttons)
 
     def submit(self):
-        self._fork(self.form.config())
+        self._fork(self.lineage_id.text().strip(), self.form.config())
 
 
 class LabelDialog(QDialog):

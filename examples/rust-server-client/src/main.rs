@@ -29,6 +29,8 @@ use tyrosine_server::socket;
 const POPULATION: usize = 150;
 /// The project (a named folder of lineages on the server) this example keeps its lineages in.
 const PROJECT: &str = "xor-example";
+/// The lineage to evolve, created the first time.
+const LINEAGE: &str = "xor";
 const XOR: [([f64; 2], f64); 4] = [
     ([0.0, 0.0], 0.0),
     ([0.0, 1.0], 1.0),
@@ -117,17 +119,23 @@ impl<S: Read + Write> Client<S> {
 }
 
 fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError> {
-    let config = LineageConfig::new(2, 1).population_size(POPULATION).seed(1);
     // Lineages live in projects; the server creates ours with its first lineage.
-    let Reply::LineageId(id) = client.call(Op::CreateLineage {
-        project: PROJECT.into(),
-        config,
-    })?
-    else {
-        unreachable!("CreateLineage answers with LineageId")
-    };
-    // The ID is how this lineage is continued later: `Op::OpenLineage { project, lineage }`.
-    println!("created lineage {id} in project {PROJECT}");
+    let (project, lineage) = (PROJECT.to_owned(), LINEAGE.to_owned());
+    let exists = client.call(Op::LineageExists {
+        project: project.clone(),
+        lineage: lineage.clone(),
+    })?;
+    if exists == Reply::Exists(true) {
+        println!("continuing lineage {LINEAGE} in project {PROJECT}");
+        client.call(Op::OpenLineage { project, lineage })?;
+    } else {
+        println!("creating lineage {LINEAGE} in project {PROJECT}");
+        client.call(Op::CreateLineage {
+            project,
+            lineage,
+            config: LineageConfig::new(2, 1).population_size(POPULATION).seed(1),
+        })?;
+    }
 
     for _ in 0..300 {
         let mut error = vec![0.0; POPULATION];
@@ -155,7 +163,7 @@ fn solve_xor(client: &mut Client<impl Read + Write>) -> Result<bool, ClientError
                 summary.generation
             );
             client.call(Op::CloseLineage)?;
-            show_history(client, &id, summary.generation)?;
+            show_history(client, LINEAGE, summary.generation)?;
             return Ok(true);
         }
     }

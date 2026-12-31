@@ -80,7 +80,7 @@ fn a_lineage_made_by_the_manager() {
     drop(lineage);
     lineage = project.lineage("000001").unwrap();
     assert_eq!(genomes(lineage.current()), end);
-    let fork = lineage.fork_from(3).unwrap();
+    let fork = lineage.fork_from("fork", 3).unwrap();
     assert_eq!(fork.summary().unwrap().founders, founders);
     let id = fork.id().clone();
     drop(fork);
@@ -112,7 +112,9 @@ fn damaged_founders_are_errors() {
 #[test]
 fn dates_and_deleting() {
     let project = Project::temporary().unwrap();
-    let lineage = project.create_lineage(LineageConfig::new(2, 1)).unwrap();
+    let lineage = project
+        .create_lineage("000001", LineageConfig::new(2, 1))
+        .unwrap();
     let id = lineage.id().clone();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -136,7 +138,10 @@ fn dates_and_deleting() {
     }
     // The ID can be used again.
     let again = project
-        .create_lineage(LineageConfig::new(2, 1).initial_connectivity(InitialConnectivity::None))
+        .create_lineage(
+            &id,
+            LineageConfig::new(2, 1).initial_connectivity(InitialConnectivity::None),
+        )
         .unwrap();
     assert_eq!(again.id(), &id);
 }

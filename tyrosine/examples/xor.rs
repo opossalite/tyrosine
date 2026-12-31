@@ -48,7 +48,9 @@ fn main() {
     // A temporary project: deleted when the program ends. Use `Project::named("xor")`
     // to keep every generation.
     let project = Project::temporary().expect("a temporary folder");
-    let mut lineage = project.create_lineage(config).expect("valid configuration");
+    let mut lineage = project
+        .create_lineage("xor", config)
+        .expect("valid configuration");
 
     for _ in 0..300 {
         let (fitness, correct) = evaluate(&lineage);

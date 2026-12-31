@@ -3,10 +3,10 @@
 Evolves a network that computes XOR, using the `tyrosine` crate directly.
 
 ```sh
-cargo run --release -- new               # start a lineage with the settings in src/main.rs
-cargo run --release -- list              # list saved lineages
-cargo run --release -- resume 000001     # continue a saved lineage
-cargo run --release -- fork 000001 20    # a new lineage from generation 20 of 000001
+cargo run --release -- new walker              # start a lineage called "walker", with the settings in src/main.rs
+cargo run --release -- list                    # list saved lineages
+cargo run --release -- resume walker           # continue a saved lineage
+cargo run --release -- fork walker 20 walker-2 # "walker-2", from generation 20 of "walker"
 ```
 
 - Settings are in `config()` in [`src/main.rs`](src/main.rs). Every lineage keeps its own

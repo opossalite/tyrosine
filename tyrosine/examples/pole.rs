@@ -145,7 +145,9 @@ fn main() {
         .population_size(POPULATION)
         .seed(seed);
     let project = Project::temporary().expect("a temporary folder");
-    let mut lineage = project.create_lineage(config).expect("valid configuration");
+    let mut lineage = project
+        .create_lineage("pole", config)
+        .expect("valid configuration");
 
     for _ in 0..MAX_GENERATIONS {
         let steps = evaluate(&lineage, max_steps);

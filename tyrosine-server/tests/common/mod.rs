@@ -197,9 +197,7 @@ pub fn outputs(reply: Result<Reply, ErrorPayload>) -> (u64, Vec<f64>) {
     }
 }
 
-pub fn lineage_id(reply: Result<Reply, ErrorPayload>) -> String {
-    match reply {
-        Ok(Reply::LineageId(id)) => id,
-        other => panic!("expected a lineage ID, got {other:?}"),
-    }
+/// Check that a request that answers with nothing succeeded.
+pub fn done(reply: Result<Reply, ErrorPayload>) {
+    assert_eq!(reply, Ok(Reply::Done));
 }

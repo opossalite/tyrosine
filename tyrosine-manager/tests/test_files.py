@@ -32,31 +32,32 @@ class AgainstTheServer(unittest.TestCase):
         cls.addClassCleanup(cls.client.close)
 
         p = cls.client.project("main")
-        xor(p.create_lineage(2, 1, seed=1), 30)
+        xor(p.create_lineage("000001", 2, 1, seed=1), 30)
         # Uneven values, so any difference in the order of additions shows.
-        score_randomly(p.create_lineage(3, 2, population_size=97, seed=2**64 - 1,
+        score_randomly(p.create_lineage("000002", 3, 2, population_size=97, seed=2**64 - 1,
                                         target_species=8),
                        25, 1, lambda r: r.uniform(-1e3, 1e-3))
         # Few distinct values: many ties, and both zeros.
-        score_randomly(p.create_lineage(2, 2, population_size=50, seed=3,
+        score_randomly(p.create_lineage("000003", 2, 2, population_size=50, seed=3,
                                         species_compatibility_threshold=1.0),
                        25, 2, lambda r: r.choice([-0.0, 0.0, 0.1, 0.3]))
         # Stagnation of species, then of the population.
         stagnating = {"species_compatibility_threshold": 0.8, "species_stagnation_limit": 2}
-        score_randomly(p.create_lineage(2, 1, population_size=80, seed=4, **stagnating),
+        score_randomly(p.create_lineage("000004", 2, 1, population_size=80, seed=4, **stagnating),
                        25, 3, lambda r: r.random())
-        score_randomly(p.create_lineage(2, 1, population_size=80, seed=5,
+        score_randomly(p.create_lineage("000005", 2, 1, population_size=80, seed=5,
                                         species_compatibility_threshold=0.8, species_stagnation_limit=None,
                                         population_stagnation_limit=3),
                        25, 4, lambda r: r.random())
-        score_randomly(p.create_lineage(1, 1, population_size=1, seed=6), 3, 5, lambda r: r.random())
-        score_randomly(p.inspect_lineage("000002").fork_from(9), 3, 6, lambda r: r.random())
-        p.create_lineage(4, 3, population_size=10).close()  # nothing evaluated yet
+        score_randomly(p.create_lineage("000006", 1, 1, population_size=1, seed=6), 3, 5, lambda r: r.random())
+        score_randomly(p.inspect_lineage("000002").fork_from("000007", 9), 3, 6, lambda r: r.random())
+        p.create_lineage("000008", 4, 3, population_size=10).close()  # nothing evaluated yet
         cls.remote = p
         cls.local = files.projects(cls.root)[0]
         picks = [Pick(cls.local, i, g, cls.local.generation(i, g)["summary"]["best_id"], 0.0, 0, 0)
                  for i, g in (("000001", 29), ("000002", 3))]
-        founded = changes.create(cls.local, changes.suggest_config(picks), picks)
+        founded = "000009"
+        changes.create(cls.local, founded, changes.suggest_config(picks), picks)
         score_randomly(p.lineage(founded), 12, 7, lambda r: r.random())
 
     def ids(self):
@@ -176,7 +177,8 @@ class DamagedFiles(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.folder)
         with spawned_server(SERVER, self.folder) as name, Client(name) as client:
             for seed in (1, 2):
-                lineage = client.project("p").create_lineage(2, 1, population_size=5, seed=seed)
+                lineage = client.project("p").create_lineage(f"00000{seed}", 2, 1,
+                                                             population_size=5, seed=seed)
                 lineage.evolve([1.0, 2.0, 3.0, 4.0, 5.0])
         self.project = files.projects(self.folder)[0]
         self.lineage = self.project.path / "lineages" / "000001"

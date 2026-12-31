@@ -211,7 +211,11 @@ impl RawLineage {
     }
 
     fn num_evaluated(&self, py: Python<'_>) -> PyResult<u64> {
-        read!(self, num_evaluated())?.map_err(|e| error(py, e))
+        match &self.0 {
+            Source::Open(lineage) => Ok(lineage.num_evaluated()),
+            Source::History(history) => history.num_evaluated().map_err(|e| error(py, e)),
+            Source::Closed => Err(closed()),
+        }
     }
 
     fn generation(&self, py: Python<'_>, n: u64) -> PyResult<RawGeneration> {
@@ -219,6 +223,12 @@ impl RawLineage {
         Ok(RawGeneration(Arc::new(
             generation.map_err(|e| error(py, e))?,
         )))
+    }
+
+    fn latest(&self, py: Python<'_>) -> PyResult<Option<RawGeneration>> {
+        let latest = py.detach(|| read!(self, latest()))?;
+        let latest = latest.map_err(|e| error(py, e))?;
+        Ok(latest.map(|generation| RawGeneration(Arc::new(generation))))
     }
 
     fn ancestry<'py>(
@@ -242,12 +252,13 @@ impl RawLineage {
     fn fork_from(
         &self,
         py: Python<'_>,
+        id: &str,
         generation: u64,
         changes: &Bound<'_, PyDict>,
     ) -> PyResult<RawLineage> {
         let config = read!(self, config_at(generation))?.map_err(|e| error(py, e))?;
         let config = changed(config, changes)?;
-        let fork = py.detach(|| read!(self, fork_from_with(generation, |c| *c = config)))?;
+        let fork = py.detach(|| read!(self, fork_from_with(id, generation, |c| *c = config)))?;
         Ok(RawLineage(Source::Open(Box::new(
             fork.map_err(|e| error(py, e))?,
         ))))
@@ -312,10 +323,19 @@ impl RawProject {
         Ok(pythonize(py, &lineages)?)
     }
 
-    fn create_lineage(&self, py: Python<'_>, settings: &Bound<'_, PyDict>) -> PyResult<RawLineage> {
+    fn lineage_exists(&self, id: &str) -> bool {
+        self.0.lineage_exists(id)
+    }
+
+    fn create_lineage(
+        &self,
+        py: Python<'_>,
+        id: &str,
+        settings: &Bound<'_, PyDict>,
+    ) -> PyResult<RawLineage> {
         let config = changed(&LineageConfig::new(1, 1), settings)?;
         let lineage = py
-            .detach(|| self.0.create_lineage(config))
+            .detach(|| self.0.create_lineage(id, config))
             .map_err(|e| error(py, e))?;
         Ok(RawLineage(Source::Open(Box::new(lineage))))
     }

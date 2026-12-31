@@ -57,15 +57,20 @@ class Project:
         """Every lineage, sorted by ID."""
         return [LineageSummary.read(s) for s in self._raw.lineages()]
 
-    def create_lineage(self, num_inputs: int, num_outputs: int,
+    def lineage_exists(self, lineage_id: str) -> bool:
+        """Whether the project has a lineage with this ID."""
+        return self._raw.lineage_exists(lineage_id)
+
+    def create_lineage(self, lineage_id: str, num_inputs: int, num_outputs: int,
                        **settings: Unpack[Settings]) -> "Lineage":
-        """Create a lineage and open it. Keep its `id`, to continue it later. Settings that are
-        not given have their default (see `default_config`)."""
+        """Create a lineage and open it. You choose its ID: 1 to 64 letters, digits, `-` or `_`.
+        If there is one with this ID already, this fails with the code `lineage_exists`.
+        Settings that are not given have their default (see `default_config`)."""
         shape = {"num_inputs": num_inputs, "num_outputs": num_outputs}
-        return Lineage(self._raw.create_lineage({**shape, **settings}))
+        return Lineage(self._raw.create_lineage(lineage_id, {**shape, **settings}))
 
     def lineage(self, lineage_id: str) -> "Lineage":
-        """Open a lineage to continue it. Only one `Lineage` at a time can have it open, in any
+        """Open an existing lineage to continue it. Only one `Lineage` at a time can have it open, in any
         program: otherwise this fails with the code `lineage_busy`."""
         return Lineage(self._raw.lineage(lineage_id))
 
@@ -87,7 +92,7 @@ class _Reading:
     def __init__(self, raw: Any) -> None:
         self._raw = raw
         self.id: str = raw.id()
-        """Its ID, such as "000001"."""
+        """Its ID, such as "walker"."""
 
     @property
     def config(self) -> Config:
@@ -116,6 +121,11 @@ class _Reading:
         """An evaluated generation."""
         return Generation(self._raw.generation(number))
 
+    def latest(self) -> "Generation | None":
+        """The newest evaluated generation, or None if there is none yet."""
+        raw = self._raw.latest()
+        return None if raw is None else Generation(raw)
+
     def ancestry(self, individual: int, generations_back: int | None = None) -> Ancestry:
         """The ancestors of an individual, given its ID: all of them, or those in the
         `generations_back` generations before it."""
@@ -125,13 +135,14 @@ class _Reading:
         """The IDs of every evaluated descendant of an individual, in order of appearance."""
         return self._raw.descendants(individual)
 
-    def fork_from(self, generation: int, **changes: Unpack[Changes]) -> "Lineage":
-        """A new lineage that has a copy of the generations up to `generation`, and continues
+    def fork_from(self, lineage_id: str, generation: int,
+                  **changes: Unpack[Changes]) -> "Lineage":
+        """A new lineage, called `lineage_id`, that has a copy of the generations up to `generation`, and continues
         from there. With the same scores, it gives the same networks as this one.
 
         Name settings to change them from there on, such as `population_size=300`. Inputs and
         outputs can only be added, and `seed` and `initial_connectivity` can't change."""
-        return Lineage(self._raw.fork_from(generation, changes))
+        return Lineage(self._raw.fork_from(lineage_id, generation, changes))
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.id}>"

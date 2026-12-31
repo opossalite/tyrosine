@@ -19,7 +19,10 @@ fn ids_that_are_not_plain_names_never_find_a_lineage() {
 
     let project = Project::open(&root).unwrap();
     let mut lineage = project
-        .create_lineage(LineageConfig::new(2, 1).population_size(10).seed(1))
+        .create_lineage(
+            "000001",
+            LineageConfig::new(2, 1).population_size(10).seed(1),
+        )
         .unwrap();
     lineage.evolve(&[1.0; 10]).unwrap();
     drop(lineage);
@@ -65,14 +68,4 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
-}
-
-#[test]
-fn a_folder_with_the_largest_number_is_an_error_not_a_panic() {
-    let project = Project::temporary().unwrap();
-    std::fs::create_dir_all(project.path().join("lineages").join(u64::MAX.to_string())).unwrap();
-    assert!(matches!(
-        project.create_lineage(LineageConfig::new(2, 1).population_size(10)),
-        Err(TyrosineError::Persistence { .. })
-    ));
 }

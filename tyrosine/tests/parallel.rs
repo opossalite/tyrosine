@@ -21,7 +21,7 @@ fn grown_lineage() -> Lineage {
         .seed(17);
     let mut lineage = Project::temporary()
         .unwrap()
-        .create_lineage(config)
+        .create_lineage("000001", config)
         .unwrap();
     for g in 0..25 {
         let fitness: Vec<f64> = (0..SIZE).map(|i| ((i * 31 + g * 7) % 53) as f64).collect();

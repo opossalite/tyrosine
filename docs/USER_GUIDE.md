@@ -110,9 +110,8 @@ fn main() -> Result<(), TyrosineError> {
     // Everything else keeps its default (see 2.3).
     let config: LineageConfig = LineageConfig::new(2, 1).population_size(150).seed(1);
 
-    // A new lineage in the project. Every generation is saved as soon as it is evolved.
-    let mut lineage: Lineage = project.create_lineage(config)?;
-    println!("lineage ID: {}", lineage.id()); // "000001": keep it to continue later
+    // A new lineage in the project, called "xor" (see 2.4 to continue it). Every generation is saved as soon as it is evolved.
+    let mut lineage: Lineage = project.create_lineage("xor", config)?;
 
     for _ in 0..300 {
         // Score every network: how close it gets to XOR on the four cases (higher is
@@ -275,7 +274,7 @@ start is about 10 species, or one for every 10 to 20 networks. The authors of NE
 species with 256 networks in
 [a later paper](https://www.cs.cmu.edu/afs/cs/project/jair/pub/volume21/stanley04a-html/node9.html). `species_compatibility_threshold` is then only the
 starting value; it moves by 0.3 each generation and never goes below 0.3. In Python,
-it is `create_lineage(2, 1, target_species=10)`.
+it is `create_lineage("walker", 2, 1, target_species=10)`.
 
 #### Switching connections off and on
 
@@ -309,16 +308,28 @@ A folder that already holds other files can become a project: Tyrosine only adds
 
 Inside a project:
 
-- **New lineage**: `project.create_lineage(config)?`. Lineages are numbered in order,
-  `000001`, `000002`, ...; `lineage.id()` gives the ID. Keep it: it is how you continue
-  the lineage.
+- **New lineage**: `project.create_lineage("walker", config)?`. You choose the ID: 1 to 64
+  letters, digits, `-` or `_`. It is how you continue the lineage. If the project already has
+  a lineage with that ID, this is the error `LineageExists`, so it never replaces one.
 - **Stop at any time.** Every generation is saved as soon as you call `evolve`. Even if
   your program crashes or is killed, the lineage is intact. At most the scores of the
   generation you were evaluating are lost; the generation itself is recomputed,
   identically.
-- **Continue**: `project.lineage("000001")?` opens it where it stopped, from this
-  program or any other.
-- **Fork**: `lineage.fork_from(30)?` starts a new lineage whose history is a copy of
+- **Continue**: `project.lineage("walker")?` opens it where it stopped, from this
+  program or any other. It must exist (`LineageNotFound` otherwise), and it keeps the settings
+  it was created with. A program that continues its lineage whenever there is one:
+
+  ```rust
+  let mut lineage = if project.lineage_exists("walker") {
+      project.lineage("walker")?
+  } else {
+      project.create_lineage("walker", LineageConfig::new(2, 1).seed(42))?
+  };
+  ```
+
+  `lineage_exists` is also `true` for a lineage that is damaged; opening it says what is wrong.
+- **Fork**: `lineage.fork_from("walker-2", 30)?` starts a new lineage, called `walker-2`,
+  whose history is a copy of
   generations 0 to 30; it continues from generation 31, for example to try a different
   fitness function from that point. The original is not changed. Submitting the same
   fitness values as the original reproduces it exactly. The fork is opened and
@@ -326,7 +337,7 @@ Inside a project:
 - **Fork with other settings**: `fork_from_with` also changes settings, from there on:
 
   ```rust
-  let fork = lineage.fork_from_with(30, |config| {
+  let fork = lineage.fork_from_with("walker-3", 30, |config| {
       config.set_species_stagnation_limit(None);
       config.set_add_node_rate(0.1);
   })?;
@@ -348,14 +359,14 @@ Inside a project:
   Write it by hand or in `tyrosine-manager`; Tyrosine itself never reads or changes it:
 
   ```text
-  000001: fast walker
+  walker: fast walker
       Learned to walk on flat ground.
-  000002: jumper
+  walker-2: jumper
   ```
 
   The first line is the lineage's ID and name; the indented lines are notes. IDs can be used
   again, so remove a lineage's comment if your own program deletes it (the manager does).
-- **Delete**: `project.delete_lineage("000001")?` deletes it for good, unless it is open.
+- **Delete**: `project.delete_lineage("walker")?` deletes it for good, unless it is open.
 - A lineage can be open in only one place at a time. Opening it twice (in one program
   or two) gives the error `LineageBusy`. Reading it does not open it (below).
 
@@ -390,7 +401,7 @@ for summary in project.lineages()? {                      // every lineage in th
              summary.id, summary.num_evaluated, summary.best_fitness);
 }
 
-let history = project.inspect_lineage("000001")?;
+let history = project.inspect_lineage("xor")?;
 let n: u64 = history.num_evaluated()?;              // generations 0..n are evaluated
 let generation = history.generation(10)?;           // everything about generation 10
 println!("best fitness {}", generation.summary().unwrap().best_fitness);
@@ -399,16 +410,18 @@ println!("{} in species {}, fitness {:?}", best.id(), best.species(), best.fitne
 let top5 = generation.champions(5).unwrap();        // the 5 fittest, best first
 let all = generation.ranked().unwrap();             // everyone, best first
 let genome = best.genome();                         // its nodes and connections
-let fork = history.fork_from(10)?;                  // a history can be forked too
+let fork = history.fork_from("xor-2", 10)?;         // a history can be forked too
 ```
 
 What there is to look at:
 
 - **Lineage**: `id()`, `config()`, `num_inputs()`, `num_outputs()`,
-  `population_size()`, `forked_from()`, `num_evaluated()`, and `summary()` (what
+  `population_size()`, `forked_from()`, `num_evaluated()` (a `Result` on a history, which
+  reads it from disk), and `summary()` (what
   `project.lineages()` lists: also `best_fitness` and `best_species` of the newest
   evaluated generation).
-- **Generation** (`lineage.current()`, or `generation(n)` for an evaluated one):
+- **Generation** (`lineage.current()`, `generation(n)` for an evaluated one, or `latest()` for
+  the newest evaluated one, `None` before the first):
   `number()`, `len()`, `networks()`, `individuals()` and `individual(position)`,
   `species()` and `species_by_id(id)`, and for an evaluated generation `summary()`,
   `best()`, `ranked()` (every individual, highest fitness first; ties by position) and
@@ -477,8 +490,7 @@ def score(network):    # higher is better
     return 4 - sum(abs(network.activate(inputs)[0] - target) for inputs, target in CASES)
 
 project = tyrosine.Project.named("my-project")   # or Project.open("path/to/folder")
-with project.create_lineage(num_inputs=2, num_outputs=1, seed=1) as lineage:
-    print("lineage", lineage.id)                 # "000001": keep it to continue later
+with project.create_lineage("xor", num_inputs=2, num_outputs=1, seed=1) as lineage:
     for _ in range(300):
         summary = lineage.evolve_with(score)     # scores every network, saves, breeds
         print(summary.generation, summary.best_fitness)
@@ -488,7 +500,7 @@ with project.create_lineage(num_inputs=2, num_outputs=1, seed=1) as lineage:
 print(summary.best.activate([1, 0]))             # the best network, ready to use
 
 # Later, from any program: continue it by its ID.
-with project.lineage("000001") as lineage:
+with project.lineage("xor") as lineage:
     print(lineage.current().number)
 ```
 
@@ -496,19 +508,23 @@ Every generation is saved as it is evolved. A lineage is open in one place at a 
 `with` block closes it, and so does `lineage.close()`. Reading never needs that:
 `project.inspect_lineage(id)` works while the lineage is evolved elsewhere.
 
+You choose the ID of a new lineage. Creating one that exists fails with the code
+`lineage_exists`, and opening one that does not with `lineage_not_found`;
+`project.lineage_exists("xor")` tells which to do.
+
 ### 3.3 Settings
 
 Give any setting of [section 2.3](#23-settings) by name to `create_lineage`. Where Rust has
 `Some(10)` and `None`, Python has `10` and `None`:
 
 ```python
-lineage = project.create_lineage(2, 1, population_size=300, target_species=10,
+lineage = project.create_lineage("walker", 2, 1, population_size=300, target_species=10,
                                  species_stagnation_limit=None)
 ```
 
 `initial_connectivity` is `"Full"`, `"None"` or `{"Partial": 0.5}`. `lineage.config` has all
 settings as a dict, and `tyrosine.default_config()` the defaults. To continue a lineage with
-other settings, fork it: `lineage.fork_from(50, population_size=300)`.
+other settings, fork it: `lineage.fork_from("walker-2", 50, population_size=300)`.
 
 ### 3.4 Scoring faster
 
@@ -537,8 +553,8 @@ Rows and fitness can be lists or NumPy arrays; outputs are lists.
 ### 3.5 Looking at lineages
 
 ```python
-history = project.inspect_lineage("000001")
-generation = history.generation(10)              # an evaluated generation
+history = project.inspect_lineage("xor")
+generation = history.generation(10)              # an evaluated one; history.latest() is the newest
 best = generation.best()
 print(best.id, best.fitness, best.species, best.parents)
 print(best.network.activate([1, 0]))
@@ -667,8 +683,7 @@ from tyrosine_client import Client
 with Client() as tyrosine:                    # connects on the default socket
     project = tyrosine.project("my-project")  # created with its first lineage
     # Any other setting is optional, by name: population_size=300, add_node_rate=0.05...
-    lineage = project.create_lineage(2, 1, seed=1)
-    print("lineage", lineage.id)              # "000001": keep it to continue later
+    lineage = project.create_lineage("xor", 2, 1, seed=1)
     cases = [([0, 0], 0), ([0, 1], 1), ([1, 0], 1), ([1, 1], 0)]   # XOR
 
     def score(outputs):         # one network: outputs[k] is its answer to cases[k]
@@ -683,10 +698,10 @@ with Client() as tyrosine:                    # connects on the default socket
 # Later, from any program: continue it, or just read it.
 with Client() as tyrosine:
     project = tyrosine.project("my-project")
-    history = project.inspect_lineage("000001")   # read-only; works while it evolves
+    history = project.inspect_lineage("xor")   # read-only; works while it evolves
     best = history.generation(10).best()
     print(best.id, best.fitness, best.genome()["connections"])
-    lineage = project.lineage("000001")           # open it to evolve further
+    lineage = project.lineage("xor")           # open it to evolve further
 ```
 
 `evolve_with(inputs, score)` tries every network on each row of `inputs` (one server
@@ -699,14 +714,14 @@ different inputs, use `activate_all(rows)` (one row per network) or
 
 What the client offers:
 
-- `Client`: `projects()`, `project(name)`, `temporary_lineage(...)` (deleted when the
+- `Client`: `projects()`, `project(name)`, `temporary_lineage(id, ...)` (deleted when the
   connection closes), `default_config()`.
-- `Project`: `lineages()`, `create_lineage(...)`, `lineage(id)` (open it),
+- `Project`: `lineages()`, `lineage_exists(id)`, `create_lineage(id, ...)`, `lineage(id)` (open it),
   `inspect_lineage(id)` (read only), `delete_lineage(id)`.
 - `Lineage` (open) and `LineageHistory` (read only) both have `info()`,
-  `num_evaluated()`, `generation(n)`, `ancestry(id, generations_back=None)`,
-  `descendants(id)` and `fork_from(n, **changes)` (which opens the fork; name settings to
-  change them: `fork_from(30, species_stagnation_limit=None)`). A `Lineage` also has
+  `num_evaluated()`, `generation(n)`, `latest()`, `ancestry(id, generations_back=None)`,
+  `descendants(id)` and `fork_from(new_id, n, **changes)` (which opens the fork; name settings to
+  change them: `fork_from("b", 30, species_stagnation_limit=None)`). A `Lineage` also has
   `current()`, `activate`, `activate_all`, `evolve`, `evolve_with` and `close()`.
 - `Generation`: `number`, `summary`, `individuals`, `species`, `best()`, `ranked()`,
   `champions(count)` (as in Rust; `None` for the current generation), and `g[i]`,
@@ -739,7 +754,7 @@ the named pipe the server uses on Windows).
 ```elixir
 client = TyrosineClient.connect()             # connects on the default socket
 # Any other setting is optional, by name: population_size: 300, add_node_rate: 0.05...
-lineage = TyrosineClient.create_lineage(client, "my-project", 2, 1, seed: 1)
+lineage = TyrosineClient.create_lineage(client, "my-project", "xor", 2, 1, seed: 1)
 
 inputs = [[0, 0], [0, 1], [1, 0], [1, 1]]     # XOR
 targets = [0, 1, 1, 0]
@@ -805,14 +820,14 @@ and can create, name, fork, delete, mix and share lineages.
 <project>/
 ├── lineage_comments.txt              what each lineage is, if you wrote it down
 └── lineages/
-    ├── 000001/                       one folder per lineage, named by its ID
+    ├── walker/                       one folder per lineage, named by its ID
     │   ├── lineage.msgpack           its settings, seed and origin (written once)
     │   ├── lineage.lock              marks the lineage as open (empty file)
     │   └── generations/
     │       ├── generation-000000.msgpack   generation 0 with its fitness values
     │       ├── generation-000001.msgpack
     │       └── ...
-    └── 000002/
+    └── walker-2/
 ```
 
 - Every evaluated generation is kept in full: every network, every species, and the
@@ -831,13 +846,12 @@ and can create, name, fork, delete, mix and share lineages.
 
 ### What you can safely do
 
-- **Back up or copy a lineage**: copy its whole folder (`lineages/000001/`), ideally
+- **Back up or copy a lineage**: copy its whole folder (`lineages/walker/`), ideally
   while no program has it open. Put it under `lineages/` of any project to use it
   there; it keeps its ID, so make sure that ID is not already taken.
 - **Delete a lineage**: with `delete_lineage` (Rust, Python), `DeleteLineage` (the server)
   or the manager, which refuse while a program has it open. Or delete its whole folder,
-  while no program has it open. Its ID is then free (IDs continue from the highest one
-  present), so a later lineage can get the same one. Forks of it keep working: they have
+  while no program has it open. Its ID can then be used again. Forks of it keep working: they have
   their own copy of the history they share. So do lineages made from its individuals.
 - **Move, copy or rename a project**: move the whole project folder while nothing uses
   it, and open it at its new path. A named project's name is its folder's name.
@@ -880,7 +894,7 @@ complete reference implementation in about 350 lines.
   MessagePack libraries need an option to accept that (Python's `msgpack`:
   `strict_map_key=False`).
 - An enum variant **with** data is a map with one entry: the variant name and its data,
-  `{"Request": {...}}`, `{"LineageId": "000001"}`. A variant **without** data is just
+  `{"Request": {...}}`, `{"Exists": true}`. A variant **without** data is just
   its name as a string: `"Current"`, `"Done"`, `"Open"`.
 - `Result` values are `{"Ok": value}` or `{"Err": error}`.
 - Numbers: inputs, outputs and fitness are 64-bit floats; IDs, positions and generation
@@ -891,10 +905,10 @@ complete reference implementation in about 350 lines.
 The first message must be:
 
 ```text
-{"Hello": {"protocol_version": 4, "client_name": "my-client"}}
+{"Hello": {"protocol_version": 5, "client_name": "my-client"}}
 ```
 
-The server answers `{"Welcome": {"protocol_version": 4, "server_version": "0.13.0"}}`,
+The server answers `{"Welcome": {"protocol_version": 5, "server_version": "0.13.1"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
 ### 6.4 Requests
@@ -917,10 +931,11 @@ it, even while another session evolves it).
 |---|---|---|
 | `ListProjects` | none | `{"Projects": [name, ...]}` |
 | `ListLineages` | `project` | `{"Lineages": [lineage summary, ...]}` |
-| `CreateLineage` | `project`, `config` (see below) | `{"LineageId": id}`; opens it |
-| `CreateTemporaryLineage` | `config` | `{"LineageId": id}`; opens it. Deleted when the connection closes. |
+| `LineageExists` | `project`, `lineage` (an ID) | `{"Exists": true or false}`; `false` if there is no such project |
+| `CreateLineage` | `project`, `lineage` (the new ID), `config` (see below) | `"Done"`; opens it |
+| `CreateTemporaryLineage` | `lineage` (the new ID), `config` | `"Done"`; opens it. Deleted when the connection closes. |
 | `OpenLineage` | `project`, `lineage` (an ID) | `"Done"`; opens it |
-| `ForkLineage` | `source` (`"Open"` or `{"Saved": ...}`), `generation`, `changes` (optional: a map of the settings to change) | `{"LineageId": new id}`; opens the fork, in the source's project |
+| `ForkLineage` | `source` (`"Open"` or `{"Saved": ...}`), `generation`, `lineage` (the new ID), `changes` (optional: a map of the settings to change) | `"Done"`; opens the fork, in the source's project |
 | `CloseLineage` | none | `"Done"` |
 | `DeleteLineage` | `project`, `lineage` (an ID) | `"Done"` |
 | `DefaultConfig` | none | `{"Config": config}`, for 1 input and 1 output |
@@ -940,7 +955,9 @@ lineage (`no_open_lineage` otherwise). `Genome` accepts the current generation's
 for `"Open"`, to look at a network before it is evaluated.
 
 A `project` is a project's name (1 to 64 ASCII letters, digits, `-` or `_`).
-`CreateLineage` and `OpenLineage` create the project if there is none; the other operations never do (`project_not_found`).
+A new lineage's ID has the same form (`invalid_lineage_id` otherwise), and must not be taken
+(`lineage_exists`). `CreateLineage` and `OpenLineage` create the project if there is none; the
+other operations never do (`project_not_found`).
 
 Inputs and outputs are flat and row-major: row `i` is the individual at position `i`.
 `Outputs.values` has `rows × num_outputs` numbers. Networks are never sent: activation
@@ -1004,6 +1021,8 @@ An error is `{"layer", "code", "message"}`. Match on `code`; `message` is for pe
 | `project_not_found` | Application | No project with that name. |
 | `invalid_project_name` | Application | Not a usable project name. |
 | `lineage_not_found` | Application | No lineage with that ID. |
+| `lineage_exists` | Application | There already is a lineage with the ID for a new one. |
+| `invalid_lineage_id` | Application | Not a usable ID for a new lineage. |
 | `lineage_busy` | Application | The lineage is open elsewhere. |
 | `generation_not_found` | Application | That generation is not evaluated yet. |
 | `individual_not_found` | Application | No individual with that ID in an evaluated generation. |

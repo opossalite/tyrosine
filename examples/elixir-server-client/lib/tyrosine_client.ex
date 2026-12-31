@@ -10,10 +10,10 @@ defmodule TyrosineClient do
   the named pipe that the server uses on Windows.
 
       client = TyrosineClient.connect()
-      lineage = TyrosineClient.create_lineage(client, "xor", 2, 1, population_size: 150, seed: 1)
+      lineage = TyrosineClient.create_lineage(client, "my-project", "xor", 2, 1, seed: 1)
       summary = TyrosineClient.evolve_with(lineage, inputs, score)
 
-      history = TyrosineClient.inspect_lineage(client, "xor", lineage.id)   # read-only
+      history = TyrosineClient.inspect_lineage(client, "my-project", "xor")   # read-only
       best = history |> TyrosineClient.generation(0) |> TyrosineClient.best()
       TyrosineClient.genome(history, 0, best["position"])
 
@@ -50,7 +50,7 @@ defmodule TyrosineClient do
 
   defstruct [:pid, :server_version]
 
-  @protocol_version 4
+  @protocol_version 5
 
   # --- Connecting ---
 
@@ -113,25 +113,31 @@ defmodule TyrosineClient do
     request(client, %{"ListLineages" => %{"project" => project}})["Lineages"]
   end
 
+  @doc "Whether the project has a lineage with this ID. `false` if there is no project."
+  def lineage_exists?(client, project, id) do
+    request(client, %{"LineageExists" => %{"project" => project, "lineage" => id}})["Exists"]
+  end
+
   @doc """
-  Create a lineage and open it. Keep its `id`: it is how it is continued later. The project
-  is created with its first lineage.
+  Create a lineage and open it. You choose its ID: 1 to 64 letters, digits, `-` or `_`. Fails
+  with `lineage_exists` if there is one with this ID already. The project is created with its
+  first lineage.
 
   `settings` are any others by name, such as `population_size: 300, seed: 7`. Anything
   missing keeps its default.
   """
-  def create_lineage(client, project, num_inputs, num_outputs, settings \\ []) do
+  def create_lineage(client, project, id, num_inputs, num_outputs, settings \\ []) do
     config = config(num_inputs, num_outputs, settings)
-    op = %{"CreateLineage" => %{"project" => project, "config" => config}}
-    {%{"LineageId" => id}, open} = send_op(client, op, nil, :opens)
+    op = %{"CreateLineage" => %{"project" => project, "lineage" => id, "config" => config}}
+    {"Done", open} = send_op(client, op, nil, :opens)
     opened(client, project, id, open)
   end
 
-  @doc "Like `create_lineage/5`, but the lineage is deleted when the connection closes."
-  def temporary_lineage(client, num_inputs, num_outputs, settings \\ []) do
+  @doc "Like `create_lineage/6`, but the lineage is deleted when the connection closes."
+  def temporary_lineage(client, id, num_inputs, num_outputs, settings \\ []) do
     config = config(num_inputs, num_outputs, settings)
-    op = %{"CreateTemporaryLineage" => %{"config" => config}}
-    {%{"LineageId" => id}, open} = send_op(client, op, nil, :opens)
+    op = %{"CreateTemporaryLineage" => %{"lineage" => id, "config" => config}}
+    {"Done", open} = send_op(client, op, nil, :opens)
     opened(client, nil, id, open)
   end
 
@@ -236,22 +242,23 @@ defmodule TyrosineClient do
   end
 
   @doc """
-  A new lineage whose first generations are copies of this one's, up to and including
+  A new lineage, called `id`, whose first generations are copies of this one's, up to and including
   `generation`. It is open, and continues from `generation + 1`.
 
   `changes` are settings to change from there on, such as
   `add_node_rate: 0.1, species_stagnation_limit: nil`. `nil` turns one off. Inputs and
   outputs can only be added, and `seed` and `initial_connectivity` can't change.
   """
-  def fork_from(%Lineage{client: client} = lineage, generation, changes \\ []) do
+  def fork_from(%Lineage{client: client} = lineage, id, generation, changes \\ []) do
     fork = %{
       "source" => ref(lineage),
       "generation" => generation,
+      "lineage" => id,
       "changes" => Map.new(changes, fn {name, value} -> {to_string(name), value} end)
     }
 
     op = %{"ForkLineage" => fork}
-    {%{"LineageId" => id}, open} = send_op(client, op, lineage.open, :opens)
+    {"Done", open} = send_op(client, op, lineage.open, :opens)
     opened(client, lineage.project, id, open)
   end
 

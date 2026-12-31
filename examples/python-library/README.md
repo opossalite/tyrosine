@@ -4,10 +4,10 @@ Evolves a network that computes XOR, with the Python package `tyrosine`.
 
 ```sh
 pip install tyrosine
-python xor.py new              # start a lineage
-python xor.py list             # list saved lineages
-python xor.py resume 000001    # continue a saved lineage
-python xor.py fork 000001 20   # a new lineage from generation 20 of 000001
+python xor.py new walker                # start a lineage called "walker"
+python xor.py list                      # list saved lineages
+python xor.py resume walker             # continue a saved lineage
+python xor.py fork walker 20 walker-2   # "walker-2", from generation 20 of "walker"
 ```
 
 Lineages are saved in the folder `xor-project/`. To see them in a window, open that folder in

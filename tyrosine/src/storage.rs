@@ -27,8 +27,6 @@ pub(crate) trait Storage: Send + Sync {
     fn write_atomic(&self, path: &str, bytes: &[u8]) -> io::Result<()>;
     /// The names of the entries directly inside `dir`, sorted. Missing directory → empty.
     fn list(&self, dir: &str) -> io::Result<Vec<String>>;
-    /// Create the directory; `false` if it already existed. Used to claim a new lineage ID.
-    fn create_dir(&self, path: &str) -> io::Result<bool>;
     /// Take an exclusive lock on the named file (created if missing), without waiting.
     /// `None` means someone else holds it. The lock lasts until the guard is dropped, and
     /// is also released if the process dies.
@@ -212,26 +210,13 @@ impl Storage for DirStorage {
             _ => Ok(()),
         }
     }
-
-    fn create_dir(&self, path: &str) -> io::Result<bool> {
-        let target = self.full(path)?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::create_dir(&target) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
 }
 
 // ----------------------------------------------------------------------------------
 // In-memory storage, with fault injection for tests
 // ----------------------------------------------------------------------------------
 
-/// Files held in memory, for tests. Directories are implicit, except those made by
-/// `create_dir`.
+/// Files held in memory, for tests. Directories are implicit.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MemStorage {
@@ -242,7 +227,6 @@ pub(crate) struct MemStorage {
 #[derive(Default, Clone)]
 struct MemState {
     files: BTreeMap<String, Vec<u8>>,
-    dirs: std::collections::BTreeSet<String>,
     /// Fault injection: the number of mutating operations left before a simulated crash.
     budget: Option<usize>,
     crashed: bool,
@@ -331,7 +315,7 @@ impl Storage for MemStorage {
         }
         let prefix = format!("{dir}/");
         let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for key in state.files.keys().chain(state.dirs.iter()) {
+        for key in state.files.keys() {
             if let Some(first) = key
                 .strip_prefix(&prefix)
                 .and_then(|rest| rest.split('/').next())
@@ -351,15 +335,7 @@ impl Storage for MemStorage {
 
     fn remove_dir_all(&self, path: &str) -> io::Result<()> {
         let inside = format!("{path}/");
-        self.mutate(|s| {
-            s.files.retain(|name, _| !name.starts_with(&inside));
-            s.dirs
-                .retain(|name| name != path && !name.starts_with(&inside));
-        })
-    }
-
-    fn create_dir(&self, path: &str) -> io::Result<bool> {
-        self.mutate(|s| s.dirs.insert(path.to_owned()))
+        self.mutate(|s| s.files.retain(|name, _| !name.starts_with(&inside)))
     }
 
     fn try_lock(&self, path: &str) -> io::Result<Option<LockGuard>> {
@@ -398,9 +374,6 @@ mod tests {
             storage.list("a").unwrap(),
             vec!["b.bin".to_owned(), "c".to_owned()]
         );
-        assert!(storage.create_dir("lineages/1").unwrap());
-        assert!(!storage.create_dir("lineages/1").unwrap());
-        assert_eq!(storage.list("lineages").unwrap(), vec!["1".to_owned()]);
         assert_eq!(storage.list("missing").unwrap(), Vec::<String>::new());
         for _ in 0..2 {
             storage.remove_file("a/b.bin").unwrap(); // the second time it is gone

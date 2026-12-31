@@ -35,11 +35,11 @@ class LineagePageTest(unittest.TestCase):
         cls.addClassCleanup(server.__exit__, None, None, None)
         cls.addClassCleanup(cls.client.close)
         cls.remote = cls.client.project("p")
-        lineage = cls.remote.create_lineage(2, 1, population_size=60, seed=1)
+        lineage = cls.remote.create_lineage("000001", 2, 1, population_size=60, seed=1)
         xor(lineage, 20)
         score_randomly(lineage, 3, 1, lambda r: r.choice([-0.0, 0.0, 1.0]))
         lineage.close()
-        cls.remote.create_lineage(2, 1).close()
+        cls.remote.create_lineage("000002", 2, 1).close()
 
     def setUp(self):
         self.window = Window(self.root)

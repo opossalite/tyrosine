@@ -44,7 +44,7 @@ class Changes(Settings, total=False):
 
 
 class Config(Settings):
-    """Every setting of a lineage. `project.create_lineage(**config)` makes another one."""
+    """Every setting of a lineage. `project.create_lineage(id, **config)` makes another one."""
 
     num_inputs: int
     num_outputs: int

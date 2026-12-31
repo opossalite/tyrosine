@@ -32,11 +32,16 @@ def solve_xor(client, seed, max_generations, persistent):
     if persistent:
         # Lineages live in projects; the server creates this one with its first lineage.
         project = client.project("xor-example")
-        lineage = project.create_lineage(**settings)
+        # Running this again with the same seed continues its lineage.
+        lineage_id = f"seed-{seed}"
+        if project.lineage_exists(lineage_id):
+            lineage = project.lineage(lineage_id)
+        else:
+            lineage = project.create_lineage(lineage_id, **settings)
         print(f"lineage {lineage.id} in project {project.name} "
               f"on tyrosine-server {client.server_version}")
     else:
-        lineage = client.temporary_lineage(**settings)
+        lineage = client.temporary_lineage("xor", **settings)
         print(f"temporary lineage on tyrosine-server {client.server_version}")
 
     inputs = [case for case, _ in CASES]

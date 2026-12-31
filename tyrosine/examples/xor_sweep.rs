@@ -40,11 +40,11 @@ fn solve(project: &Project, seed: u64, limit: u64) -> Option<u64> {
     let config = LineageConfig::new(2, 1)
         .population_size(POPULATION)
         .seed(seed);
-    let mut lineage = project.create_lineage(config).unwrap();
-    while lineage.num_evaluated().unwrap() <= limit {
+    let mut lineage = project.create_lineage("xor", config).unwrap();
+    while lineage.num_evaluated() <= limit {
         let (fitness, solved) = evaluate(&lineage);
         if solved {
-            return lineage.num_evaluated().ok();
+            return Some(lineage.num_evaluated());
         }
         lineage.evolve(&fitness).unwrap();
     }

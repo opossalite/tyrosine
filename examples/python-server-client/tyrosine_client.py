@@ -37,7 +37,7 @@ import time
 
 import msgpack
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 
 
 def default_socket():
@@ -105,12 +105,12 @@ class Client:
         """A configuration with every setting at its default, for 1 input and 1 output."""
         return self.call("DefaultConfig")["Config"]
 
-    def temporary_lineage(self, num_inputs, num_outputs, **settings):
+    def temporary_lineage(self, lineage_id, num_inputs, num_outputs, **settings):
         """Like `Project.create_lineage`, but the lineage is deleted when this connection
         closes."""
         config = {"num_inputs": num_inputs, "num_outputs": num_outputs, **settings}
-        reply = self.call({"CreateTemporaryLineage": {"config": config}})
-        return self._opened(Lineage(self, None, reply["LineageId"]))
+        self.call({"CreateTemporaryLineage": {"lineage": lineage_id, "config": config}})
+        return self._opened(Lineage(self, None, lineage_id))
 
     def call(self, op):
         """Send one operation and return its reply, or raise ServerError."""
@@ -159,13 +159,20 @@ class Project:
         there is no such project yet."""
         return self._client.call({"ListLineages": {"project": self.name}})["Lineages"]
 
-    def create_lineage(self, num_inputs, num_outputs, **settings):
-        """Create a lineage and open it. Keep its `id`: it is how it is continued later.
+    def lineage_exists(self, lineage_id):
+        """Whether the project has a lineage with this ID. False if there is no project."""
+        op = {"LineageExists": {"project": self.name, "lineage": lineage_id}}
+        return self._client.call(op)["Exists"]
+
+    def create_lineage(self, lineage_id, num_inputs, num_outputs, **settings):
+        """Create a lineage and open it. You choose its ID: 1 to 64 letters, digits, `-` or
+        `_`. Fails with `lineage_exists` if there is one with this ID already.
         `settings` are any others by name, such as `population_size=300, seed=7`. Anything
         missing keeps its default (see `Client.default_config`)."""
         config = {"num_inputs": num_inputs, "num_outputs": num_outputs, **settings}
-        reply = self._client.call({"CreateLineage": {"project": self.name, "config": config}})
-        return self._client._opened(Lineage(self._client, self.name, reply["LineageId"]))
+        self._client.call({"CreateLineage": {"project": self.name, "lineage": lineage_id,
+                                             "config": config}})
+        return self._client._opened(Lineage(self._client, self.name, lineage_id))
 
     def delete_lineage(self, lineage_id):
         """Delete a lineage for good. Fails with `lineage_busy` if it is open anywhere."""
@@ -202,6 +209,11 @@ class _Reading:
         op = {"Generation": {"lineage": self._ref(), "generation": number}}
         return Generation(self, self._client.call(op)["Generation"])
 
+    def latest(self):
+        """The newest evaluated generation, or None if there is none yet."""
+        count = self.num_evaluated()
+        return self.generation(count - 1) if count else None
+
     def ancestry(self, individual_id, generations_back=None):
         """The ancestors of an individual: a dict with `individual`, `parents`,
         `first_generation`, `last_generation` and `ancestors` (id → parents and the
@@ -215,17 +227,17 @@ class _Reading:
         op = {"Descendants": {"lineage": self._ref(), "individual": individual_id}}
         return self._client.call(op)["Descendants"]
 
-    def fork_from(self, generation, **changes):
-        """A new lineage whose first generations are copies of 0..=`generation` of this
+    def fork_from(self, lineage_id, generation, **changes):
+        """A new lineage, called `lineage_id`, whose first generations are copies of 0..=`generation` of this
         one; it continues from `generation + 1`. The session now has the fork open.
 
-        To change settings from there on, name them: `fork_from(10, add_node_rate=0.1,
+        To change settings from there on, name them: `fork_from("b", 10, add_node_rate=0.1,
         species_stagnation_limit=None)`. `None` turns one off. Inputs and outputs can only be
         added, and `seed` and `initial_connectivity` can't change."""
         op = {"ForkLineage": {"source": self._ref(), "generation": generation,
-                              "changes": changes}}
-        reply = self._client.call(op)
-        return self._client._opened(Lineage(self._client, self._project(), reply["LineageId"]))
+                              "lineage": lineage_id, "changes": changes}}
+        self._client.call(op)
+        return self._client._opened(Lineage(self._client, self._project(), lineage_id))
 
     def _genome(self, generation, position):
         op = {"Genome": {"lineage": self._ref(), "generation": generation, "position": position}}

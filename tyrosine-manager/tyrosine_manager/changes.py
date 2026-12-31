@@ -169,8 +169,8 @@ def _number(name, value, kind):
 
 
 @_problems
-def create(project, config, picks=(), data=None):
-    """Create a lineage and return its ID: from `picks`, from the shared file `data`, or
+def create(project, lineage_id, config, picks=(), data=None):
+    """Create a lineage: from `picks`, from the shared file `data`, or
     from random networks."""
     config = check(config)
     founders = []
@@ -181,21 +181,20 @@ def create(project, config, picks=(), data=None):
     elif picks:
         founders = _founders(_candidates(picks), config)
     file = {
-        "lineage_id": None,
+        "lineage_id": lineage_id,
         "config": config,
         "forked_from": None,
         "created_at": int(time.time()),
     }
     if founders:
         file["founders"] = founders
-    with _new_lineage(project) as (lineage_id, folder):
-        _write_lineage(folder, {**file, "lineage_id": lineage_id})
-    return lineage_id
+    with _new_lineage(project, lineage_id) as folder:
+        _write_lineage(folder, file)
 
 
 @_problems
-def fork(project, lineage_id, generation, config=None):
-    """Create a lineage that continues after a generation of another one, and return its ID.
+def fork(project, lineage_id, fork_id, generation, config=None):
+    """Create a lineage, called `fork_id`, that continues after a generation of another one.
     With `config`, it has these settings from there on (`Lineage::fork_from_with`)."""
     file = project.lineage_file(lineage_id)
     project.generation(lineage_id, generation)  # refuse a damaged one before writing anything
@@ -215,14 +214,13 @@ def fork(project, lineage_id, generation, config=None):
         earlier.append({"config": made_with, "before": generation})
     if earlier:
         file["earlier_configs"] = earlier
-    with _new_lineage(project) as (fork_id, folder):
+    with _new_lineage(project, fork_id) as folder:
         for number in range(generation + 1):
             path = project.generation_path(lineage_id, number)
             _write(folder / "generations" / path.name, path.read_bytes())
         _write_lineage(folder, {
             **file, "lineage_id": fork_id, "config": config, "created_at": int(time.time()),
             "forked_from": {"lineage": lineage_id, "generation": generation}})
-    return fork_id
 
 
 @_problems
@@ -242,27 +240,29 @@ def delete(project, lineage_id):
 
 
 @contextlib.contextmanager
-def _new_lineage(project):
-    """`(ID, folder)` of a new lineage, locked. Writing its lineage.msgpack is up to the
-    caller; if that does not happen, the folder is deleted again."""
-    lineages = project.path / "lineages"
-    lineages.mkdir(parents=True, exist_ok=True)
-    taken = [int(n) for n in os.listdir(lineages) if n.isascii() and n.isdecimal()]
-    number = max((n for n in taken if n < 2**64), default=0) + 1
-    while True:
-        if number >= 2**64:
-            raise Problem("There is no lineage ID left: a folder has the largest possible number.")
-        folder = lineages / f"{number:06}"
-        try:
-            folder.mkdir()
-            break
-        except FileExistsError:
-            number += 1
+def _new_lineage(project, lineage_id):
+    """The folder of a new lineage, locked. Writing its lineage.msgpack is up to the caller; if
+    that does not happen, the folder is deleted again. Like `claim` in Rust."""
+    if not files.is_name(lineage_id):
+        raise Problem("Choose an ID for the new lineage: 1 to 64 letters, digits, - or _.")
+    folder = project.path / "lineages" / lineage_id
+
+    def must_be_free():
+        if (folder / "lineage.msgpack").exists():
+            raise Problem(f"There is already a lineage {lineage_id}.")
+    must_be_free()
+    folder.mkdir(parents=True, exist_ok=True)
+    ours = False
     try:
         with _lock(folder):
-            yield folder.name, folder
+            must_be_free()  # another program may have created it before we had the lock
+            ours = True
+            # A crash while forking or deleting leaves generations without a lineage.msgpack.
+            if (folder / "generations").exists():
+                shutil.rmtree(folder / "generations")
+            yield folder
     except BaseException:
-        if not (folder / "lineage.msgpack").exists():
+        if ours and not (folder / "lineage.msgpack").exists():
             shutil.rmtree(folder, ignore_errors=True)
         raise
 

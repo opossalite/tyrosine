@@ -8,7 +8,8 @@
         Learned to walk on flat ground.
 
 An entry starts with a lineage's ID and name; the lines after it, up to the next entry, are its
-notes. People edit this file by hand, so everything but the changed entry stays as it is.
+notes. An ID that is not a number only counts if there is such a lineage, because notes can have
+lines like "Goal: walk". People edit this file by hand, so everything but the changed entry stays as it is.
 Tyrosine itself does not know the file.
 """
 
@@ -18,7 +19,7 @@ import tempfile
 import textwrap
 
 NAME = "lineage_comments.txt"
-_ENTRY = re.compile(r"([0-9]+):(.*)")
+_ENTRY = re.compile(r"([A-Za-z0-9_-]{1,64}):(.*)")
 _INDENT = "    "
 _HEADER = """\
 # What each lineage is. You can edit this file:
@@ -30,7 +31,7 @@ _HEADER = """\
 def read(project):
     """`{lineage ID: (name, notes)}`. Raises OSError, or UnicodeError if it is not text."""
     found = {}
-    for lineage_id, lines in _entries(_text(project)):
+    for lineage_id, lines in _entries(_text(project), project):
         if lineage_id:
             name = _ENTRY.match(lines[0])[2].strip()
             notes = textwrap.dedent("\n".join(lines[1:])).strip("\n").rstrip()
@@ -46,7 +47,7 @@ def write(project, lineage_id, name="", notes=""):
     if name or notes:
         new = [f"{lineage_id}: {name}".rstrip(),
                *(_INDENT + line if line.strip() else "" for line in notes.split("\n") if notes)]
-    entries = _entries(text)
+    entries = _entries(text, project, lineage_id)
     if new and lineage_id not in [i for i, _ in entries]:
         entries.append((lineage_id, []))
     lines = []
@@ -70,14 +71,22 @@ def _text(project):
         return ""
 
 
-def _entries(text):
+def _entries(text, project, known=None):
     """`(lineage ID, lines)` in order. What is before the first entry has the ID None, and so
     do comments: lines that start with #."""
+    def starts(line):
+        entry = _ENTRY.match(line)
+        found = entry and entry[1]
+        if found and (found.isdecimal() or found == known
+                      or (project / "lineages" / found).is_dir()):
+            return found
+        return None
+
     entries = []
     for line in text.splitlines():
-        entry = _ENTRY.match(line)
-        if entry or line.startswith("#") or not entries:
-            entries.append((entry and entry[1], [line]))
+        lineage_id = starts(line)
+        if lineage_id or line.startswith("#") or not entries:
+            entries.append((lineage_id, [line]))
         else:
             entries[-1][1].append(line)
     return entries

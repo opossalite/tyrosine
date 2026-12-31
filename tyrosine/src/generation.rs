@@ -53,7 +53,7 @@ pub struct GenerationSummary {
 /// use tyrosine::{LineageConfig, Project};
 ///
 /// let project = Project::temporary().unwrap();
-/// let lineage = project.create_lineage(LineageConfig::new(2, 1).population_size(10)).unwrap();
+/// let lineage = project.create_lineage("walker", LineageConfig::new(2, 1).population_size(10)).unwrap();
 /// let outputs = lineage.current()[3].activate(&[1.0, 0.0]);
 /// for network in lineage.current() {
 ///     network.activate(&[0.0, 1.0]);

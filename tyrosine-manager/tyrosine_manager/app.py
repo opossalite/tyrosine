@@ -344,7 +344,7 @@ class Window(QMainWindow):
     def _new(self, get_config, intro="", picks=(), data=None, minimum=None):
         """Ask for settings and create a lineage."""
 
-        def create(project, config):
+        def create(project, lineage_id, config):
             if isinstance(project, str):
                 if not self.root:
                     raise Problem("There is no folder for new projects. Start the manager with "
@@ -355,7 +355,7 @@ class Window(QMainWindow):
                 except OSError as e:
                     raise Problem(f"Can't create the project: {e}") from e
             with busy():
-                lineage_id = changes.create(project, config, picks, data)
+                changes.create(project, lineage_id, config, picks, data)
             self.refresh()
             self._select_project(project.path)
             self.show_lineages()
@@ -448,9 +448,9 @@ class Window(QMainWindow):
         project, lineage_id = self.page.project, self.page.lineage_id
         number_shown = self.page.generation["number"]
 
-        def fork(config):
+        def fork(fork_id, config):
             with busy():
-                fork_id = changes.fork(project, lineage_id, number_shown, config)
+                changes.fork(project, lineage_id, fork_id, number_shown, config)
             self.show_lineages()
             self.select_lineage(fork_id)
             self.statusBar().showMessage(f"Created {fork_id}, a fork of {lineage_id}.", 30_000)

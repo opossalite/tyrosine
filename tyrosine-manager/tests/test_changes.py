@@ -5,6 +5,7 @@
 """Checks that Tyrosine accepts what the manager writes, and refuses what it refuses."""
 
 import copy
+import itertools
 import shutil
 import tempfile
 import unittest
@@ -35,7 +36,7 @@ class ChangesTest(unittest.TestCase):
         for name, inputs, outputs in (("small", 3, 2), ("large", 5, 1)):
             for seed in (1, 2):
                 lineage = cls.client.project(name).create_lineage(
-                    inputs, outputs, population_size=40, seed=seed, **GROWING)
+                    f"00000{seed}", inputs, outputs, population_size=40, seed=seed, **GROWING)
                 score_randomly(lineage, 20, seed, lambda r: r.random())
                 lineage.close()
         cls.small, cls.large = (cls.project(n) for n in ("small", "large"))
@@ -75,12 +76,16 @@ class ChangesTest(unittest.TestCase):
         self.assertEqual(changes.check(theirs), theirs)
 
     def test_settings_are_checked_like_in_tyrosine(self):
+        ids = itertools.count()
+
         def accepted_by_both(change):
             config = changes.default_config()
             config["population_size"] = 5
             change(config)
             try:
-                reply = self.client.call({"CreateTemporaryLineage": {"config": config}})
+                lineage = f"config-{next(ids)}"
+                reply = self.client.call({"CreateTemporaryLineage": {"lineage": lineage,
+                                                                    "config": config}})
                 self.client.call("CloseLineage")
                 theirs = bool(reply)
             except ServerError as e:
@@ -135,7 +140,8 @@ class ChangesTest(unittest.TestCase):
         self.assertEqual([config[k] for k in ("num_inputs", "num_outputs", "population_size")],
                          [5, 2, 152])
         self.assertTrue(1.0 <= config["species_compatibility_threshold"] <= 3.0)
-        lineage_id = changes.create(project, config, picks)
+        lineage_id = "one"
+        changes.create(project, lineage_id, config, picks)
         start = self.start(project, lineage_id)
         inputs = [0.4, -0.9, 0.2, 1.5, -0.3]
         for individual, _ in start:
@@ -149,7 +155,8 @@ class ChangesTest(unittest.TestCase):
         self.assertEqual([f["project"] for f in project.lineage(lineage_id)["founders"]],
                          ["small", "large", "small", "small"])
         # The same again gives the same lineage, and it evolves.
-        again = changes.create(project, config, picks)
+        again = "two"
+        changes.create(project, again, config, picks)
         self.assertEqual([g for _, g in self.start(project, again)], [g for _, g in start])
         score_randomly(self.client.project(project.name).lineage(again), 10, 1,
                        lambda r: r.random())
@@ -159,7 +166,8 @@ class ChangesTest(unittest.TestCase):
         project = self.new_project()
         picks = [self.pick(self.small, position=p) for p in (0, 39)]
         old = [self.genome(p) for p in picks]
-        lineage_id = changes.create(project, changes.suggest_config(picks), picks)
+        lineage_id = "walker"
+        changes.create(project, lineage_id, changes.suggest_config(picks), picks)
         new = [genome for _, genome in self.start(project, lineage_id)[:2]]
 
         def shared(genomes):
@@ -181,7 +189,7 @@ class ChangesTest(unittest.TestCase):
                               ({}, [picks[0]._replace(generation=20)]),
                               ({}, [picks[0]._replace(lineage="000009")])):
             with self.assertRaises(Problem):
-                changes.create(project, {**config, **change}, wrong)
+                changes.create(project, "walker", {**config, **change}, wrong)
         self.assertEqual(list((project.path / "lineages").iterdir()), [])
 
     # --- Shared files ---
@@ -191,7 +199,8 @@ class ChangesTest(unittest.TestCase):
         data = changes.share(self.small, "000001", 9)
         config = changes.shared_config(data)
         self.assertEqual(config, self.small.lineage("000001")["config"])
-        lineage_id = changes.create(project, config, data=data)
+        lineage_id = "walker"
+        changes.create(project, lineage_id, config, data=data)
         source = self.small.generation("000001", 9)
         start = self.start(project, lineage_id)
         groups = [s["members"] for s in source["species"]]
@@ -202,7 +211,7 @@ class ChangesTest(unittest.TestCase):
                 Network(genome).activate([0.1, -4.5, 0.7]),
                 Network(self.small.genome("000001", 9, individual.id)).activate([0.1, -4.5, 0.7]))
         with self.assertRaisesRegex(Problem, "can't start from"):
-            changes.create(project, {**config, "population_size": 39}, data=data)
+            changes.create(project, "small", {**config, "population_size": 39}, data=data)
 
     def test_damaged_shared_files(self):
         project = self.new_project()
@@ -214,7 +223,8 @@ class ChangesTest(unittest.TestCase):
             try:
                 changes.preview(bytes(damaged))
                 config = changes.shared_config(bytes(damaged))
-                lineage_id = changes.create(project, config, data=bytes(damaged))
+                lineage_id = f"damaged-{position}"
+                changes.create(project, lineage_id, config, data=bytes(damaged))
             except Problem:
                 refused += 1
             else:
@@ -243,9 +253,10 @@ class ChangesTest(unittest.TestCase):
     # --- Files and locks ---
 
     def test_forks(self):
-        lineage_id = changes.fork(self.small, "000001", 11)
+        lineage_id = "ours"
+        changes.fork(self.small, "000001", lineage_id, 11)
         self.addCleanup(changes.delete, self.small, lineage_id)
-        theirs = self.client.project("small").inspect_lineage("000001").fork_from(11)
+        theirs = self.client.project("small").inspect_lineage("000001").fork_from("theirs", 11)
         self.addCleanup(changes.delete, self.small, theirs.id)
         self.assertEqual([i.genome() for i in theirs.current()],
                          [g for _, g in sorted(self.start(self.small, lineage_id),
@@ -256,17 +267,18 @@ class ChangesTest(unittest.TestCase):
             del summary["id"], summary["created_at"]
         self.assertEqual(ours, theirs)
         with self.assertRaises(Problem):
-            changes.fork(self.small, "000001", 20)
+            changes.fork(self.small, "000001", "late", 20)
 
     def from_picks(self, project, lineage_id, generation):
         first = project.generation(lineage_id, generation)["individuals"][0]
         picks = [Pick(project, lineage_id, generation, first["id"], first["fitness"], 2, 1)]
-        return changes.create(project, changes.suggest_config(picks), picks)
+        changes.create(project, "picked", changes.suggest_config(picks), picks)
+        return "picked"
 
     def test_forks_with_other_settings(self):
         project = self.new_project()
         client = self.client.project(project.name)
-        source = client.create_lineage(2, 1, population_size=40, seed=3).id
+        source = client.create_lineage("source", 2, 1, population_size=40, seed=3).id
         score_randomly(client.lineage(source), 8, 1, lambda r: r.random())
         # Fork a fork: at a later generation, where the settings changed, and before that.
         steps = [(source, 4, {"species_stagnation_limit": 2, "target_species": 4}),
@@ -277,11 +289,13 @@ class ChangesTest(unittest.TestCase):
                  (None, 5, {"num_inputs": 4, "num_outputs": 2, "add_connection_rate": 0.9}),
                  (None, 5, {"num_inputs": 5, "population_size": 30})]
         previous = source
-        for origin, generation, changed in steps:
+        for step, (origin, generation, changed) in enumerate(steps):
             origin = origin or previous
-            theirs = client.inspect_lineage(origin).fork_from(generation, **changed)
+            theirs = client.inspect_lineage(origin).fork_from(f"theirs-{step}", generation,
+                                                              **changed)
             config = files.config_at(project.lineage_file(origin), generation)
-            ours = changes.fork(project, origin, generation, {**config, **changed})
+            ours = f"ours-{step}"
+            changes.fork(project, origin, ours, generation, {**config, **changed})
             a, b = (project.lineage_file(i) for i in (ours, theirs.id))
             for file in (a, b):
                 del file["lineage_id"], file["created_at"]
@@ -301,30 +315,32 @@ class ChangesTest(unittest.TestCase):
         # also when they are picked or shared.
         shared = changes.share(project, previous, 5)
         self.assertEqual(changes.shared_config(shared)["num_inputs"], 2)
-        for made in (changes.create(project, changes.shared_config(shared), data=shared),
-                     self.from_picks(project, previous, 5)):
+        changes.create(project, "shared", changes.shared_config(shared), data=shared)
+        for made in ("shared", self.from_picks(project, previous, 5)):
             self.assertEqual(client.lineage(made).info()["config"]["num_inputs"], 2)
         count = len(project.lineage_ids())
         for refused in ({"seed": 4}, {"num_inputs": 1}, {"population_size": 0},
                         {"survival_rate": 0.0}):
             with self.assertRaises(Problem):
-                changes.fork(project, source, 4,
+                changes.fork(project, source, "refused", 4,
                              {**project.lineage_file(source)["config"], **refused})
         self.assertEqual(len(project.lineage_ids()), count)
 
     def test_a_fork_keeps_its_founders(self):
         project = self.new_project()
         picks = [self.pick(self.small), self.pick(self.large)]
-        source = changes.create(project, changes.suggest_config(picks), picks)
+        source, fork = "source", "fork"
+        changes.create(project, source, changes.suggest_config(picks), picks)
         score_randomly(self.client.project(project.name).lineage(source), 2, 1,
                        lambda r: r.random())
-        fork = changes.fork(project, source, 0)
+        changes.fork(project, source, fork, 0)
         self.assertEqual(project.lineage(fork)["founders"], project.lineage(source)["founders"])
         self.client.project(project.name).lineage(fork).close()
 
     def test_locks(self):
         project = self.new_project()
-        lineage_id = changes.create(project, changes.default_config())
+        lineage_id = "walker"
+        changes.create(project, lineage_id, changes.default_config())
         remote = self.client.project(project.name)
         folder = project.path / "lineages" / lineage_id
         # A program has it open.
@@ -341,7 +357,7 @@ class ChangesTest(unittest.TestCase):
             with self.assertRaisesRegex(Problem, "There is no lineage"):
                 changes.delete(project, missing)
         # A damaged one can be deleted.
-        lineage_id = changes.create(project, changes.default_config())
+        changes.create(project, lineage_id, changes.default_config())
         (folder / "lineage.msgpack").write_bytes(b"garbage")
         changes.delete(project, lineage_id)
         self.assertFalse(folder.exists())
@@ -349,19 +365,33 @@ class ChangesTest(unittest.TestCase):
     def test_ids(self):
         project = self.new_project()
         lineages = project.path / "lineages"
-        create = lambda: changes.create(project, changes.default_config())
-        self.assertEqual(create(), "000001")
-        (lineages / "000007").mkdir()
-        (lineages / "notes").mkdir()
-        self.assertEqual(create(), "000008")
-        self.assertEqual(self.client.project(project.name).create_lineage(1, 1).id, "000009")
-        (lineages / str(2**64 - 1)).mkdir()
-        with self.assertRaisesRegex(Problem, "no lineage ID left"):
-            create()
+        create = lambda name: changes.create(project, name, changes.default_config())
+        for bad in ("", "a/b", "..", "a b", "x" * 65):
+            with self.assertRaisesRegex(Problem, "Choose an ID"):
+                create(bad)
+        self.assertFalse(lineages.exists() and list(lineages.iterdir()))
+        create("walker")
+        before = (lineages / "walker" / "lineage.msgpack").read_bytes()
+        with self.assertRaisesRegex(Problem, "already a lineage walker"):
+            create("walker")
+        self.assertEqual((lineages / "walker" / "lineage.msgpack").read_bytes(), before)
+        with self.assertRaises(ServerError) as raised:
+            self.client.project(project.name).create_lineage("walker", 1, 1)
+        self.assertEqual(raised.exception.code, "lineage_exists")
+        # What a crash left: a folder with generations, but no lineage.
+        (lineages / "left" / "generations").mkdir(parents=True)
+        (lineages / "left" / "generations" / "generation-000000.msgpack").write_bytes(b"old")
+        with changes._lock(lineages / "left"), \
+                self.assertRaisesRegex(Problem, "open in a program"):
+            create("left")
+        self.assertTrue((lineages / "left" / "generations").exists())  # not ours to delete
+        create("left")
+        self.assertEqual(project.num_evaluated("left"), 0)
 
     def test_a_crash_leaves_no_lineage(self):
         project = self.new_project()
-        source = changes.create(project, changes.default_config())
+        source = "source"
+        changes.create(project, source, changes.default_config())
         score_randomly(self.client.project(project.name).lineage(source), 3, 1,
                        lambda r: r.random())
         self.client.call("CloseLineage")
@@ -373,9 +403,10 @@ class ChangesTest(unittest.TestCase):
                                    + [OSError(28, "No space left on device")],
                                    wraps=real), \
                     self.assertRaisesRegex(Problem, "No space left"):
-                changes.fork(project, source, 2)
+                changes.fork(project, source, "fork", 2)
             self.assertEqual(sorted(project.path.rglob("*")), before)
-        self.assertEqual(changes.fork(project, source, 2), "000002")
+        changes.fork(project, source, "fork", 2)
+        self.assertEqual(project.lineage_ids(), ["fork", "source"])
 
     def test_checking_does_not_change_the_settings(self):
         config = changes.default_config()

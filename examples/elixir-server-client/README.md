@@ -63,7 +63,7 @@ XOR solved in generation 22 by individual 3244 (8 connections, 85 ancestors)
 | `--generations <n>` | Give up after this many generations (default 300). |
 | `--temporary` | Do not keep the lineage on the server's disk. |
 
-Lineages are saved in the server's project `xor-example`, created the first time: the
+Running it again with the same `--seed` continues its lineage. Lineages are saved in the server's project `xor-example`, created the first time: the
 folder `projects/xor-example/` in the server's root (by default your system's
 application-data folder; see the guide). The [user guide](../../docs/USER_GUIDE.md)
 covers the server, where lineages are kept, and the protocol.

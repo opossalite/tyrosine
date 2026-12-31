@@ -54,8 +54,8 @@ then open its `xor-project` folder.
 - **Look around**: double-click a lineage to open it, and an individual to see its network. Tick
   **Follow** to always see the newest generation while your program runs. If a lineage can't be
   read, point at its row to see why.
-- **Create a lineage**: **New lineage** asks for the settings. Then open it in your program by its
-  ID, such as `project.lineage("000001")`, and evolve it: the app can't do that, because only your
+- **Create a lineage**: **New lineage** asks for an ID and the settings. Then open it in your program by its
+  ID, such as `project.lineage("walker")`, and evolve it: the app can't do that, because only your
   program knows how to score a network.
 - **Fork**: continue from any generation in a new lineage, also with other settings, such as a
   larger population.

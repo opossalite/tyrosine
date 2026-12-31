@@ -150,7 +150,7 @@ impl Network {
     /// ```
     /// # use tyrosine::{LineageConfig, Project};
     /// let project = Project::temporary().unwrap();
-    /// let lineage = project.create_lineage(LineageConfig::new(2, 1)).unwrap();
+    /// let lineage = project.create_lineage("walker", LineageConfig::new(2, 1)).unwrap();
     /// let network = &lineage.current()[0];
     /// let outputs: Vec<f64> = network.activate(&[1.0, 0.0]);
     /// assert_eq!(outputs.len(), 1);

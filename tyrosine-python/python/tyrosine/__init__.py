@@ -7,7 +7,7 @@
     import tyrosine
 
     project = tyrosine.Project.named("my-project")
-    lineage = project.create_lineage(num_inputs=2, num_outputs=1, seed=42)
+    lineage = project.create_lineage("walker", num_inputs=2, num_outputs=1, seed=42)
     for _ in range(10):
         summary = lineage.evolve_with(lambda network: network.activate([1.0, 0.0])[0])
         print(summary.generation, summary.best_fitness)
