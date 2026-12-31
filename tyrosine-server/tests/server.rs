@@ -576,6 +576,7 @@ fn fork_matches_the_library() {
                 ("add_node_rate".to_owned(), Setting::Number(0.5)),
                 ("population_size".to_owned(), Setting::Whole(35)),
                 ("num_inputs".to_owned(), Setting::Whole(4)),
+                ("trim_history".to_owned(), Setting::Flag(true)),
             ]
             .into(),
         }),
@@ -586,6 +587,7 @@ fn fork_matches_the_library() {
             c.set_add_node_rate(0.5);
             c.set_population_size(35);
             c.set_num_inputs(4);
+            c.set_trim_history(true);
         })
         .unwrap();
     assert_same_current(&mut client, &direct_changed);

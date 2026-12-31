@@ -818,28 +818,18 @@ change):
   activation functions while Tyrosine uses only tanh; how users would describe the node
   layout (the *substrate*); and what it would change in the file formats, the server
   protocol and determinism. Outcome: a written recommendation to implement it or not.
-- **G4 Trim a lineage** (maintainer request, December 2026). Every generation is kept in full,
-  which adds up: 150 networks with 42 inputs and 7 outputs take about 0.7 MB per generation, so
-  10 000 generations are about 7 GB. Add an option to keep only some of them.
-
-  What to keep, as the maintainer suggested (the details are open):
-  - the first 10 generations, then every 10th until 100, every 100th until 1000, and so on;
-  - every significant development, for example a new best fitness or a new species. Fitness that
-    depends on the opponents, as in self-play, can't be compared between generations, so a new
-    best fitness is not enough there; the program may have to mark generations itself;
-  - always the newest evaluated generation, which the current one is computed from.
-
-  To design first:
-  - Deleting files outright breaks what reads every generation: `ancestry`, `descendants`,
-    `generation(n)`, forks (which copy `0..=n`) and the plots in `tyrosine-manager`. An
-    alternative is to keep a small record of each trimmed generation: its fitness values and
-    summary. Evolution is deterministic, so any generation can then be computed again from the
-    nearest earlier one that is kept. That is slower, and needs a Tyrosine version that evolves
-    in the same way.
-  - Trim when asked, automatically while evolving, or both.
-  - The commit protocol: a crash while trimming must leave a lineage that works, and so must
-    readers that are open at the time.
-  - It changes the file format, so `tyrosine-manager` and the server have to follow.
+- **G4 Trim a lineage** (maintainer request). Done in 0.13.2 (December 2026): the setting
+  `trim_history`, on by default, and **Trim…** in `tyrosine-manager` for existing lineages. The design is in
+  INTERFACES §7.8. Decided on the way:
+  - A trimmed generation keeps its fitness values rather than only their ranking: stagnation
+    depends on whether a fitness is higher than before, so rankings are not enough to evolve it
+    again. It also keeps the parents and species, so ancestry and the plots of the manager work
+    without computing anything.
+  - No generations are kept for being a significant development (maintainer decision): too hard to
+    tell. With `target_species`, about half of all generations had a new species, and in self-play
+    a new best fitness means little.
+  - Deleting generations for good is not offered. It would save little more: about 4 KB per
+    generation for 150 networks.
 
 ---
 

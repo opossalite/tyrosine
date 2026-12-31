@@ -144,6 +144,12 @@ size or more inputs and outputs, fork it:
 | `survival_rate` | 0.2 | Part of each species, best first, that may reproduce. |
 | `elitism_min_species_size` | `Some(6)` | Species with at least this many members keep their best network unchanged. `None`: none do. |
 
+**History**
+
+| Setting | Default | What it does |
+|---|---|---|
+| `trim_history` | `true` | Save disk space: most generations are saved without their networks, which are computed again when you read them ([more](docs/USER_GUIDE.md#trimming-a-long-lineage)). Never changes how the lineage evolves. |
+
 ## Implementation Specifics
 
 The original paper doesn't specify every implementation detail; here are some choices we made:

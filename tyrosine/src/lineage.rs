@@ -43,11 +43,20 @@
 //!   evolved with the new ones, after its networks got any new inputs and outputs. The file
 //!   keeps the earlier settings, because reading generations up to `n` needs them.
 //!
+//! - Trimming (`LineageConfig::trim_history`): a generation file that need not be kept in full
+//!   ([`is_kept`]) is replaced, in one atomic write, by a much smaller one without the genomes
+//!   but with the same fitness. Both say the same, because evolving from the last full
+//!   generation before it gives the genomes again. So this is never a commit: a reader, or a
+//!   crash, sees one form or the other. `evolve` trims one generation after its commit, and
+//!   ignores a failure. `fork_from` trims its copies, but writes generation `n` in full.
+//!   `tyrosine-manager` can start trimming an existing lineage: holding the lock, it trims the
+//!   generation files, then writes `lineage.msgpack` with the setting on.
+//!
 //! A crash at any point leaves either the old state or the committed one. Reopening
 //! needs no repair beyond removing half-written temporary files, so a failed write
 //! always means that nothing changed.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -58,7 +67,7 @@ use crate::error::TyrosineError;
 use crate::generation::{Generation, GenerationSummary, summary_of};
 use crate::genome::Genome;
 use crate::network::Network;
-use crate::persist::{self, DecodeError, body};
+use crate::persist::{self, DecodeError, StoredGeneration, body};
 use crate::population::{IndividualId, Parents, Population};
 use crate::project::TempDir;
 use crate::storage::{LockGuard, Storage};
@@ -91,8 +100,26 @@ struct Core {
     created_at: Option<u64>,
     /// What generation 0 is made from, if not from random networks.
     founders: Vec<body::FounderRecord>,
+    /// The trimmed generation that was computed last, as it was evaluated. Reading the
+    /// generations in order then takes one step for each.
+    recomputed: Mutex<Option<Population>>,
     /// Keeps a temporary project's folder alive.
     temp: Option<Arc<TempDir>>,
+}
+
+/// How many of the newest evaluated generations are always kept in full. At least 1: the
+/// current generation is computed from the newest one.
+const KEPT_NEWEST: u64 = 10;
+
+/// Whether trimming keeps a generation in full when `newest` is the newest evaluated one: 0 to
+/// 9, every 10th until 100, every 100th until 1000, then every 1000th, and the newest ones. So
+/// at most 999 generations have to be evolved to compute one again.
+/// `tyrosine-manager` does the same (`is_kept` in `changes.py`).
+fn is_kept(generation: u64, newest: u64) -> bool {
+    let step = generation
+        .checked_ilog10()
+        .map_or(1, |n| 10u64.pow(n.min(3)));
+    generation.is_multiple_of(step) || newest - generation < KEPT_NEWEST
 }
 
 /// A lineage open for evolving: its current generation, which you evaluate, and its
@@ -181,6 +208,11 @@ macro_rules! read_methods {
         /// An evaluated generation, read from disk, with its fitness and summary.
         /// [`GenerationNotFound`](TyrosineError::GenerationNotFound) unless
         /// `n < num_evaluated()`.
+        ///
+        /// If it was trimmed ([`trim_history`](field@LineageConfig::trim_history)), its
+        /// networks are computed again, which takes longer the further it is from the last
+        /// kept generation before it. To read many, go from old to new: each one then
+        /// continues from the one before.
         pub fn generation(&self, n: u64) -> Result<Generation, TyrosineError> {
             if n >= self.count_evaluated()? {
                 return Err(self.core.generation_not_found(n));
@@ -271,6 +303,10 @@ macro_rules! read_methods {
         /// time. Until then a network ignores its new inputs, and its new outputs are 0.
         /// Generations up to `n` keep their size and their networks.
         ///
+        /// `trim_history` applies to the whole fork, also to the generations it copies. Unless you
+        /// change it, it is that of this lineage. So a fork is also a way to trim a lineage
+        /// that was not.
+        ///
         /// `seed` and `initial_connectivity` can't change, because they only affect
         /// generation 0. That, fewer inputs or outputs, and values out of range are
         /// [`InvalidConfig`](TyrosineError::InvalidConfig).
@@ -282,6 +318,7 @@ macro_rules! read_methods {
         ) -> Result<Lineage, TyrosineError> {
             let current = self.config_at(n)?;
             let mut config = current.clone();
+            config.trim_history = self.core.config.trim_history;
             change(&mut config);
             current.validate_fork(&config)?;
             self.core.fork_from(id.as_ref(), n, config)
@@ -398,6 +435,8 @@ impl Lineage {
         let next = population.evolved(fitness)?;
         let summary = summary_of(population, fitness)?;
         self.core.write_generation(population, fitness, &summary)?;
+        // The generation is saved. If trimming an old one fails, that one just stays larger.
+        let _ = self.core.trim_after(population.generation());
         self.current = Generation::current(next);
         Ok(summary)
     }
@@ -491,6 +530,7 @@ impl Lineage {
             forked_from: None,
             created_at: now(),
             founders: Vec::new(),
+            recomputed: Mutex::default(),
             temp,
         };
         core.write_lineage_file()?;
@@ -599,6 +639,7 @@ impl Core {
             founders: file.founders,
             id: id.to_owned(),
             storage,
+            recomputed: Mutex::default(),
             temp,
         })
     }
@@ -648,6 +689,28 @@ impl Core {
             .ok_or_else(|| self.generation_not_found(n))
     }
 
+    /// Read a whole file of an evaluated generation, full or trimmed.
+    fn read_stored(&self, n: u64) -> Result<StoredGeneration, TyrosineError> {
+        let bytes = self.generation_bytes(n)?;
+        persist::decode_generation(&bytes)
+            .map_err(|e| decode_error(&self.generation_path(n), persist::KIND_GENERATION, e))
+    }
+
+    fn generation_bytes(&self, n: u64) -> Result<Vec<u8>, TyrosineError> {
+        let path = self.generation_path(n);
+        self.storage
+            .read(&path)
+            .map_err(|e| io_error(&path, e))?
+            .ok_or_else(|| self.generation_not_found(n))
+    }
+
+    fn corrupt_generation(&self, n: u64, message: impl Into<String>) -> TyrosineError {
+        TyrosineError::Corrupt {
+            path: self.generation_path(n),
+            message: message.into(),
+        }
+    }
+
     /// The current generation of a lineage whose newest evaluated generation is
     /// `newest`: that one evolved again with its saved fitness, or generation 0.
     fn population_after(&self, newest: Option<u64>) -> Result<Population, TyrosineError> {
@@ -680,25 +743,124 @@ impl Core {
 
     /// An evaluated generation's population and fitness, checked against the lineage.
     fn load(&self, generation: u64) -> Result<(Population, Vec<f64>), TyrosineError> {
-        let path = self.generation_path(generation);
-        let record: body::GenerationFile = self.read_generation(generation)?;
-        let corrupt = |message: String| TyrosineError::Corrupt {
-            path: path.clone(),
-            message,
+        let (mut population, fitness) = match self.read_stored(generation)? {
+            StoredGeneration::Full(file) => (self.restore(generation, &file.state)?, file.fitness),
+            StoredGeneration::Trimmed(file) => {
+                (self.recompute(generation, file.checksum)?, file.fitness)
+            }
         };
-        let mut population =
-            Population::from_state(self.config_before(generation).clone(), &record.state)
-                .map_err(corrupt)?;
         population.change_config(self.config_at(generation).clone());
-        if population.generation() != generation {
-            return Err(corrupt(
-                "generation number does not match the file name".into(),
+        population
+            .validate_fitness(&fitness)
+            .map_err(|e| self.corrupt_generation(generation, e.to_string()))?;
+        Ok((population, fitness))
+    }
+
+    /// The population in the file of a generation, as it was evaluated.
+    fn restore(
+        &self,
+        generation: u64,
+        state: &body::PopulationState,
+    ) -> Result<Population, TyrosineError> {
+        if state.generation != generation {
+            return Err(self
+                .corrupt_generation(generation, "generation number does not match the file name"));
+        }
+        Population::from_state(self.config_before(generation).clone(), state)
+            .map_err(|e| self.corrupt_generation(generation, e))
+    }
+
+    fn lock_recomputed(&self) -> MutexGuard<'_, Option<Population>> {
+        self.recomputed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The population of a trimmed generation, as it was evaluated: evolved again, with the
+    /// saved fitness values, from the last full generation before it.
+    fn recompute(&self, generation: u64, checksum: u32) -> Result<Population, TyrosineError> {
+        let mut recomputed = self.lock_recomputed();
+        let known = |g| recomputed.as_ref().filter(|p| p.generation() == g).cloned();
+        if let Some(population) = known(generation) {
+            return Ok(population);
+        }
+        // Go back to where to start, collecting the fitness of the generations on the way.
+        let mut steps = Vec::new();
+        let mut population = loop {
+            let g = (generation - steps.len() as u64)
+                .checked_sub(1)
+                .ok_or_else(|| {
+                    self.corrupt_generation(generation, "no generation before it is kept in full")
+                })?;
+            let (start, fitness) = match self.read_stored(g)? {
+                StoredGeneration::Full(file) => (Some(self.restore(g, &file.state)?), file.fitness),
+                StoredGeneration::Trimmed(file) => (known(g), file.fitness),
+            };
+            steps.push(fitness);
+            if let Some(start) = start {
+                break start;
+            }
+        };
+        while let Some(fitness) = steps.pop() {
+            let g = population.generation();
+            population.change_config(self.config_at(g).clone());
+            population
+                .grow()
+                .map_err(|e| self.corrupt_generation(g, e))?;
+            population = population
+                .evolved(&fitness)
+                .map_err(|e| self.corrupt_generation(g, e.to_string()))?;
+        }
+        if persist::checksum(&population.to_state()) != checksum {
+            return Err(self.corrupt_generation(
+                generation,
+                "computing this trimmed generation again gives other networks than it had: a \
+                 file is damaged, or it was made by a version of Tyrosine that evolves \
+                 differently",
             ));
         }
-        population
-            .validate_fitness(&record.fitness)
-            .map_err(|e| corrupt(e.to_string()))?;
-        Ok((population, record.fitness))
+        *recomputed = Some(population.clone());
+        Ok(population)
+    }
+
+    /// The file of a generation without its genomes, or `None` if it is trimmed already.
+    fn trimmed_bytes(&self, n: u64) -> Result<Option<Vec<u8>>, TyrosineError> {
+        Ok(match self.read_stored(n)? {
+            StoredGeneration::Full(file) => Some(persist::encode_trimmed_generation(&file.into())),
+            StoredGeneration::Trimmed(_) => None,
+        })
+    }
+
+    /// The file of a generation with its genomes, computed again if it is trimmed.
+    fn full_bytes(&self, n: u64) -> Result<Vec<u8>, TyrosineError> {
+        match self.read_stored(n)? {
+            StoredGeneration::Full(_) => self.generation_bytes(n),
+            StoredGeneration::Trimmed(file) => {
+                Ok(persist::encode_generation(&body::GenerationFile {
+                    state: self.recompute(n, file.checksum)?.to_state(),
+                    fitness: file.fitness,
+                    summary: file.summary,
+                }))
+            }
+        }
+    }
+
+    /// Trim the generation that is no longer one of the newest once `newest` is saved, if the
+    /// lineage is to be trimmed.
+    fn trim_after(&self, newest: u64) -> Result<(), TyrosineError> {
+        let Some(n) = newest.checked_sub(KEPT_NEWEST) else {
+            return Ok(());
+        };
+        if self.config.trim_history
+            && !is_kept(n, newest)
+            && let Some(bytes) = self.trimmed_bytes(n)?
+        {
+            let path = self.generation_path(n);
+            self.storage
+                .write_atomic(&path, &bytes)
+                .map_err(|e| io_error(&path, e))?;
+        }
+        Ok(())
     }
 
     fn generation(&self, n: u64) -> Result<Generation, TyrosineError> {
@@ -781,12 +943,16 @@ impl Core {
 
     /// Fork after generation `n`, which must exist, and evolve it with `config`.
     fn fork_from(&self, id: &str, n: u64, config: LineageConfig) -> Result<Lineage, TyrosineError> {
+        // In full, so that opening the fork does not have to compute it every time.
+        let newest = self.full_bytes(n)?;
         let mut earlier_configs = self.earlier_configs.clone();
         earlier_configs.retain(|e| e.before < n);
-        let made_with = self.config_before(n);
-        if *made_with != config {
+        let mut made_with = self.config_before(n).clone();
+        // Trimming is about the files of the whole lineage, not about some generations.
+        made_with.trim_history = config.trim_history;
+        if made_with != config {
             earlier_configs.push(EarlierConfig {
-                config: made_with.clone(),
+                config: made_with,
                 before: n,
             });
         }
@@ -801,6 +967,7 @@ impl Core {
             }),
             created_at: now(),
             founders: self.founders.clone(),
+            recomputed: Mutex::new(self.lock_recomputed().clone()),
             temp: self.temp.clone(),
         };
         // Compute the fork's current generation first, from the files of the source: if they
@@ -809,18 +976,22 @@ impl Core {
 
         let lock = claim(self.storage.as_ref(), id)?;
         core.id = id.to_owned();
-        for g in 0..=n {
-            let from = self.generation_path(g);
-            let to = core.generation_path(g);
-            let bytes = self
-                .storage
-                .read(&from)
-                .map_err(|e| io_error(&from, e))?
-                .ok_or_else(|| self.generation_not_found(g))?;
+        let write = |g, bytes: &[u8]| {
+            let path = core.generation_path(g);
             self.storage
-                .write_atomic(&to, &bytes)
-                .map_err(|e| io_error(&to, e))?;
+                .write_atomic(&path, bytes)
+                .map_err(|e| io_error(&path, e))
+        };
+        for g in 0..n {
+            let trimmed = if core.config.trim_history && !is_kept(g, n) {
+                self.trimmed_bytes(g)?
+            } else {
+                None
+            };
+            let bytes = trimmed.map_or_else(|| self.generation_bytes(g), Ok)?;
+            write(g, &bytes)?;
         }
+        write(n, &newest)?;
         core.write_lineage_file()?; // the commit
         Ok(Lineage {
             _lock: lock,
@@ -950,17 +1121,20 @@ fn read_file<T: serde::de::DeserializeOwned>(
     let Some(bytes) = storage.read(path).map_err(|e| io_error(path, e))? else {
         return Ok(None);
     };
-    match persist::decode(kind, &bytes) {
-        Ok(v) => Ok(Some(v)),
-        Err(DecodeError::UnsupportedVersion(found)) => Err(TyrosineError::UnsupportedFormat {
-            path: path.to_owned(),
+    persist::decode(kind, &bytes)
+        .map(Some)
+        .map_err(|e| decode_error(path, kind, e))
+}
+
+fn decode_error(path: &str, kind: &str, e: DecodeError) -> TyrosineError {
+    let path = path.to_owned();
+    match e {
+        DecodeError::UnsupportedVersion(found) => TyrosineError::UnsupportedFormat {
+            path,
             found,
             supported: persist::format_version(kind),
-        }),
-        Err(DecodeError::Corrupt(message)) => Err(TyrosineError::Corrupt {
-            path: path.to_owned(),
-            message,
-        }),
+        },
+        DecodeError::Corrupt(message) => TyrosineError::Corrupt { path, message },
     }
 }
 
@@ -1816,5 +1990,230 @@ mod tests {
         assert_eq!(history.num_evaluated().unwrap(), 5);
         assert_eq!(history.generation(4).unwrap().number(), 4);
         assert_eq!(history.summary().unwrap().num_evaluated, 5);
+    }
+
+    // --- Trimming ---
+
+    /// The generations of a lineage that are trimmed.
+    fn trimmed(storage: &MemStorage, id: &str) -> Vec<u64> {
+        let names = storage.list(&format!("lineages/{id}/generations")).unwrap();
+        let read = |name: &String| {
+            let path = format!("lineages/{id}/generations/{name}");
+            storage.read(&path).unwrap().unwrap()
+        };
+        names
+            .iter()
+            .filter(|name| {
+                matches!(
+                    persist::decode_generation(&read(name)).unwrap(),
+                    StoredGeneration::Trimmed(_)
+                )
+            })
+            .map(|name| persist::parse_generation_file_name(name).unwrap())
+            .collect()
+    }
+
+    /// The same generation in both: its networks, fitness, species and summary.
+    fn assert_same_generation(a: &LineageHistory, b: &LineageHistory, n: u64) {
+        let (a, b) = (a.generation(n).unwrap(), b.generation(n).unwrap());
+        assert_eq!(a.population().state_bytes(), b.population().state_bytes());
+        assert_eq!(a.info(), b.info(), "generation {n}");
+    }
+
+    #[test]
+    fn which_generations_are_kept() {
+        let kept = |newest| -> Vec<u64> { (0..=newest).filter(|&n| is_kept(n, newest)).collect() };
+        assert_eq!(kept(9), Vec::from_iter(0..10));
+        assert_eq!(kept(25), Vec::from_iter((0..=10).chain(16..=25)));
+        let long: Vec<u64> = (0..10)
+            .chain((10..100).step_by(10))
+            .chain((100..1000).step_by(100))
+            .chain((1000..=3000).step_by(1000))
+            .chain(3446..=3455)
+            .collect();
+        assert_eq!(kept(3455), long);
+        // From 1000 on, every 1000th.
+        let later: Vec<u64> = (1000..=23_000)
+            .step_by(1000)
+            .chain(23_446..=23_455)
+            .collect();
+        assert_eq!(kept(23_455)[28..], later);
+        assert!(is_kept(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn a_trimmed_lineage_is_the_same_as_a_full_one() {
+        const GENERATIONS: u64 = 125;
+        for settings in [config(), config().target_species(Some(6))] {
+            let storage = Arc::new(MemStorage::new());
+            for (id, trim) in [("full", false), ("trimmed", true)] {
+                let mut lineage = project(&storage)
+                    .create_lineage(id, settings.clone().trim_history(trim))
+                    .unwrap();
+                for g in 0..GENERATIONS {
+                    if g % 40 == 7 {
+                        drop(lineage);
+                        lineage = project(&storage).lineage(id).unwrap();
+                    }
+                    step(&mut lineage).unwrap();
+                }
+            }
+            let expected: Vec<u64> = (0..GENERATIONS)
+                .filter(|&n| !is_kept(n, GENERATIONS - 1))
+                .collect();
+            assert_eq!(trimmed(&storage, "trimmed"), expected);
+            assert_eq!(trimmed(&storage, "full"), []);
+
+            let open = |id| project(&storage).inspect_lineage(id).unwrap();
+            let (full, small) = (open("full"), open("trimmed"));
+            for n in (0..GENERATIONS).chain([115, 57, 57, 58, 56, 99, 11]) {
+                assert_same_generation(&full, &small, n);
+            }
+            assert_same_generation(&full, &open("trimmed"), 119); // with nothing computed yet
+            let last = full.latest().unwrap().unwrap().best().unwrap().id();
+            assert_eq!(full.ancestry(last).unwrap(), small.ancestry(last).unwrap());
+            assert_eq!(full.descendants(3).unwrap(), small.descendants(3).unwrap());
+            assert_eq!(
+                state(&project(&storage).lineage("full").unwrap()),
+                state(&project(&storage).lineage("trimmed").unwrap())
+            );
+            let read = |id: &str| {
+                let name = persist::generation_file_name(57);
+                let path = format!("lineages/{id}/generations/{name}");
+                storage.read(&path).unwrap().unwrap()
+            };
+            assert!(read("trimmed").len() * 5 < read("full").len());
+        }
+    }
+
+    #[test]
+    fn forks_of_and_to_trimmed_lineages() {
+        let storage = Arc::new(MemStorage::new());
+        let mut full = project(&storage)
+            .create_lineage("full", config().trim_history(false))
+            .unwrap();
+        for _ in 0..60 {
+            step(&mut full).unwrap();
+        }
+        // Forking is a way to trim a lineage that was not.
+        let small = full
+            .fork_from_with("small", 57, |c| c.set_trim_history(true))
+            .unwrap();
+        let expected = |newest| Vec::from_iter((0..=newest).filter(|&n| !is_kept(n, newest)));
+        assert_eq!(trimmed(&storage, "small"), expected(57));
+        assert!(small.summary().unwrap().earlier_configs.is_empty());
+        assert_eq!(state(&small), reference(58));
+
+        // From a trimmed generation. That one is full in the fork.
+        let mut fork = small.fork_from("fork", 35).unwrap();
+        assert_eq!(state(&fork), reference(36));
+        let mut without_newest = expected(57);
+        without_newest.retain(|&n| n < 35);
+        assert_eq!(trimmed(&storage, "fork"), without_newest);
+        for _ in 36..60 {
+            step(&mut fork).unwrap();
+        }
+        assert_eq!(state(&fork), reference(60));
+        assert_eq!(trimmed(&storage, "fork"), expected(59));
+
+        // Computing generations again across a change of the settings, size and shape.
+        let change = |c: &mut LineageConfig| {
+            c.set_population_size(55);
+            c.set_num_inputs(4);
+            c.set_num_outputs(2);
+            c.set_target_species(Some(5));
+            c.set_add_connection_rate(0.5);
+        };
+        for (source, id, trim) in [(&full, "changed", false), (&small, "changed-small", true)] {
+            let mut fork = source
+                .fork_from_with(id, 33, |c| {
+                    change(c);
+                    c.set_trim_history(trim);
+                })
+                .unwrap();
+            for _ in 0..27 {
+                step(&mut fork).unwrap();
+            }
+        }
+        assert_eq!(trimmed(&storage, "changed-small"), expected(60));
+        let open = |id| project(&storage).inspect_lineage(id).unwrap();
+        for n in (0..61).rev() {
+            assert_same_generation(&open("changed"), &open("changed-small"), n);
+        }
+    }
+
+    #[test]
+    fn a_crash_while_trimming_loses_nothing() {
+        const TARGET: u64 = 25; // generations 11 to 14 are trimmed
+        let evolve = |storage: &Arc<MemStorage>| -> Result<(), TyrosineError> {
+            let mut lineage = project(storage).lineage("walker")?;
+            while lineage.num_evaluated() < TARGET {
+                step(&mut lineage)?;
+            }
+            Ok(())
+        };
+        let start = Arc::new(MemStorage::new());
+        let mut lineage = project(&start)
+            .create_lineage("walker", config().trim_history(true))
+            .unwrap();
+        while lineage.num_evaluated() < 20 {
+            step(&mut lineage).unwrap();
+        }
+        drop(lineage);
+        let full = evolved_lineage(TARGET);
+        let full = project(&full).inspect_lineage("000001").unwrap();
+        for budget in 0.. {
+            let storage = Arc::new(start.restarted());
+            storage.crash_after(budget);
+            let _ = evolve(&storage); // an error while trimming is not reported
+            let crashed = storage.crashed();
+            let after = Arc::new(storage.restarted());
+            evolve(&after).unwrap();
+            let history = project(&after).inspect_lineage("walker").unwrap();
+            for n in 0..TARGET {
+                assert_same_generation(&full, &history, n);
+            }
+            // At most the one that was being trimmed is still in full.
+            assert!(trimmed(&after, "walker").len() >= 3);
+            if !crashed {
+                assert_eq!(budget, 5 + 4); // one write for each generation, saved or trimmed
+                assert_eq!(trimmed(&after, "walker"), [11, 12, 13, 14]);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_trimmed_generation_that_comes_out_differently_is_refused() {
+        let storage = Arc::new(MemStorage::new());
+        let mut lineage = project(&storage)
+            .create_lineage("walker", config().trim_history(true))
+            .unwrap();
+        for _ in 0..30 {
+            step(&mut lineage).unwrap();
+        }
+        drop(lineage);
+        let path = format!(
+            "lineages/walker/generations/{}",
+            persist::generation_file_name(12)
+        );
+        let StoredGeneration::Trimmed(mut file) =
+            persist::decode_generation(&storage.read(&path).unwrap().unwrap()).unwrap()
+        else {
+            panic!("generation 12 is trimmed");
+        };
+        file.fitness.reverse();
+        let bytes = persist::encode_trimmed_generation(&file);
+        storage.write_atomic(&path, &bytes).unwrap();
+        let history = project(&storage).inspect_lineage("walker").unwrap();
+        history.generation(12).unwrap(); // its own fitness is used for its offspring
+        match history.generation(14) {
+            Err(TyrosineError::Corrupt { path, message }) => {
+                assert!(path.ends_with("000014.msgpack"), "{path}");
+                assert!(message.contains("evolves differently"), "{message}");
+            }
+            other => panic!("{:?}", other.map(|g| g.number())),
+        }
+        history.generation(20).unwrap(); // kept, so it does not depend on it
     }
 }

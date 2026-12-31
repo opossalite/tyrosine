@@ -34,6 +34,7 @@ class Settings(TypedDict, total=False):
     population_stagnation_limit: int | None
     survival_rate: float
     elitism_min_species_size: int | None
+    trim_history: bool
 
 
 class Changes(Settings, total=False):

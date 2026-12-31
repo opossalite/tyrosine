@@ -148,7 +148,7 @@ class IndividualView(QWidget):
         self.title.linkActivated.connect(self._title_link)
         self.drawing = NetworkView()
         self._genome = None
-        export = QPushButton("Export as DOT…")
+        export = self._export_button = QPushButton("Export as DOT…")
         export.setToolTip("Save the network as text that Graphviz can draw")
         export.clicked.connect(self._export)
         picture = QWidget()
@@ -194,7 +194,11 @@ class IndividualView(QWidget):
         layout.addWidget(splitter, 1)
 
     def show_individual(self, individual, genome):
+        """`genome` is None if the generation was trimmed: then there is only the family."""
         self.individual, self._genome = individual, genome
+        self._export_button.setEnabled(genome is not None)
+        trimmed = genome is None
+        genome = genome or {"nodes": [], "connections": []}
         parents = " and ".join(f"<a href='{p}'>{p}</a>" for p in parent_ids(individual))
         parents = f"from {parents}" if parents else "no parents"
         hidden = sum(n["kind"] == "Hidden" for n in genome["nodes"])
@@ -202,7 +206,8 @@ class IndividualView(QWidget):
         self.title.setText(
             f"<b>Individual {individual['id']}</b> · fitness {number(individual['fitness'])} · "
             f"species {individual['species']} · born in generation {individual['born']}, {parents} "
-            f"· {hidden} hidden nodes, {enabled} enabled connections")
+            + ("· its network is not saved, because this generation was trimmed" if trimmed else
+               f"· {hidden} hidden nodes, {enabled} enabled connections"))
         self.drawing.show_genome(genome)
         name = names(genome)
         self.genes.setRowCount(len(genome["connections"]))

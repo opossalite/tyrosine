@@ -498,6 +498,7 @@ pub type Changes = BTreeMap<String, Setting>;
 #[serde(untagged)]
 #[allow(missing_docs, reason = "the names say it all")]
 pub enum Setting {
+    Flag(bool),
     Whole(u64),
     Number(f64),
     Text(String),
@@ -549,7 +550,12 @@ mod tests {
             change("weight_limit", Setting::Whole(2)).unwrap(),
             config.clone().weight_limit(Some(2.0))
         );
+        assert_eq!(
+            change("trim_history", Setting::Flag(true)).unwrap(),
+            config.clone().trim_history(true)
+        );
         for (name, value) in [
+            ("trim_history", Setting::Whole(1)),
             ("weight_limits", Setting::Off),
             ("seed", Setting::Off),
             ("target_species", Setting::Number(0.5)),

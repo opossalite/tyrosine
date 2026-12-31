@@ -155,7 +155,7 @@ Serialized (in `lineage.msgpack` and the protocol), it is one map with a name fo
 field. When it is read, only `num_inputs` and `num_outputs` must be there; any other missing
 one gets its default. The settings that can be off are `Option`s, and null when off:
 `target_species`, `species_normalize_min_connections`, `weight_limit`, `species_stagnation_limit`,
-`population_stagnation_limit` and `elitism_min_species_size`.
+`population_stagnation_limit` and `elitism_min_species_size`. `trim_history` (§7.8) is a boolean.
 
 The TOML readers (`from_toml_str`, `from_toml_file`) were removed in December 2026 with the
 maintainer's approval, to have fewer dependencies.
@@ -441,8 +441,8 @@ The exhaustive code test in `error.rs` stays.
 ```
 
 There is **no working file**. File kinds are `tyrosine.lineage` and
-`tyrosine.generation`. The format version is 4 for `tyrosine.lineage` (below) and 1 for
-the other. Encoding is
+`tyrosine.generation`. The format version is 4 for `tyrosine.lineage` (below). For
+`tyrosine.generation` it is 1, or 2 if the generation was trimmed (§7.8). Encoding is
 unchanged: `lineage.msgpack` uses named fields, generation files are positional.
 
 - `lineage.msgpack` is the old `RunFile` with `run_id` → `lineage_id` and
@@ -816,3 +816,42 @@ forks a lineage chooses its ID, and Tyrosine never makes one up.
   impossible ID or a folder that can't be read.
 - A folder without `lineage.msgpack` (left by a crash) does not take its ID.
 - `tyrosine-manager` asks for the ID of the lineages it makes.
+
+### 7.8 Trimming (0.13.2)
+
+Maintainer decision, December 2026.
+
+```rust
+// LineageConfig gains (true by default):
+pub trim_history: bool,
+```
+
+- **Default.** On (maintainer decision). As for any setting, a lineage whose file does not have it
+  gets the default, so lineages from before 0.13.2 are trimmed from when they are continued. That
+  leaves the generations before the last 10 at that time in full.
+- **What is kept.** When `L` is the newest evaluated generation, generation `n` is kept in full if
+  `n > L - 10`, or if `n` is a multiple of the largest power of 10 that is not above it, but at
+  most 1000 (0 to 9, 10, 20, …, 90, 100, 200, …, 900, 1000, 2000, … without end). The others are
+  *trimmed*. Readers don't rely on this schedule, so it can change.
+- **File.** A trimmed generation has the same name and kind (`tyrosine.generation`), in version 2.
+  Its body has every field where version 1 has it, with nil for `rng`, `innovations`, every
+  `genome` and every `representative`, without `compatibility_threshold`, and with one more element
+  at the end: `checksum`, the CRC-32 of the encoded `state` of the full file. Full generations stay
+  in version 1, so older versions still read lineages with the setting off.
+- **Reading.** All read methods and operations give the same as before. For `generation(n)` and
+  `Genome`, the networks are computed again: from the last full generation before `n`, every
+  generation is evolved with its saved fitness and the configuration of §7.6. If the checksum
+  then differs, that is `Corrupt`. The other operations need no networks.
+- **Commit protocol.** After its commit, `evolve` replaces generation `L - 10` by its trimmed form
+  if it is not to be kept. That is one atomic write, and both forms mean the same, so a crash or a
+  concurrent reader sees one or the other. If it fails, `evolve` still succeeds, and that file
+  stays in full.
+- **Forks.** The setting is about the whole lineage: a fork takes over the one of its source, not
+  the one of generation `n`, unless `change` sets it. It never causes an entry in
+  `earlier_configs` by itself. A fork with it on trims its copies. `fork_from` writes generation
+  `n` in full; `tyrosine-manager`, which can't compute networks, may copy it trimmed.
+- **Existing lineages.** `tyrosine-manager` can start trimming: it takes the lock, trims the
+  files one by one, then writes `lineage.msgpack` with `trim_history` on. This is the only case in
+  which `lineage.msgpack` changes after the lineage was created.
+- **Server.** `Setting`, the value of a changed setting, gains `Flag(bool)`. The protocol version
+  stays 5.

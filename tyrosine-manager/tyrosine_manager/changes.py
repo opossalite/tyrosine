@@ -2,7 +2,8 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-"""Everything that changes the files of a project: creating, forking and deleting lineages.
+"""Everything that changes the files of a project: creating, forking, trimming and deleting
+lineages.
 Also shared files, which only the manager knows.
 
 This follows the commit protocol described in tyrosine/src/lineage.rs. A folder is a lineage
@@ -87,6 +88,7 @@ _DEFAULTS = {
     "population_stagnation_limit": None,
     "survival_rate": 0.2,
     "elitism_min_species_size": 6,
+    "trim_history": True,
 }
 REQUIRED = ("num_inputs", "num_outputs")  # the values above are only a start for the form
 # Settings that None turns off. All but `weight_limit` are whole numbers from 1.
@@ -124,6 +126,8 @@ def check(config):
                 _require(0.0 <= value["Partial"] <= 1.0, name, "from 0 to 1", value["Partial"])
             else:
                 _require(value in ("Full", "None"), name, "Full, Partial or None", value)
+        elif isinstance(default, bool):
+            _require(isinstance(value, bool), name, "true or false", value)
         elif value is None and name in CAN_BE_OFF:
             pass
         elif name in CAN_BE_OFF and name != "weight_limit":
@@ -198,7 +202,7 @@ def fork(project, lineage_id, fork_id, generation, config=None):
     With `config`, it has these settings from there on (`Lineage::fork_from_with`)."""
     file = project.lineage_file(lineage_id)
     project.generation(lineage_id, generation)  # refuse a damaged one before writing anything
-    current = files.config_at(file, generation)
+    current = fork_config(file, generation)
     config = current if config is None else check(config)
     for name in FIXED_IN_FORKS:
         if config[name] != current[name]:
@@ -208,19 +212,62 @@ def fork(project, lineage_id, fork_id, generation, config=None):
             raise Problem(f"A fork can't have fewer {name}: {config[name]} instead of "
                           f"{current[name]}.")
     # Like `Core::fork_from` in Rust.
-    made_with = files.config_before(file, generation)
+    trim = config.get("trim_history", _DEFAULTS["trim_history"])
+    made_with = {**files.config_before(file, generation), "trim_history": trim}
     earlier = [e for e in file.pop("earlier_configs", ()) if e["before"] < generation]
-    if made_with != config:
+    if made_with != {**config, "trim_history": trim}:
         earlier.append({"config": made_with, "before": generation})
     if earlier:
         file["earlier_configs"] = earlier
     with _new_lineage(project, fork_id) as folder:
         for number in range(generation + 1):
             path = project.generation_path(lineage_id, number)
-            _write(folder / "generations" / path.name, path.read_bytes())
+            body = files.trimmed(path) if trim and not is_kept(number, generation) else None
+            _write(folder / "generations" / path.name,
+                   path.read_bytes() if body is None else _encode_trimmed(body))
         _write_lineage(folder, {
             **file, "lineage_id": fork_id, "config": config, "created_at": int(time.time()),
             "forked_from": {"lineage": lineage_id, "generation": generation}})
+
+
+def fork_config(file, generation):
+    """The settings a fork has unless they are changed: those of the generation it starts from.
+    But trimming is about the whole lineage, so that is as it is now."""
+    return {**files.config_at(file, generation),
+            "trim_history": file["config"].get("trim_history", _DEFAULTS["trim_history"])}
+
+
+def is_kept(generation, newest):
+    """Whether trimming keeps a generation in full when `newest` is the newest evaluated one:
+    `is_kept` in lineage.rs."""
+    return (generation % 10 ** min(len(str(generation)) - 1, 3) == 0
+            or newest - generation < 10)
+
+
+@_problems
+def trim(project, lineage_id, progress=lambda done, total: True):
+    """Trim an existing lineage, and turn on `trim_history` so that Tyrosine keeps it that way.
+
+    `progress` is called before each generation, and stops it by returning False. What was
+    trimmed by then stays so, which is fine: every generation still works. Returns whether it
+    was finished."""
+    if lineage_id not in project.lineage_ids():
+        raise Problem(f"There is no lineage {lineage_id}.")
+    folder = project.path / "lineages" / lineage_id
+    with _lock(folder):
+        file = project.lineage_file(lineage_id)
+        evaluated = project.num_evaluated(lineage_id)
+        numbers = [n for n in range(evaluated) if not is_kept(n, evaluated - 1)]
+        for done, number in enumerate(numbers):
+            if not progress(done, len(numbers)):
+                return False
+            path = project.generation_path(lineage_id, number)
+            body = files.trimmed(path)
+            if body is not None:
+                _write(path, _encode_trimmed(body))
+        file["config"]["trim_history"] = True
+        _write_lineage(folder, file)
+    return True
 
 
 @_problems
@@ -286,13 +333,19 @@ def _lock(folder):
 
 
 def _write_lineage(folder, file):
-    """The commit of a new lineage."""
+    """The commit of a new lineage, or of a change to its settings."""
     _write(folder / "lineage.msgpack", _encode("tyrosine.lineage", 4, file))
 
 
 def _encode(kind, version, body):
     return msgpack.packb({"kind": kind, "format_version": version,
                           "tyrosine_version": f"manager {__version__}", "body": body})
+
+
+def _encode_trimmed(body):
+    """A trimmed generation file. Like Tyrosine's, it stores the envelope by position too."""
+    return msgpack.packb(["tyrosine.generation", files.TRIMMED_VERSION, f"manager {__version__}",
+                          body])
 
 
 def _write(path, data):

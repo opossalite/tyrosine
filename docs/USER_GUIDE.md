@@ -205,7 +205,8 @@ A lineage is described by a `LineageConfig`:
 
 A lineage stores its `LineageConfig` and keeps it for good: reopening it always uses the
 original. To continue with other settings, make a fork that changes them
-([section 2.4](#24-projects-saving-continuing-and-forking-lineages)).
+([section 2.4](#24-projects-saving-continuing-and-forking-lineages)). Only `trim_history` can be
+turned on later, with `tyrosine-manager`.
 
 Only `num_inputs` and `num_outputs` must be given. `LineageConfig::new(num_inputs,
 num_outputs)` starts from the defaults for the rest, with a population of 150 and seed 0.
@@ -246,6 +247,7 @@ ones you are most likely to touch:
 | `weight_mutation_rate` | 0.8 | Chance per offspring that its weights are changed. |
 | `species_stagnation_limit` | `Some(15)` | Generations without improvement before a species stops reproducing (`None`: never). The species with the best fitness of the generation always reproduces. |
 | `population_stagnation_limit` | `None` | Generations without improvement in the whole population before only its two best species reproduce (`None`: never). |
+| `trim_history` | `true` | Save disk space in a long lineage ([below](#trimming-a-long-lineage)). |
 
 #### Keeping a number of species
 
@@ -289,6 +291,46 @@ let config = LineageConfig::new(2, 1).connection_toggle_rate(0.01);
 Whether it helps depends on the task. With 0.01, balancing two poles took 25 generations
 instead of 32 (the average of 150 seeds), but networks for a 6-input logic puzzle scored
 slightly lower (0.749 instead of 0.760). 0.05 was never better than 0.01.
+
+#### Trimming a long lineage
+
+Keeping every network of every generation adds up: 150 networks with 42 inputs and 7 outputs take
+about 0.8 MB per generation. So by default, most generations are saved without their networks. To
+keep them all:
+
+```rust
+let config = LineageConfig::new(42, 7).trim_history(false);
+```
+
+- **Kept in full:** generations 0 to 9, every 10th until 100, every 100th until 1000, then every
+  1000th, and always the last 10.
+- **Kept of the others:** fitness, summary, species, and who descends from whom. That is about
+  4 KB for 150 networks.
+
+| Generations | Everything kept | Trimmed |
+|---|---|---|
+| 1000 | 722 MB | 31 MB |
+| 3000 | 2.3 GB | 42 MB |
+
+Nothing is lost for good, and evolution is exactly the same. When you read a trimmed generation,
+Tyrosine computes its networks again by evolving from the last full generation before it. What to
+know:
+
+- Reading one can take a while: in the lineage above, about 4 ms for each generation since the
+  last full one. So the worst case, just before the next full one, is about 4 seconds. To read many, go from old to new: each one then continues from the one before. Fitness values
+  alone also need `generation(n)`, but ancestry and descendants are as fast as ever.
+- It needs a version of Tyrosine that evolves in the same way. If one ever evolves differently,
+  or a file is damaged, reading such a generation gives the error `Corrupt`, never wrong
+  networks. The full generations always stay readable.
+- Tyrosine 0.13.1 and older can't read trimmed generations.
+- Each `evolve` also trims one old generation. For the networks above, that takes about 12 ms.
+
+Lineages made before 0.13.2 are trimmed too once you continue them, but only the generations that
+stop being one of the last 10 from then on. To trim everything they already have, or a lineage
+that has the setting off, use **Trim…** in `tyrosine-manager`, or fork it with
+`fork_from_with("walker-2", last, |config| config.set_trim_history(true))`, which trims the copies.
+The setting applies to a whole lineage, and forks take it over unless you change it. In Python, it
+is `create_lineage("walker", 42, 7, trim_history=False)`.
 
 A lineage stores its own copy of its settings, so changing your program or Tyrosine's
 defaults never affects an existing lineage.
@@ -609,7 +651,7 @@ It prints where it keeps projects and where it listens, then waits for programs 
 connect:
 
 ```text
-tyrosine-server 0.13.0 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
+tyrosine-server 0.13.2 serving /home/you/.local/share/tyrosine on /run/user/1000/tyrosine.sock
 ```
 
 Clients work in **projects**, named folders of lineages (see [section 2.4](#24-projects-saving-continuing-and-forking-lineages)).
@@ -808,7 +850,7 @@ server use the same format, so a lineage made with one can be opened with the ot
 
 To browse and manage lineages in a window, use
 [`tyrosine-manager`](../tyrosine-manager/README.md): it shows networks and their families,
-and can create, name, fork, delete, mix and share lineages.
+and can create, name, fork, trim, delete, mix and share lineages.
 
 ```text
 <root>/                               only for named projects
@@ -821,7 +863,7 @@ and can create, name, fork, delete, mix and share lineages.
 ├── lineage_comments.txt              what each lineage is, if you wrote it down
 └── lineages/
     ├── walker/                       one folder per lineage, named by its ID
-    │   ├── lineage.msgpack           its settings, seed and origin (written once)
+    │   ├── lineage.msgpack           its settings, seed and origin
     │   ├── lineage.lock              marks the lineage as open (empty file)
     │   └── generations/
     │       ├── generation-000000.msgpack   generation 0 with its fitness values
@@ -830,13 +872,15 @@ and can create, name, fork, delete, mix and share lineages.
     └── walker-2/
 ```
 
-- Every evaluated generation is kept in full: every network, every species, and the
-  fitness you gave. This is what makes continuing, forking and ancestry work. The
+- Every evaluated generation is kept: every species and the fitness you gave, and every network
+  or, in most older generations, what is needed to compute the networks again
+  ([trimming](#trimming-a-long-lineage)). This is what makes continuing, forking and ancestry work. The
   current generation is never stored: it is always recomputed from the newest
   evaluated one, which gives the same networks every time.
 - Size: a generation file holds the whole population, so it grows with the population
   size and the networks' size. As a guide, 150 small XOR networks take about 30 KB per
-  generation; 10 000 generations of that are about 300 MB.
+  generation; 10 000 generations of that would be about 300 MB. Trimming makes long lineages
+  much smaller.
 - Files are [MessagePack](https://msgpack.org). To read them from your own code, use
   `Project` (Rust) or the server's read operations rather than parsing the files: their
   layout is internal and may gain fields.
@@ -908,7 +952,7 @@ The first message must be:
 {"Hello": {"protocol_version": 5, "client_name": "my-client"}}
 ```
 
-The server answers `{"Welcome": {"protocol_version": 5, "server_version": "0.13.1"}}`,
+The server answers `{"Welcome": {"protocol_version": 5, "server_version": "0.13.2"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
 ### 6.4 Requests

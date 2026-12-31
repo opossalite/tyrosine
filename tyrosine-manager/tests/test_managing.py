@@ -149,7 +149,7 @@ class ManagingTest(unittest.TestCase):
         for name, value in (("target_species", 10), ("connection_toggle_rate", 0.01)):
             form.settings[name].check.setChecked(True)
             self.assertEqual(form.config()[name], value)
-        config.update(target_species=4, connection_toggle_rate=0.05)
+        config.update(target_species=4, connection_toggle_rate=0.05, trim_history=False)
         form.set(config)
         self.assertEqual(form.config(), config)
         # From the dialog, and back.
@@ -202,6 +202,45 @@ class ManagingTest(unittest.TestCase):
         (path.parents[1] / "000001" / "lineage.msgpack").write_bytes(msgpack.packb(file))
         self.window.show_lineages()
         self.assertEqual(origin(), ["", "Fork of 000001 (deleted), generation 1"])
+
+    def test_trimming(self):
+        self.evolved("p", 30, trim_history=False)
+        self.show_project("p")
+        self.window.select_lineage("000001")
+
+        def trim(button):
+            box = self.window.trim()
+            next(b for b in box.buttons() if button in b.text()).click()
+        project = files.Project(self.root / "projects" / "p")
+        trim("Cancel")
+        self.assertFalse(project.is_trimmed("000001", 12))
+        trim("Trim")
+        self.assertEqual(self.problems, [])
+        self.assertTrue(project.is_trimmed("000001", 12))
+        self.assertTrue(project.lineage("000001")["config"]["trim_history"])
+
+        page = self.open_page("p", "000001")
+        page.tabs.setCurrentWidget(page.individual)
+        view = page.individual
+        self.assertGreater(view.genes.rowCount(), 0)
+        page.spin.setValue(12)
+        self.assertIn("trimmed", page.summary.text())
+        self.assertIn(str(page.current), view.title.text())
+        self.assertIn("not saved", view.title.text())
+        self.assertEqual((view.genes.rowCount(), view._export_button.isEnabled()), (0, False))
+        view.tabs.setCurrentWidget(view._family)
+        self.assertGreater(view.ancestors.rowCount(), 0)
+        self.window.pick()
+        self.assertEqual(self.window.basket.list.count(), 0)
+        dialog = self.window.fork()  # stays trimmed unless that is changed
+        self.assertTrue(dialog.form.settings["trim_history"].value())
+        dialog.lineage_id.setText("fork")
+        dialog.accept()
+        self.assertEqual(self.client.project("p").lineage("fork").current().number, 13)
+        page = self.open_page("p", "000001")
+        page.spin.setValue(10)
+        self.assertNotIn("trimmed", page.summary.text())
+        self.assertGreater(view.genes.rowCount(), 0)
 
     def test_names_and_forks(self):
         self.evolved("p")

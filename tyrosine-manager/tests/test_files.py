@@ -52,6 +52,10 @@ class AgainstTheServer(unittest.TestCase):
         score_randomly(p.create_lineage("000006", 1, 1, population_size=1, seed=6), 3, 5, lambda r: r.random())
         score_randomly(p.inspect_lineage("000002").fork_from("000007", 9), 3, 6, lambda r: r.random())
         p.create_lineage("000008", 4, 3, population_size=10).close()  # nothing evaluated yet
+        # Trimmed while it evolves, also with a changing threshold.
+        score_randomly(p.create_lineage("000010", 3, 2, population_size=40, seed=10,
+                                        target_species=5, trim_history=True),
+                       34, 8, lambda r: r.random())
         cls.remote = p
         cls.local = files.projects(cls.root)[0]
         picks = [Pick(cls.local, i, g, cls.local.generation(i, g)["summary"]["best_id"], 0.0, 0, 0)
@@ -65,7 +69,7 @@ class AgainstTheServer(unittest.TestCase):
 
     def test_projects_and_lineages(self):
         self.assertEqual([p.name for p in files.projects(self.root)], self.client.projects())
-        self.assertEqual(len(self.ids()), 9)
+        self.assertEqual(len(self.ids()), 10)
         rows = self.local.lineages()
 
         def unnamed(summaries):  # the library knows no names
@@ -100,6 +104,14 @@ class AgainstTheServer(unittest.TestCase):
             for individual in theirs:
                 self.assertEqual(self.local.genome(lineage_id, last, individual.position),
                                  individual.genome())
+
+    def test_trimmed_generations(self):
+        trimmed = [n for n in range(34) if self.local.is_trimmed("000010", n)]
+        self.assertEqual(trimmed, [*range(11, 20), *range(21, 24)])
+        with self.assertRaisesRegex(files.Trimmed, "Generation 15 of 000010 was trimmed"):
+            self.local.genome("000010", 15, 0)
+        self.assertEqual(self.local.genome("000010", 20, 3),
+                         self.remote.inspect_lineage("000010").generation(20)[3].genome())
 
     def test_births(self):
         elites = 0
@@ -194,8 +206,8 @@ class DamagedFiles(unittest.TestCase):
             self.project.generation("000001", 0)
 
     def test_newer_versions_are_refused(self):
-        self.change(self.generation, lambda e: e.__setitem__(1, 2))
-        self.refused("format version 2")
+        self.change(self.generation, lambda e: e.__setitem__(1, 3))
+        self.refused("format version 3")
         self.change(self.lineage / "lineage.msgpack", lambda e: e.update(format_version=5))
         (first, summary, error), second = self.project.lineages()
         self.assertEqual((first, summary), ("000001", None))

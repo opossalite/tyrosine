@@ -108,6 +108,8 @@ class ChangesTest(unittest.TestCase):
                 values = ["None", {"Partial": 0.0}, {"Partial": 1.0}, {"Partial": 1.1}]
             elif name == "target_species":
                 values = [None, 0, 1, 2**32 - 1]
+            elif name == "trim_history":
+                values = [True, False]
             elif name == "weight_limit":
                 values = [None, -0.1, 0.0, 1e-9, 1.1, float("nan"), float("inf")]
             elif name in changes.CAN_BE_OFF:
@@ -124,6 +126,9 @@ class ChangesTest(unittest.TestCase):
                                   ("num_inputs", 2**31, False)):
             self.assertEqual(accepted_by_both(lambda c, n=name, v=value: c.update({n: v})), good)
         self.assertFalse(accepted_by_both(lambda c: c.update(add_nodes=0.1)))
+        for wrong in (1, None, "true"):
+            with self.assertRaisesRegex(Problem, "trim_history must be true or false"):
+                changes.check({**changes.default_config(), "trim_history": wrong})
         self.assertTrue(accepted_by_both(lambda c: c.pop("add_node_rate")))
         for name in ("num_inputs", "num_outputs"):
             with self.assertRaisesRegex(Problem, name):
@@ -325,6 +330,93 @@ class ChangesTest(unittest.TestCase):
                 changes.fork(project, source, "refused", 4,
                              {**project.lineage_file(source)["config"], **refused})
         self.assertEqual(len(project.lineage_ids()), count)
+
+    # --- Trimming ---
+
+    def body(self, project, lineage_id, number):
+        path = project.generation_path(lineage_id, number)
+        return msgpack.unpackb(path.read_bytes())[3]
+
+    def genomes(self, client, lineage_id, numbers):
+        history = client.inspect_lineage(lineage_id)
+        return [[i.genome() for i in history.generation(n)][::9] for n in numbers]
+
+    def test_trimming_an_existing_lineage(self):
+        project = self.new_project()
+        client = self.client.project(project.name)
+        settings = {"population_size": 40, "seed": 5, "target_species": 6, **GROWING}
+        for name, trim in (("walker", False), ("theirs", True)):
+            score_randomly(client.create_lineage(name, 3, 1, trim_history=trim, **settings),
+                           115, 1, lambda r: r.random())
+        numbers = [0, 11, 57, 99, 101, 104, 114]
+        before = self.genomes(client, "walker", numbers)
+        shown = [project.generation("walker", n) for n in range(115)]
+        size = lambda: sum(p.stat().st_size for p in project.generation_path("walker", 0)
+                           .parent.iterdir())
+        full = size()
+        with closing(client.lineage("walker")), self.assertRaisesRegex(Problem, "open in a"):
+            changes.trim(project, "walker")
+        # Stopped halfway, it works, and is not said to be trimmed.
+        self.assertFalse(changes.trim(project, "walker", lambda done, total: done < 30))
+        self.assertFalse(project.lineage("walker")["config"]["trim_history"])
+        self.assertEqual(self.genomes(client, "walker", numbers), before)
+        steps = []
+        self.assertTrue(changes.trim(project, "walker", lambda *step: steps.append(step) or True))
+        self.assertEqual((steps[0], steps[-1]), ((0, 85), (84, 85)))
+        self.assertLess(size() * 3, full)
+        self.assertEqual(project.lineage("walker")["config"], project.lineage("theirs")["config"])
+        # Exactly what Tyrosine writes, and nothing changed for a reader.
+        for number in range(115):
+            self.assertEqual(self.body(project, "walker", number),
+                             self.body(project, "theirs", number), number)
+            self.assertEqual(project.generation("walker", number), shown[number])
+        self.assertEqual(self.genomes(client, "walker", numbers), before)
+        # Tyrosine continues it, and trims it further.
+        for name in ("walker", "theirs"):
+            score_randomly(client.lineage(name), 3, 2, lambda r: r.random())
+        self.client.call("CloseLineage")
+        self.assertTrue(project.is_trimmed("walker", 107))
+        self.assertEqual(self.body(project, "walker", 117), self.body(project, "theirs", 117))
+        for missing in ("nobody", "../x"):
+            with self.assertRaisesRegex(Problem, "There is no lineage"):
+                changes.trim(project, missing)
+
+    def test_which_generations_are_kept(self):  # the same as in lineage.rs
+        self.assertEqual([n for n in range(23_456) if changes.is_kept(n, 23_455)],
+                         [*range(10), *range(10, 100, 10), *range(100, 1000, 100),
+                          *range(1000, 23_001, 1000), *range(23_446, 23_456)])
+
+    def test_forks_and_trimming(self):
+        project = self.new_project()
+        client = self.client.project(project.name)
+        source = client.create_lineage("source", 2, 1, population_size=30, seed=3).id
+        score_randomly(client.lineage(source), 45, 1, lambda r: r.random())
+        self.client.call("CloseLineage")
+        changes.trim(project, source)
+        config = project.lineage(source)["config"]
+        full = {**config, "trim_history": False}
+        for k, (generation, changed) in enumerate((
+                (44, None), (25, None), (25, full), (31, {**config, "num_inputs": 4}))):
+            ours, theirs = f"ours-{k}", f"theirs-{k}"
+            changes.fork(project, source, ours, generation, changed)
+            wanted = {} if changed is None else {n: v for n, v in changed.items()
+                                                 if v != config[n]}
+            lineage = client.inspect_lineage(source).fork_from(theirs, generation, **wanted)
+            expected = [i.genome() for i in lineage.current()]
+            self.assertEqual([i.genome() for i in client.lineage(ours).current()], expected)
+            a, b = (project.lineage_file(i) for i in (ours, theirs))
+            for file in (a, b):
+                del file["lineage_id"], file["created_at"]
+            self.assertEqual(a, b)
+            for number in range(generation):
+                self.assertEqual(self.body(project, ours, number),
+                                 self.body(project, theirs, number))
+            score_randomly(client.lineage(ours), 2, 1, lambda r: r.random())
+        # Networks that are not there can't be picked or shared.
+        with self.assertRaisesRegex(Problem, "was trimmed"):
+            changes.share(project, source, 25)
+        with self.assertRaisesRegex(Problem, "was trimmed"):
+            self.from_picks(project, source, 25)
 
     def test_a_fork_keeps_its_founders(self):
         project = self.new_project()

@@ -130,6 +130,16 @@ pub struct LineageConfig {
     /// The champion of a species with at least this many members is copied unchanged into
     /// the next generation. \[P2\]: 6 ("more than five"). `None`: never.
     pub elitism_min_species_size: Option<usize>,
+
+    // --- History ---
+    /// Save disk space by not keeping the networks of every generation. On by default.
+    ///
+    /// Kept in full are generations 0 to 9, then every 10th until 100, every 100th until
+    /// 1000, then every 1000th, and always the 10 newest evaluated ones. The others keep their fitness
+    /// values, summary, species and parents. Their networks are computed again when you read
+    /// them, by evolving from the last generation before them that was kept. The result is
+    /// exactly the same, but it takes a moment. It never changes how the lineage evolves.
+    pub trim_history: bool,
 }
 
 impl LineageConfig {
@@ -162,6 +172,7 @@ impl LineageConfig {
             population_stagnation_limit: None,
             survival_rate: 0.2,
             elitism_min_species_size: Some(6),
+            trim_history: true,
         }
     }
 
@@ -380,6 +391,7 @@ settings! {
         population_stagnation_limit, set_population_stagnation_limit: Option<u64>;
         survival_rate, set_survival_rate: f64;
         elitism_min_species_size, set_elitism_min_species_size: Option<usize>;
+        trim_history, set_trim_history: bool;
     }
 }
 

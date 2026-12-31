@@ -8,7 +8,8 @@
 //! stable while the implementation changes. Every file starts with an envelope that names
 //! the file kind and its format version; a reader rejects versions newer than its own.
 //!
-//! Generation files are at version 1. `lineage.msgpack` is at version 4, and older ones are
+//! Generation files are at version 1, or version 2 if they were trimmed
+//! ([`body::TrimmedGenerationFile`]). `lineage.msgpack` is at version 4, and older ones are
 //! no longer read: version 4 keeps the whole [`LineageConfig`] in `config`.
 //!
 //! Encoding: `lineage.msgpack` uses named fields (MessagePack maps) so
@@ -24,9 +25,17 @@ use crate::views::EarlierConfig;
 pub(crate) const KIND_LINEAGE: &str = "tyrosine.lineage";
 pub(crate) const KIND_GENERATION: &str = "tyrosine.generation";
 
+const LINEAGE_VERSION: u16 = 4;
+const FULL_GENERATION_VERSION: u16 = 1;
+const TRIMMED_GENERATION_VERSION: u16 = 2;
+
 /// The newest format version of a file kind that this build reads.
 pub(crate) fn format_version(kind: &str) -> u16 {
-    if kind == KIND_LINEAGE { 4 } else { 1 }
+    if kind == KIND_LINEAGE {
+        LINEAGE_VERSION
+    } else {
+        TRIMMED_GENERATION_VERSION
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,10 +65,10 @@ pub(crate) enum DecodeError {
     Corrupt(String),
 }
 
-fn envelope<'a, T: Serialize>(kind: &str, body: &'a T) -> Envelope<&'a T> {
+fn envelope<'a, T: Serialize>(kind: &str, format_version: u16, body: &'a T) -> Envelope<&'a T> {
     Envelope {
         kind: kind.to_owned(),
-        format_version: format_version(kind),
+        format_version,
         tyrosine_version: env!("CARGO_PKG_VERSION").to_owned(),
         body,
     }
@@ -67,16 +76,73 @@ fn envelope<'a, T: Serialize>(kind: &str, body: &'a T) -> Envelope<&'a T> {
 
 /// Encode `lineage.msgpack`, with named fields.
 pub(crate) fn encode_lineage(file: &body::LineageFile) -> Vec<u8> {
-    rmp_serde::to_vec_named(&envelope(KIND_LINEAGE, file)).expect("in-memory encoding cannot fail")
+    rmp_serde::to_vec_named(&envelope(KIND_LINEAGE, LINEAGE_VERSION, file))
+        .expect("in-memory encoding cannot fail")
 }
 
 /// Encode a generation file, positionally.
 pub(crate) fn encode_generation(file: &body::GenerationFile) -> Vec<u8> {
-    rmp_serde::to_vec(&envelope(KIND_GENERATION, file)).expect("in-memory encoding cannot fail")
+    rmp_serde::to_vec(&envelope(KIND_GENERATION, FULL_GENERATION_VERSION, file))
+        .expect("in-memory encoding cannot fail")
+}
+
+/// Encode a trimmed generation file, positionally.
+pub(crate) fn encode_trimmed_generation(file: &body::TrimmedGenerationFile) -> Vec<u8> {
+    rmp_serde::to_vec(&envelope(KIND_GENERATION, TRIMMED_GENERATION_VERSION, file))
+        .expect("in-memory encoding cannot fail")
+}
+
+/// A generation file, full or trimmed.
+pub(crate) enum StoredGeneration {
+    Full(body::GenerationFile),
+    Trimmed(body::TrimmedGenerationFile),
+}
+
+/// Decode a generation file of either form.
+pub(crate) fn decode_generation(bytes: &[u8]) -> Result<StoredGeneration, DecodeError> {
+    if check_header(KIND_GENERATION, bytes)? == TRIMMED_GENERATION_VERSION {
+        decode_body(bytes).map(StoredGeneration::Trimmed)
+    } else {
+        decode_body(bytes).map(StoredGeneration::Full)
+    }
+}
+
+/// The CRC-32 (as in zlib) of a population's encoded state. A trimmed generation keeps it, to
+/// notice if computing the generation again gives something else.
+pub(crate) fn checksum(state: &body::PopulationState) -> u32 {
+    crc32(&rmp_serde::to_vec(state).expect("in-memory encoding cannot fail"))
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut value = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                value = (value >> 1) ^ (0xEDB8_8320 * (value & 1));
+                bit += 1;
+            }
+            table[i] = value;
+            i += 1;
+        }
+        table
+    };
+    !bytes.iter().fold(!0, |crc, &byte| {
+        (crc >> 8) ^ TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize]
+    })
 }
 
 /// Decode a file of the given kind, checking the envelope first.
 pub(crate) fn decode<T: DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T, DecodeError> {
+    check_header(kind, bytes)?;
+    // To keep reading an old layout, decode its body type here and convert it.
+    decode_body(bytes)
+}
+
+/// The format version of a file, which must be of the given kind and readable.
+fn check_header(kind: &str, bytes: &[u8]) -> Result<u16, DecodeError> {
     let header: Header =
         rmp_serde::from_slice(bytes).map_err(|e| DecodeError::Corrupt(e.to_string()))?;
     if header.kind != kind {
@@ -88,10 +154,13 @@ pub(crate) fn decode<T: DeserializeOwned>(kind: &str, bytes: &[u8]) -> Result<T,
     if header.format_version > format_version(kind) {
         return Err(DecodeError::UnsupportedVersion(header.format_version));
     }
-    if kind == KIND_LINEAGE && header.format_version < 4 {
+    if kind == KIND_LINEAGE && header.format_version < LINEAGE_VERSION {
         return Err(DecodeError::Corrupt("its format is too old".into()));
     }
-    // To keep reading an old layout, decode its body type here and convert it.
+    Ok(header.format_version)
+}
+
+fn decode_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DecodeError> {
     let envelope: Envelope<T> =
         rmp_serde::from_slice(bytes).map_err(|e| DecodeError::Corrupt(e.to_string()))?;
     Ok(envelope.body)
@@ -166,6 +235,96 @@ pub(crate) mod body {
         pub best_position: u64,
     }
 
+    /// A generation that was trimmed: everything but the genomes, the innovation records and
+    /// the random generator, which are computed again from an earlier generation when they are
+    /// needed.
+    ///
+    /// Every field is where [`GenerationFile`] and [`PopulationState`] have it, with nil for
+    /// what is left out. So what reads only a part of a file ([`GenerationSummaryOnly`],
+    /// [`GenerationIds`]) reads both forms.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct TrimmedGenerationFile {
+        pub fitness: Vec<f64>,
+        pub summary: Summary,
+        pub state: TrimmedState,
+        /// The [`checksum`] of the state that was in the full file.
+        pub checksum: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct TrimmedState {
+        pub generation: u64,
+        rng: (),
+        innovations: (),
+        pub next_species_id: u64,
+        pub next_individual_id: u64,
+        pub best_fitness: Option<f64>,
+        pub last_improved_generation: u64,
+        pub individuals: Vec<TrimmedIndividual>,
+        pub species: Vec<TrimmedSpecies>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct TrimmedIndividual {
+        pub id: u64,
+        pub parents: Vec<u64>,
+        pub species_id: u64,
+        genome: (),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct TrimmedSpecies {
+        pub id: u64,
+        representative: (),
+        pub members: Vec<u64>,
+        pub created_generation: u64,
+        pub best_fitness: Option<f64>,
+        pub last_improved_generation: u64,
+    }
+
+    impl From<GenerationFile> for TrimmedGenerationFile {
+        fn from(file: GenerationFile) -> TrimmedGenerationFile {
+            let checksum = checksum(&file.state);
+            let state = file.state;
+            TrimmedGenerationFile {
+                fitness: file.fitness,
+                summary: file.summary,
+                state: TrimmedState {
+                    generation: state.generation,
+                    rng: (),
+                    innovations: (),
+                    next_species_id: state.next_species_id,
+                    next_individual_id: state.next_individual_id,
+                    best_fitness: state.best_fitness,
+                    last_improved_generation: state.last_improved_generation,
+                    individuals: state
+                        .individuals
+                        .into_iter()
+                        .map(|i| TrimmedIndividual {
+                            id: i.id,
+                            parents: i.parents,
+                            species_id: i.species_id,
+                            genome: (),
+                        })
+                        .collect(),
+                    species: state
+                        .species
+                        .into_iter()
+                        .map(|s| TrimmedSpecies {
+                            id: s.id,
+                            representative: (),
+                            members: s.members,
+                            created_generation: s.created_generation,
+                            best_fitness: s.best_fitness,
+                            last_improved_generation: s.last_improved_generation,
+                        })
+                        .collect(),
+                },
+                checksum,
+            }
+        }
+    }
+
     /// A generation file read for its summary only: the rest is skipped without being
     /// decoded. Must follow the field order of [`GenerationFile`].
     #[derive(Deserialize)]
@@ -173,6 +332,8 @@ pub(crate) mod body {
         _fitness: IgnoredAny,
         pub summary: Summary,
         _state: IgnoredAny,
+        #[serde(default)]
+        _checksum: Option<IgnoredAny>,
     }
 
     /// A generation file read for its individuals' IDs and parents only (for ancestry).
@@ -182,6 +343,8 @@ pub(crate) mod body {
         _fitness: IgnoredAny,
         _summary: IgnoredAny,
         pub state: StateIds,
+        #[serde(default)]
+        _checksum: Option<IgnoredAny>,
     }
 
     #[derive(Deserialize)]
@@ -300,8 +463,7 @@ mod tests {
 
     #[test]
     fn lineage_files_from_before_version_4_are_refused() {
-        let mut old = envelope(KIND_LINEAGE, &());
-        old.format_version = 3;
+        let old = envelope(KIND_LINEAGE, 3, &());
         let bytes = rmp_serde::to_vec_named(&old).unwrap();
         match decode::<()>(KIND_LINEAGE, &bytes) {
             Err(DecodeError::Corrupt(message)) => assert!(message.contains("too old")),
@@ -333,13 +495,18 @@ mod tests {
             Err(DecodeError::Corrupt(_))
         ));
 
-        let mut future = envelope(KIND_LINEAGE, &lineage);
-        future.format_version = format_version(KIND_LINEAGE) + 1;
+        let future = envelope(KIND_LINEAGE, format_version(KIND_LINEAGE) + 1, &lineage);
         let bytes = rmp_serde::to_vec_named(&future).unwrap();
         assert!(matches!(
             decode::<body::LineageFile>(KIND_LINEAGE, &bytes),
             Err(DecodeError::UnsupportedVersion(5))
         ));
+    }
+
+    #[test]
+    fn crc32_is_the_one_of_zlib() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 
     #[test]

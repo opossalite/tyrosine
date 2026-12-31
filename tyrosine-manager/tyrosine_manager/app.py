@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -171,7 +172,8 @@ class Window(QMainWindow):
         buttons = QHBoxLayout()
         self.actions_for_one = []
         for text, action in (("New lineage…", self.new_lineage), ("Open", self._open_selected),
-                             ("Name and notes…", self.edit_label), ("Delete…", self.delete)):
+                             ("Name and notes…", self.edit_label), ("Trim…", self.trim),
+                             ("Delete…", self.delete)):
             button = QPushButton(text)
             button.clicked.connect(lambda _=False, action=action: action())
             buttons.addWidget(button)
@@ -387,6 +389,10 @@ class Window(QMainWindow):
 
     def pick(self):
         page, individual = self.page, self.page.selected()
+        if page.trimmed:
+            self.statusBar().showMessage("This generation was trimmed, so its networks can't be "
+                                         "picked.", 10_000)
+            return
         config = files.config_before(page.info, page.generation["number"])
         added = self.basket.add(Pick(page.project, page.lineage_id, page.generation["number"],
                                      individual["id"], individual["fitness"],
@@ -413,6 +419,49 @@ class Window(QMainWindow):
         dialog.accepted.connect(save)
         dialog.open()
         return dialog
+
+    def trim(self):
+        """Trim the selected lineage, after asking."""
+        project, lineage_id = self.project(), self.selected_id()
+        box = QMessageBox(QMessageBox.Icon.Question, "Trim lineage",
+                          f"Trim {lineage_id} from now on?",
+                          QMessageBox.StandardButton.Cancel, self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setInformativeText(
+            "This saves disk space. Only generations 0 to 9, every 10th until 100, every 100th "
+            "until 1000, then every 1000th, and the last 10 keep their networks. The others keep their "
+            "fitness, species and families.\n\n"
+            "Nothing is lost for good: Tyrosine 0.13.2 or newer computes the networks again when "
+            "a program reads them. But this app can't show them, and older versions can't read "
+            "those generations. Only a fork can turn it off again.")
+        yes = box.addButton("Trim", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+
+        def done(_):
+            if box.clickedButton() is yes:
+                progress = QProgressDialog(f"Trimming {lineage_id}…", "Stop", 0, 0, self)
+                progress.setWindowModality(Qt.WindowModality.WindowModal)
+
+                def report(finished, total):
+                    progress.setMaximum(total)
+                    progress.setValue(finished)  # also handles clicks
+                    return not progress.wasCanceled()
+
+                try:
+                    finished = changes.trim(project, lineage_id, report)
+                    self.statusBar().showMessage(
+                        f"Trimmed {lineage_id}." if finished else
+                        f"Stopped. {lineage_id} still works; trim it again to finish.", 30_000)
+                except Problem as e:
+                    self.tell(e)
+                finally:
+                    progress.reset()
+                    progress.deleteLater()
+                self.show_lineages()
+
+        box.finished.connect(done)
+        box.open()
+        return box
 
     def delete(self):
         """Delete the selected lineage, after asking."""
@@ -455,7 +504,7 @@ class Window(QMainWindow):
             self.select_lineage(fork_id)
             self.statusBar().showMessage(f"Created {fork_id}, a fork of {lineage_id}.", 30_000)
 
-        config = files.config_at(self.page.info, number_shown)
+        config = changes.fork_config(self.page.info, number_shown)
         dialog = ForkDialog(self, lineage_id, number_shown, config, fork)
         dialog.open()
         return dialog

@@ -58,6 +58,9 @@ _TIPS = {
                                          "larger one has at least this many connections. "
                                          "Off: never divided.",
     "weight_limit": "Weights stay between minus this and this. Off: no limit.",
+    "trim_history": "Saves disk space: most generations are saved without their networks, which "
+                    "Tyrosine computes again when a program reads them. Never changes the "
+                    "evolution.",
 }
 
 
@@ -69,6 +72,8 @@ def to_toml(config):
 
     def text(value):
         value = "None" if value is None else value
+        if isinstance(value, bool):
+            return str(value).lower()
         if isinstance(value, dict):
             return "{ " + ", ".join(f"{k} = {text(v)}" for k, v in value.items()) + " }"
         return f'"{value}"' if isinstance(value, str) else repr(value)
@@ -121,6 +126,8 @@ class _Setting:
             layout.setContentsMargins(0, 0, 0, 0)
             layout.addWidget(self.check)
             layout.addWidget(self.edit)
+        elif self.kind is bool:
+            self.widget = self.check = QCheckBox()
         else:
             self.widget = self.edit = QLineEdit()
         self.widget.setToolTip(_TIPS.get(name, ""))
@@ -135,6 +142,8 @@ class _Setting:
             off, suggested = _OPTIONAL[self.name]
             self.check.setChecked(value != off)
             self.edit.setText(str(suggested if value == off else value))
+        elif self.kind is bool:
+            self.check.setChecked(value is True)
         else:
             self.edit.setText(str(value))
 
@@ -145,6 +154,8 @@ class _Setting:
         if self.name in _OPTIONAL:
             off, suggested = _OPTIONAL[self.name]
             return self._number(type(suggested)) if self.check.isChecked() else off
+        if self.kind is bool:
+            return self.check.isChecked()
         return self._number(self.kind)
 
     def _number(self, kind):

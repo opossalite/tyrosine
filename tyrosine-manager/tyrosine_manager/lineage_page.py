@@ -209,6 +209,7 @@ class LineagePage(QWidget):
         self.info = None  # the summary of the lineage
         self.lineage_id = None
         self.generation = None
+        self.trimmed = False  # whether the networks of that generation are not saved
         self._history = None
         self._shown = None  # the individual in the Individual tab
         self._overview_last = None  # the newest generation in the overview
@@ -381,6 +382,7 @@ class LineagePage(QWidget):
         """Show a generation, and select an individual in it."""
         try:
             generation = self.project.generation(self.lineage_id, wanted)
+            trimmed = self.project.is_trimmed(self.lineage_id, wanted)
             for i in generation["individuals"]:
                 i["born"] = self._history.born(i["id"], wanted)
                 if i["born"] is None:
@@ -391,13 +393,14 @@ class LineagePage(QWidget):
             if self.generation:
                 self._set_spin(self.generation["number"])
             return False
-        self.generation = generation
+        self.generation, self.trimmed = generation, trimmed
         self._set_spin(wanted)
         s = generation["summary"]
         self.summary.setText(
             f"Best fitness {number(s['best_fitness'])} "
             f"(<a href='{s['best_id']}'>{s['best_id']}</a>) · mean {number(s['mean_fitness'])} · "
-            f"{len(generation['individuals'])} individuals · {s['num_species']} species")
+            f"{len(generation['individuals'])} individuals · {s['num_species']} species"
+            + (" · trimmed: its networks are not saved" if self.trimmed else ""))
         self._syncing = True  # filling the views is not picking an individual
         self.individuals.show(generation)
         self._show_species(generation)
@@ -480,8 +483,11 @@ class LineagePage(QWidget):
             if tab is self.individual and self.current is not None \
                     and self._shown != self.current:
                 row = self.individuals.rows[self.individuals.row_of(self.current)]
-                genome = self.project.genome(self.lineage_id, self.generation["number"],
-                                             row["position"])
+                try:
+                    genome = self.project.genome(self.lineage_id, self.generation["number"],
+                                                 row["position"])
+                except files.Trimmed:
+                    genome = None
                 self._shown = self.current
                 self.individual.show_individual(row, genome)
             elif tab is self.overview and self._overview_last != self.spin.maximum():

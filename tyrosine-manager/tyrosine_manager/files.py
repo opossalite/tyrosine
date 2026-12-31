@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sys
+import zlib
 from pathlib import Path
 
 import msgpack
@@ -28,7 +29,10 @@ import msgpack
 from tyrosine_manager import comments
 
 # The newest format version of each file kind that this module understands.
-_VERSIONS = {"tyrosine.lineage": 4, "tyrosine.generation": 1}
+_VERSIONS = {"tyrosine.lineage": 4, "tyrosine.generation": 2}
+# A generation file in this version was trimmed: it has None instead of the genomes, the random
+# generator and the innovation records, and one more element at the end, a checksum.
+TRIMMED_VERSION = 2
 
 _GENERATION = ("fitness", "summary", "state")
 _SUMMARY = ("best_fitness", "mean_fitness", "num_species", "best_species", "best_id",
@@ -49,6 +53,11 @@ _GENERATION_NAME = re.compile(r"generation-([0-9]+)\.msgpack")
 
 class FileError(Exception):
     """A file is missing, damaged, or from a version of Tyrosine this module can't read."""
+
+
+class Trimmed(FileError):
+    """The networks of a generation are not saved. Tyrosine can compute them again, but this
+    module can't."""
 
 
 def default_root():
@@ -157,9 +166,18 @@ class Project:
         with _decoding(path):
             if len(fitness) != len(state["individuals"]):
                 raise ValueError("the number of fitness values is not the population size")
+            if state["innovations"] is None:
+                raise Trimmed(f"Generation {number} of {lineage_id} was trimmed, so its networks "
+                              "are not saved. A program that reads it with Tyrosine gets them "
+                              "back.")
             return fitness, [{"id": i["id"], "genome": _fields(_GENOME, i["genome"])}
                              for i in state["individuals"]], [
                                  s["members"] for s in state["species"]]
+
+    def is_trimmed(self, lineage_id, number):
+        """Whether the networks of an evaluated generation are not saved."""
+        with _GenerationParts(self.generation_path(lineage_id, number)) as parts:
+            return parts.version == TRIMMED_VERSION
 
     def _folder(self, lineage_id):
         if not _PLAIN_NAME.fullmatch(lineage_id):
@@ -188,7 +206,8 @@ class Project:
 
     def _generation_file(self, path):
         with _decoding(path):
-            fields = _fields(_GENERATION, _body(path, "tyrosine.generation")[1])
+            version, body = _body(path, "tyrosine.generation")
+            fields = _fields(_GENERATION, body[:-1] if version == TRIMMED_VERSION else body)
             state = fields["state"]
             # A changing compatibility threshold is saved as one more element at the end.
             state = _fields(_STATE, state[:len(_STATE)] if len(state) == len(_STATE) + 1 else state)
@@ -222,7 +241,7 @@ class Project:
 class History:
     """What spans several generations of a lineage: births, families and summaries.
 
-    Generation files never change, so what was read is kept.
+    What is read here never changes, also if a generation is trimmed, so it is kept.
     """
 
     def __init__(self, project, lineage_id):
@@ -337,13 +356,16 @@ class _GenerationParts:
             data = self._path.read_bytes()
         except OSError as e:
             raise FileError(f"{self._path}: {e.strerror}") from e
+        self.data = data
         self._unpacker = msgpack.Unpacker(max_buffer_size=max(len(data), 1))
         self._unpacker.feed(data)
         self.next, self.skip = self._unpacker.unpack, self._unpacker.skip
+        self.tell = self._unpacker.tell
         try:
             self.enter(4)
-            _check_envelope(self._path, "tyrosine.generation", *(self.next() for _ in range(3)))
-            self.enter(len(_GENERATION))
+            kind, self.version, written_by = (self.next() for _ in range(3))
+            _check_envelope(self._path, "tyrosine.generation", kind, self.version, written_by)
+            self.enter(len(_GENERATION) + (self.version == TRIMMED_VERSION))
         except Exception as e:
             self.__exit__(type(e), e, None)
             raise
@@ -375,6 +397,28 @@ def read_summary(path):
     with _GenerationParts(path) as parts:
         parts.skip()  # fitness
         return _fields(_SUMMARY, parts.next())
+
+
+def trimmed(path):
+    """What a generation file holds once it is trimmed (`TrimmedGenerationFile`), or None if it
+    is already."""
+    with _GenerationParts(path) as parts:
+        if parts.version == TRIMMED_VERSION:
+            return None
+        fitness, summary = parts.next(), parts.next()
+        start = parts.tell()
+        parts.skip()
+        encoded = parts.data[start:parts.tell()]
+        # Without the changing compatibility threshold, if there is one.
+        state = _fields(_STATE, msgpack.unpackb(encoded)[:len(_STATE)])
+        state["rng"] = state["innovations"] = None
+        state["individuals"] = [_without(_INDIVIDUAL, i, "genome") for i in state["individuals"]]
+        state["species"] = [_without(_SPECIES, s, "representative") for s in state["species"]]
+        return [fitness, summary, list(state.values()), zlib.crc32(encoded)]
+
+
+def _without(names, values, name):
+    return list({**_fields(names, values), name: None}.values())
 
 
 def _next_individual_id(path):

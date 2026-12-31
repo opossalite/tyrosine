@@ -11,7 +11,7 @@ evolves the networks; this app shows, organizes and shares what it saved.
 - **Look** at lineages, generations, species and single networks, with their families, also
   while they are still being evolved.
 - **Try** a network with a slider for every input.
-- **Manage** lineages: create, name, fork (also with other settings) and delete them.
+- **Manage** lineages: create, name, fork (also with other settings), trim and delete them.
 - **Mix** individuals from any lineages into a new lineage, and see whose descendants win.
 - **Share** a network, or a whole generation, as one file that others can open.
 
@@ -59,6 +59,10 @@ then open its `xor-project` folder.
   program knows how to score a network.
 - **Fork**: continue from any generation in a new lineage, also with other settings, such as a
   larger population.
+- **Trim**: makes a long lineage much smaller, by saving most generations without their networks.
+  New lineages do this by themselves, unless you turn off **Trim history** in their settings.
+  Tyrosine computes them again when a program reads them, but this app can't show them; everything
+  else, such as fitness and families, stays. Your program needs Tyrosine 0.13.2 or newer.
 - **Mix**: **Pick** puts the selected individual in the list at the bottom left. **New lineage from
   these** makes a lineage in which they compete. Once your program has evolved it, its
   **Founders** tab shows how each one did.
@@ -70,7 +74,7 @@ then open its `xor-project` folder.
   draw: `dot -Tsvg network.dot -o network.svg`.
 
 Looking never changes your files, and is safe while a program evolves the lineage. A lineage that
-a program has open can't be deleted.
+a program has open can't be trimmed or deleted.
 
 ## Links
 
