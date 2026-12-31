@@ -5,7 +5,7 @@ Mascot by [@Nauxe](https://github.com/nauxe)
 ## Overview
 [![CI](https://github.com/opossalite/tyrosine/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/opossalite/tyrosine/actions/workflows/ci.yml)
 
-NEAT machine learning library for Rust.
+NEAT machine learning library for Rust and Python.
 
 NeuroEvolution of Augmenting Topologies (NEAT) is a genetic algorithm which
 evolves a population of neural networks. The population is split into
@@ -17,16 +17,19 @@ the exact same results, on any operating system.
 Link to original paper <a href="https://nn.cs.utexas.edu/downloads/papers/stanley.cec02.pdf" target="_blank">here</a>.
 
 ## Usage
-Tyrosine can be used two ways:
+Tyrosine can be used three ways:
 
 - **From Rust**, as a library: `cargo add tyrosine`.
+- **From Python**, as a package: `pip install tyrosine`
+  ([example](https://github.com/opossalite/tyrosine/tree/master/tyrosine-python)).
 - **From any other language** through `tyrosine-server`, a program that
   runs as a server on your machine: `cargo install tyrosine-server`,
   then `tyrosine-server`.
 
 Check out the **[user guide](https://github.com/opossalite/tyrosine/blob/master/docs/USER_GUIDE.md)** to get started.
 To browse, manage and share saved lineages in a window, there is
-[`tyrosine-manager`](https://github.com/opossalite/tyrosine/tree/master/tyrosine-manager).
+[`tyrosine-manager`](https://github.com/opossalite/tyrosine/tree/master/tyrosine-manager):
+`pipx install tyrosine-manager`.
 
 Tyrosine only handles the networks and evolution, but not fitness calculation. An example program:
 
@@ -77,13 +80,14 @@ let config = LineageConfig::new(2, 1)
 
 **Example projects** ([`examples/`](https://github.com/opossalite/tyrosine/blob/master/examples)), each a complete program to copy:
 [Rust using the library](https://github.com/opossalite/tyrosine/blob/master/examples/rust-library),
+[Python using the package](https://github.com/opossalite/tyrosine/blob/master/examples/python-library),
 [Python through the server](https://github.com/opossalite/tyrosine/blob/master/examples/python-server-client),
 [Elixir through the server](https://github.com/opossalite/tyrosine/blob/master/examples/elixir-server-client) and
 [Rust through the server](https://github.com/opossalite/tyrosine/blob/master/examples/rust-server-client).
 
 ## Settings
 
-Every setting of `LineageConfig`. Only the number of inputs and outputs must be given:
+Every setting of `LineageConfig` (in Python, arguments of `create_lineage`). Only the number of inputs and outputs must be given:
 `LineageConfig::new(num_inputs, num_outputs)`. Change any other by chaining
 (`.seed(7)`), in place (`config.set_seed(7)`) or as a field (`config.seed = 7`).
 Settings that can be turned off are `Some(value)` when on and `None` when off.

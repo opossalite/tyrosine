@@ -130,7 +130,7 @@ class ManagingTest(unittest.TestCase):
                 from_toml(bad, config)
         with self.assertRaises(ValueError):
             to_toml({**config, "seed": 2**63})
-        off = {**config, **dict.fromkeys(changes._CAN_BE_OFF)}
+        off = {**config, **dict.fromkeys(changes.CAN_BE_OFF)}
         self.assertEqual(from_toml(to_toml(off), config), off)
         form.set(off)
         self.assertEqual(form.config(), off)

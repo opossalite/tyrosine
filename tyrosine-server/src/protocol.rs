@@ -442,12 +442,25 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, rmp_serde::decode:
     rmp_serde::from_slice(bytes)
 }
 
-/// The first name in the `config` of an encoded request that creates a lineage that is not
-/// a setting.
+/// The error for a name that is not a setting, if there is one. The known names come from the
+/// type itself, so they cannot drift.
+fn check_names<V>(names: &BTreeMap<String, V>) -> Result<(), TyrosineError> {
+    let bytes = encode(&LineageConfig::new(1, 1)).expect("a configuration can be encoded");
+    let known: BTreeMap<String, IgnoredAny> = decode(&bytes).expect("it is a map");
+    match names.keys().find(|name| !known.contains_key(*name)) {
+        Some(name) => Err(TyrosineError::InvalidConfig(format!(
+            "unknown setting `{name}`"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The error for an encoded request that creates a lineage with an unknown setting in its
+/// `config`.
 ///
 /// Decoding ignores names it does not know, so without this check a misspelled setting
 /// would silently keep its default.
-pub(crate) fn unknown_setting(request: &[u8]) -> Option<String> {
+pub(crate) fn unknown_setting(request: &[u8]) -> Option<TyrosineError> {
     type Names = BTreeMap<String, IgnoredAny>;
     #[derive(Deserialize)]
     enum Message {
@@ -460,9 +473,7 @@ pub(crate) fn unknown_setting(request: &[u8]) -> Option<String> {
     }
     let Message::Request { op } = decode(request).ok()?;
     let (HasConfig::CreateLineage { config } | HasConfig::CreateTemporaryLineage { config }) = op;
-    // The known names come from the type itself, so they cannot drift.
-    let known: Names = decode(&encode(&LineageConfig::new(1, 1)).ok()?).ok()?;
-    config.into_keys().find(|name| !known.contains_key(name))
+    check_names(&config).err()
 }
 
 /// Some of the settings of a [`LineageConfig`], by name.
@@ -485,18 +496,13 @@ pub(crate) fn changed(
     config: &LineageConfig,
     changes: Changes,
 ) -> Result<LineageConfig, TyrosineError> {
+    check_names(&changes)?;
     let invalid = |e: rmp_serde::decode::Error| {
         TyrosineError::InvalidConfig(format!("a changed setting has the wrong type: {e}"))
     };
     let all = encode(config).expect("a configuration can be encoded");
     let mut settings: Changes = decode(&all).map_err(invalid)?;
-    for (name, value) in changes {
-        if settings.insert(name.clone(), value).is_none() {
-            return Err(TyrosineError::InvalidConfig(format!(
-                "unknown setting `{name}`"
-            )));
-        }
-    }
+    settings.extend(changes);
     decode(&encode(&settings).expect("settings can be encoded")).map_err(invalid)
 }
 

@@ -455,11 +455,7 @@ class Window(QMainWindow):
             self.select_lineage(fork_id)
             self.statusBar().showMessage(f"Created {fork_id}, a fork of {lineage_id}.", 30_000)
 
-        try:
-            config = files.config_at(project.lineage_file(lineage_id), number_shown)
-        except files.FileError as e:
-            self.tell(e)
-            return None
+        config = files.config_at(self.page.info, number_shown)
         dialog = ForkDialog(self, lineage_id, number_shown, config, fork)
         dialog.open()
         return dialog
@@ -578,7 +574,8 @@ def main():
     app = QApplication(sys.argv[:1])
     app.setApplicationName("tyrosine-manager")
     window = Window(args.root)
-    if args.project and not window.open_folder(args.project):
-        parser.error(f"{args.project} is not a Tyrosine project")
     window.show()
+    if args.project and not window.open_folder(args.project):
+        # In a window, because on Windows there is no console.
+        window.tell(f"{args.project} is not a Tyrosine project.")
     return app.exec()

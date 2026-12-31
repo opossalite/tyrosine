@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from tyrosine_manager import files
-from tyrosine_manager.changes import FIXED_IN_FORKS, Problem
+from tyrosine_manager.changes import FIXED_IN_FORKS, REQUIRED, Problem
 from tyrosine_manager.config_form import ConfigForm, to_toml
 from tyrosine_manager.individual_view import Playground
 from tyrosine_manager.links import number
@@ -39,15 +39,40 @@ def _label(text):
     return label
 
 
-class NewLineageDialog(QDialog):
-    """Asks for a project and settings. `create(project or new name, config)` does the work;
-    if it raises Problem, the dialog shows why and stays open."""
+class _SettingsDialog(QDialog):
+    """Asks for settings. `submit` uses them; if it raises Problem, the dialog shows why and
+    stays open."""
+
+    def __init__(self, parent, title, action):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(620, 640)
+        self.problem = _label("")
+        self.problem.hide()
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.addButton(action, QDialogButtonBox.ButtonRole.AcceptRole)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+    def accept(self):
+        try:
+            self.submit()
+        except (ValueError, Problem) as e:
+            self.show_problem(e)
+        else:
+            super().accept()
+
+    def show_problem(self, problem):
+        self.problem.setText(f"⚠ {problem}")
+        self.problem.show()
+
+
+class NewLineageDialog(_SettingsDialog):
+    """Also asks for a project. `create(project or new name, config)` does the work."""
 
     def __init__(self, parent, projects, selected, config, create, intro="", minimum=None,
                  per_pick=0):
-        super().__init__(parent)
-        self.setWindowTitle("New lineage")
-        self.resize(620, 640)
+        super().__init__(parent, "New lineage", "Create")
         self._create = create
         self._picks = per_pick
         self.project = QComboBox()
@@ -63,16 +88,10 @@ class NewLineageDialog(QDialog):
         self.form = ConfigForm(config, minimum)
         self.form.random_seed()
         self.advice = _label("")
-        self.problem = _label("")
-        self.problem.hide()
 
         load, save = QPushButton("Load settings…"), QPushButton("Save settings…")
         load.clicked.connect(self._choose_load)
         save.clicked.connect(self._choose_save)
-        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.buttons.addButton("Create", QDialogButtonBox.ButtonRole.AcceptRole)
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
         bottom = QHBoxLayout()
         for button in (load, save):
             button.setAutoDefault(False)
@@ -92,23 +111,14 @@ class NewLineageDialog(QDialog):
         self.form.settings["population_size"].edit.textChanged.connect(self._advise)
         self._advise()
 
-    def accept(self):
-        try:
-            text = self.project.currentText().strip()
-            index = self.project.findText(text, Qt.MatchFlag.MatchExactly)
-            project = self.project.itemData(index) if index >= 0 else text
-            if index < 0 and not files.is_name(text):
-                raise ValueError("Choose a project, or type a name for a new one: 1 to 64 "
-                                 "letters, digits, - or _.")
-            self._create(project, self.form.config())
-        except (ValueError, Problem) as e:
-            self.show_problem(e)
-        else:
-            super().accept()
-
-    def show_problem(self, problem):
-        self.problem.setText(f"⚠ {problem}")
-        self.problem.show()
+    def submit(self):
+        text = self.project.currentText().strip()
+        index = self.project.findText(text, Qt.MatchFlag.MatchExactly)
+        project = self.project.itemData(index) if index >= 0 else text
+        if index < 0 and not files.is_name(text):
+            raise ValueError("Choose a project, or type a name for a new one: 1 to 64 letters, "
+                             "digits, - or _.")
+        self._create(project, self.form.config())
 
     def load(self, path):
         try:
@@ -144,23 +154,14 @@ class NewLineageDialog(QDialog):
             self.save(path)
 
 
-class ForkDialog(QDialog):
-    """Asks for the settings of a fork. `fork(config)` does the work; if it raises Problem,
-    the dialog shows why and stays open."""
+class ForkDialog(_SettingsDialog):
+    """`fork(config)` does the work."""
 
     def __init__(self, parent, lineage_id, generation, config, fork):
-        super().__init__(parent)
-        self.setWindowTitle(f"Fork {lineage_id}")
-        self.resize(620, 640)
+        super().__init__(parent, f"Fork {lineage_id}", "Fork")
         self._fork = fork
-        lowest = {name: config[name] for name in ("num_inputs", "num_outputs")}
+        lowest = {name: config[name] for name in REQUIRED}
         self.form = ConfigForm(config, {**lowest, "population_size": 1}, FIXED_IN_FORKS)
-        self.problem = _label("")
-        self.problem.hide()
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        buttons.addButton("Fork", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addWidget(_label(
             f"Create a new lineage that continues after generation {generation} of {lineage_id}. "
@@ -168,16 +169,10 @@ class ForkDialog(QDialog):
             "existing ones, and evolution connects them over time."))
         layout.addWidget(self.form, 1)
         layout.addWidget(self.problem)
-        layout.addWidget(buttons)
+        layout.addWidget(self.buttons)
 
-    def accept(self):
-        try:
-            self._fork(self.form.config())
-        except (ValueError, Problem) as e:
-            self.problem.setText(f"⚠ {e}")
-            self.problem.show()
-        else:
-            super().accept()
+    def submit(self):
+        self._fork(self.form.config())
 
 
 class LabelDialog(QDialog):

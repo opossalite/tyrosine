@@ -141,7 +141,7 @@ impl Genome {
     pub(crate) fn renumbered(old: (u32, u32), new: (u32, u32), id: NodeId) -> NodeId {
         if id <= old.0 {
             id
-        } else if id <= old.0 + old.1 {
+        } else if id < Genome::first_hidden_id(old.0, old.1) {
             id + (new.0 - old.0)
         } else {
             id + (new.0 - old.0) + (new.1 - old.1)

@@ -1,5 +1,5 @@
 [workspace]
 resolver = "3"
-members = ["tyrosine", "tyrosine-server"]
+members = ["tyrosine", "tyrosine-python", "tyrosine-server"]
 # Standalone example projects, each built on its own (see examples/README.md).
 exclude = ["examples"]

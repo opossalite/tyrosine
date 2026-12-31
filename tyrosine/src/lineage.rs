@@ -584,10 +584,7 @@ impl Core {
 
     /// The configuration the offspring of a generation are made with.
     fn config_at(&self, generation: u64) -> &LineageConfig {
-        self.earlier_configs
-            .iter()
-            .find(|e| generation < e.before)
-            .map_or(&self.config, |e| &e.config)
+        self.config_before(generation + 1)
     }
 
     /// The configuration a generation was made with, which its size and the shape of its
@@ -659,9 +656,7 @@ impl Core {
         let mut population =
             Population::from_state(self.config_before(generation).clone(), &record.state)
                 .map_err(corrupt)?;
-        if self.earlier_configs.iter().any(|e| e.before == generation) {
-            population.change_config(self.config_at(generation).clone());
-        }
+        population.change_config(self.config_at(generation).clone());
         if population.generation() != generation {
             return Err(corrupt(
                 "generation number does not match the file name".into(),
@@ -754,16 +749,13 @@ impl Core {
     /// Fork after generation `n`, which must exist, and evolve it with `config`.
     fn fork_from(&self, n: u64, config: LineageConfig) -> Result<Lineage, TyrosineError> {
         let mut earlier_configs = self.earlier_configs.clone();
-        earlier_configs.retain(|e| e.before <= n);
-        // If the settings already changed at `n`, the ones in between made nothing here.
-        if earlier_configs.last().is_none_or(|e| e.before < n) {
+        earlier_configs.retain(|e| e.before < n);
+        let made_with = self.config_before(n);
+        if *made_with != config {
             earlier_configs.push(EarlierConfig {
-                config: self.config_at(n).clone(),
+                config: made_with.clone(),
                 before: n,
             });
-        }
-        if earlier_configs.last().is_some_and(|e| e.config == config) {
-            earlier_configs.pop();
         }
         let mut core = Core {
             storage: self.storage.clone(),

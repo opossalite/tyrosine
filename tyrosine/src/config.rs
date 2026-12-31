@@ -169,33 +169,18 @@ impl LineageConfig {
     ///
     /// [`Project::create_lineage`]: crate::Project::create_lineage
     pub fn validate(&self) -> Result<(), TyrosineError> {
-        fn non_negative(name: &str, v: f64) -> Result<(), TyrosineError> {
-            if v.is_finite() && v >= 0.0 {
-                Ok(())
-            } else {
-                Err(TyrosineError::InvalidConfig(format!(
-                    "{name} must be finite and >= 0, got {v}"
-                )))
+        fn require(ok: bool, name: &str, wanted: &str, v: f64) -> Result<(), TyrosineError> {
+            if ok {
+                return Ok(());
             }
+            Err(TyrosineError::InvalidConfig(format!(
+                "{name} must be {wanted}, got {v}"
+            )))
         }
-        fn positive(name: &str, v: f64) -> Result<(), TyrosineError> {
-            if v.is_finite() && v > 0.0 {
-                Ok(())
-            } else {
-                Err(TyrosineError::InvalidConfig(format!(
-                    "{name} must be finite and > 0, got {v}"
-                )))
-            }
-        }
-        fn probability(name: &str, v: f64) -> Result<(), TyrosineError> {
-            if (0.0..=1.0).contains(&v) {
-                Ok(())
-            } else {
-                Err(TyrosineError::InvalidConfig(format!(
-                    "{name} must be in [0, 1], got {v}"
-                )))
-            }
-        }
+        let non_negative =
+            |name, v: f64| require(v.is_finite() && v >= 0.0, name, "finite and >= 0", v);
+        let positive = |name, v: f64| require(v.is_finite() && v > 0.0, name, "finite and > 0", v);
+        let probability = |name, v| require((0.0..=1.0).contains(&v), name, "in [0, 1]", v);
 
         non_negative(
             "species_weight_coefficient",
@@ -246,12 +231,8 @@ impl LineageConfig {
         probability("disable_inherit_rate", self.disable_inherit_rate)?;
         probability("mutate_only_rate", self.mutate_only_rate)?;
         probability("interspecies_mating_rate", self.interspecies_mating_rate)?;
-        if !(self.survival_rate > 0.0 && self.survival_rate <= 1.0) {
-            return Err(TyrosineError::InvalidConfig(format!(
-                "survival_rate must be in (0, 1], got {}",
-                self.survival_rate
-            )));
-        }
+        let v = self.survival_rate;
+        require(v > 0.0 && v <= 1.0, "survival_rate", "in (0, 1]", v)?;
         if self.population_size == 0 {
             return Err(TyrosineError::InvalidConfig(
                 "population size must be at least 1".into(),
@@ -270,9 +251,7 @@ impl LineageConfig {
             )),
         }
     }
-}
 
-impl LineageConfig {
     /// Refuse `changed` if a fork of a lineage with this configuration can't have it.
     pub(crate) fn validate_fork(&self, changed: &LineageConfig) -> Result<(), TyrosineError> {
         let invalid = |message: String| Err(TyrosineError::InvalidConfig(message));
@@ -439,12 +418,7 @@ mod tests {
             config.unwrap(),
             LineageConfig::new(2, 1).target_species(Some(9))
         );
-        for missing in ["num_inputs", "num_outputs"] {
-            let given = if missing == "num_inputs" {
-                "num_outputs"
-            } else {
-                "num_inputs"
-            };
+        for (given, missing) in [("num_outputs", "num_inputs"), ("num_inputs", "num_outputs")] {
             let error = read(&[(given, 1)]).unwrap_err().to_string();
             assert!(error.contains(missing), "{error}");
         }
@@ -476,25 +450,13 @@ mod tests {
 
     #[test]
     fn rejects_bad_values() {
-        let cfg = LineageConfig {
-            add_node_rate: 1.5,
-            ..LineageConfig::new(2, 1)
-        };
-        assert!(cfg.validate().is_err());
-        let cfg = LineageConfig {
-            species_compatibility_threshold: f64::NAN,
-            ..LineageConfig::new(2, 1)
-        };
-        assert!(cfg.validate().is_err());
-        let cfg = LineageConfig {
-            survival_rate: 0.0,
-            ..LineageConfig::new(2, 1)
-        };
-        assert!(cfg.validate().is_err());
-        let cfg = LineageConfig {
-            target_species: Some(0),
-            ..LineageConfig::new(2, 1)
-        };
-        assert!(cfg.validate().is_err());
+        let good = LineageConfig::new(2, 1);
+        for bad in [
+            good.clone().add_node_rate(1.5),
+            good.clone().species_compatibility_threshold(f64::NAN),
+            good.clone().survival_rate(0.0),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 }

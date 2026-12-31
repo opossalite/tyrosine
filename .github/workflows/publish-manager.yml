@@ -1,0 +1,44 @@
+# Builds `tyrosine-manager` and, if asked to, publishes it on PyPI. Start it by hand: Actions →
+# Publish tyrosine-manager (PyPI) → Run workflow. The version is the one in
+# tyrosine-manager/tyrosine_manager/__init__.py. PyPI never accepts a version twice.
+name: Publish tyrosine-manager (PyPI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish on PyPI (otherwise only build)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: pip install build
+      - run: python -m build --outdir dist tyrosine-manager
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: dist
+
+  publish:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # how PyPI knows this workflow (trusted publishing), so there is no token
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

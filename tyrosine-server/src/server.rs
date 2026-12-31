@@ -191,9 +191,9 @@ fn read_message<R: Read>(reader: &mut R) -> io::Result<Incoming> {
                 id,
                 op: op @ (Op::CreateLineage { .. } | Op::CreateTemporaryLineage { .. }),
             }) => match unknown_setting(&bytes) {
-                Some(name) => Incoming::Invalid {
+                Some(error) => Incoming::Invalid {
                     id,
-                    error: TyrosineError::InvalidConfig(format!("unknown setting `{name}`")).into(),
+                    error: error.into(),
                 },
                 None => Incoming::Message(ClientMessage::Request { id, op }),
             },

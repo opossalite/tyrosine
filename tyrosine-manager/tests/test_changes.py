@@ -96,7 +96,7 @@ class ChangesTest(unittest.TestCase):
 
         accepted = refused = 0
         top = ("num_inputs", "num_outputs", "population_size", "seed")  # below
-        for name, default in changes.default_config().items():
+        for name in changes.default_config():
             if name in top:
                 continue
             if name == "initial_connectivity":
@@ -105,12 +105,8 @@ class ChangesTest(unittest.TestCase):
                 values = [None, 0, 1, 2**32 - 1]
             elif name == "weight_limit":
                 values = [None, -0.1, 0.0, 1e-9, 1.1, float("nan"), float("inf")]
-            elif name in changes._CAN_BE_OFF:
+            elif name in changes.CAN_BE_OFF:
                 values = [None, 0, 1, 1000]
-            elif isinstance(default, bool):
-                values = [False, True]
-            elif isinstance(default, int):
-                values = [0, 1, 1000]
             else:
                 values = [-0.1, 0.0, 1e-9, 1.0, 1.1, float("nan"), float("inf")]
             for value in values:

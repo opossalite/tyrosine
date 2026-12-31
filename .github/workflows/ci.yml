@@ -135,3 +135,26 @@ jobs:
         continue-on-error: ${{ matrix.os == 'windows-latest' }}
         working-directory: tyrosine-manager
         run: python -m unittest discover tests
+
+  python:
+    # The Python package, on the oldest and the newest Python.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.x"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install ./tyrosine-python numpy ruff mypy
+      - run: ruff check tyrosine-python examples/python-library
+      - run: mypy python
+        working-directory: tyrosine-python
+      - run: python -m unittest discover tests
+        working-directory: tyrosine-python
+      - run: python xor.py new
+        working-directory: examples/python-library

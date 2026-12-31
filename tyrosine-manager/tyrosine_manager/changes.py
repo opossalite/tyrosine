@@ -88,11 +88,11 @@ _DEFAULTS = {
     "survival_rate": 0.2,
     "elitism_min_species_size": 6,
 }
-_REQUIRED = ("num_inputs", "num_outputs")  # the values above are only a start for the form
-# Settings that None turns off, with the lowest value of the whole numbers among them.
-_CAN_BE_OFF = {"target_species": 1, "species_normalize_min_connections": 1, "weight_limit": None,
-               "species_stagnation_limit": 1, "population_stagnation_limit": 1,
-               "elitism_min_species_size": 1}
+REQUIRED = ("num_inputs", "num_outputs")  # the values above are only a start for the form
+# Settings that None turns off. All but `weight_limit` are whole numbers from 1.
+CAN_BE_OFF = {"target_species", "species_normalize_min_connections", "weight_limit",
+              "species_stagnation_limit", "population_stagnation_limit",
+              "elitism_min_species_size"}
 _NOT_NEGATIVE = {"species_weight_coefficient", "weight_perturb_range"}
 _POSITIVE = {"species_compatibility_threshold", "weight_init_range", "weight_limit"}
 
@@ -112,7 +112,7 @@ def check(config):
     for name in config:
         if name not in _DEFAULTS:
             raise Problem(f"There is no setting {name}.")
-    for name in _REQUIRED:
+    for name in REQUIRED:
         if name not in config:
             raise Problem(f"The setting {name} is missing.")
     checked = {}
@@ -124,14 +124,12 @@ def check(config):
                 _require(0.0 <= value["Partial"] <= 1.0, name, "from 0 to 1", value["Partial"])
             else:
                 _require(value in ("Full", "None"), name, "Full, Partial or None", value)
-        elif value is None and name in _CAN_BE_OFF:
+        elif value is None and name in CAN_BE_OFF:
             pass
-        elif _CAN_BE_OFF.get(name) is not None:
+        elif name in CAN_BE_OFF and name != "weight_limit":
             value = _number(name, value, int)
-            _require(value >= _CAN_BE_OFF[name], name, "at least 1", value)
+            _require(value >= 1, name, "at least 1", value)
             _require(name != "target_species" or value < 2**32, name, "below 2^32", value)
-        elif isinstance(default, bool):
-            _require(isinstance(value, bool), name, "true or false", value)
         elif isinstance(default, int):
             value = _number(name, value, int)
         else:
@@ -206,16 +204,15 @@ def fork(project, lineage_id, generation, config=None):
     for name in FIXED_IN_FORKS:
         if config[name] != current[name]:
             raise Problem(f"A fork can't change {name}, which only affects generation 0.")
-    for name in ("num_inputs", "num_outputs"):
+    for name in REQUIRED:
         if config[name] < current[name]:
             raise Problem(f"A fork can't have fewer {name}: {config[name]} instead of "
                           f"{current[name]}.")
     # Like `Core::fork_from` in Rust.
-    earlier = [e for e in file.pop("earlier_configs", ()) if e["before"] <= generation]
-    if not earlier or earlier[-1]["before"] < generation:
-        earlier.append({"config": current, "before": generation})
-    if earlier[-1]["config"] == config:
-        earlier.pop()
+    made_with = files.config_before(file, generation)
+    earlier = [e for e in file.pop("earlier_configs", ()) if e["before"] < generation]
+    if made_with != config:
+        earlier.append({"config": made_with, "before": generation})
     if earlier:
         file["earlier_configs"] = earlier
     with _new_lineage(project) as (fork_id, folder):
@@ -345,7 +342,7 @@ def suggest_config(picks):
     """
     candidates = _candidates(picks)
     config = default_config()
-    for name in ("num_inputs", "num_outputs"):
+    for name in REQUIRED:
         config[name] = max(c[name] for c in candidates)
     size = max(config["population_size"], 10 * len(picks))
     config["population_size"] = -(-size // len(picks)) * len(picks)

@@ -4,18 +4,20 @@ Tyrosine evolves neural networks with NEAT (NeuroEvolution of Augmenting Topolog
 You give it a task by scoring networks; it breeds better networks, growing their
 structure as needed.
 
-There are two ways to use it:
+There are three ways to use it:
 
 | | Use it when |
 |---|---|
 | **The Rust library** (`tyrosine`) | your program is written in Rust. |
-| **The server** (`tyrosine-server`) | your program is in Python, Elixir or any other language, or several programs should share one store of lineages. The server runs on the same machine and does the evolution; your program talks to it over a local socket. |
+| **The Python package** (`tyrosine`) | your program is written in Python. It is the Rust library, made usable from Python. |
+| **The server** (`tyrosine-server`) | your program is in Elixir or any other language, or several programs should share one store of lineages. The server runs on the same machine and does the evolution; your program talks to it over a local socket. |
 
-Both give the same results: the same seed, settings and fitness values produce the same
+All give the same results: the same seed, settings and fitness values produce the same
 networks, on every operating system.
 
 Complete, runnable example projects are in [`examples/`](../examples/):
 [`rust-library`](../examples/rust-library/),
+[`python-library`](../examples/python-library/),
 [`python-server-client`](../examples/python-server-client/),
 [`elixir-server-client`](../examples/elixir-server-client/) and
 [`rust-server-client`](../examples/rust-server-client/).
@@ -24,10 +26,11 @@ Contents:
 
 1. [How evolution works in Tyrosine](#1-how-evolution-works-in-tyrosine)
 2. [Using the Rust library](#2-using-the-rust-library)
-3. [Using the server](#3-using-the-server)
-4. [Where your lineages are saved, and managing them](#4-where-your-lineages-are-saved-and-managing-them)
-5. [The server protocol, for writing a client](#5-the-server-protocol-for-writing-a-client)
-6. [Troubleshooting](#6-troubleshooting)
+3. [Using the Python package](#3-using-the-python-package)
+4. [Using the server](#4-using-the-server)
+5. [Where your lineages are saved, and managing them](#5-where-your-lineages-are-saved-and-managing-them)
+6. [The server protocol, for writing a client](#6-the-server-protocol-for-writing-a-client)
+7. [Troubleshooting](#7-troubleshooting)
 
 ---
 
@@ -88,7 +91,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-tyrosine = "0.12"
+tyrosine = "0.13.0-alpha.2"
 ```
 
 ### 2.2 A first lineage
@@ -298,7 +301,7 @@ A **project** is a folder of lineages. You choose where it is, in one of three w
 | Call | Where |
 |---|---|
 | `Project::open("experiments/xor")?` | Any folder you name. Relative paths are relative to where your program runs. Created if missing. |
-| `Project::named("xor")?` | The folder `projects/xor` inside Tyrosine's default location (the table in [section 3.2](#32-start-it)), created if missing. This is where `tyrosine-server` keeps its projects, so a project made this way can also be used through the server, and the other way round. Names are 1 to 64 letters, digits, `-` or `_`. |
+| `Project::named("xor")?` | The folder `projects/xor` inside Tyrosine's default location (the table in [section 4.2](#42-start-it)), created if missing. This is where `tyrosine-server` keeps its projects, so a project made this way can also be used through the server, and the other way round. Names are 1 to 64 letters, digits, `-` or `_`. |
 | `Project::temporary()?` | A new folder in the system's temporary folder, deleted when the `Project` and every lineage opened from it are gone. For tests and experiments you don't want to keep. If your program is killed first, the folder is deleted by the next program that makes a temporary project (once it is a minute old). |
 
 A folder that already holds other files can become a project: Tyrosine only adds its own
@@ -453,9 +456,114 @@ and `Option` forms don't.) `error.code()` gives a stable name such as
 
 ---
 
-## 3. Using the server
+## 3. Using the Python package
 
 ### 3.1 Install
+
+You need Python 3.11 or newer, and nothing else:
+
+```sh
+pip install tyrosine
+```
+
+### 3.2 A first lineage
+
+```python
+import tyrosine
+
+CASES = [([0, 0], 0), ([0, 1], 1), ([1, 0], 1), ([1, 1], 0)]   # XOR
+
+def score(network):    # higher is better
+    return 4 - sum(abs(network.activate(inputs)[0] - target) for inputs, target in CASES)
+
+project = tyrosine.Project.named("my-project")   # or Project.open("path/to/folder")
+with project.create_lineage(num_inputs=2, num_outputs=1, seed=1) as lineage:
+    print("lineage", lineage.id)                 # "000001": keep it to continue later
+    for _ in range(300):
+        summary = lineage.evolve_with(score)     # scores every network, saves, breeds
+        print(summary.generation, summary.best_fitness)
+        if summary.best_fitness > 3.9:
+            break
+
+print(summary.best.activate([1, 0]))             # the best network, ready to use
+
+# Later, from any program: continue it by its ID.
+with project.lineage("000001") as lineage:
+    print(lineage.current().number)
+```
+
+Every generation is saved as it is evolved. A lineage is open in one place at a time: the
+`with` block closes it, and so does `lineage.close()`. Reading never needs that:
+`project.inspect_lineage(id)` works while the lineage is evolved elsewhere.
+
+### 3.3 Settings
+
+Give any setting of [section 2.3](#23-settings) by name to `create_lineage`. Where Rust has
+`Some(10)` and `None`, Python has `10` and `None`:
+
+```python
+lineage = project.create_lineage(2, 1, population_size=300, target_species=10,
+                                 species_stagnation_limit=None)
+```
+
+`initial_connectivity` is `"Full"`, `"None"` or `{"Partial": 0.5}`. `lineage.config` has all
+settings as a dict, and `tyrosine.default_config()` the defaults. To continue a lineage with
+other settings, fork it: `lineage.fork_from(50, population_size=300)`.
+
+### 3.4 Scoring faster
+
+Python runs `score` for one network at a time. If it is slow, there are two ways to use all
+your cores:
+
+- **Several processes**: networks can be sent to other processes. Define `score` at the top
+  of your file:
+
+  ```python
+  from multiprocessing import Pool
+
+  if __name__ == "__main__":
+      with Pool() as pool:
+          for _ in range(300):
+              fitness = pool.map(score, lineage.current())
+              summary = lineage.evolve(fitness)
+  ```
+
+- **All networks at once**: `lineage.activate_all(rows)` gives row `i` to the network at
+  position `i`, and returns all outputs. Good for a simulation that moves every network
+  forward together. Then call `lineage.evolve(fitness)`.
+
+Rows and fitness can be lists or NumPy arrays; outputs are lists.
+
+### 3.5 Looking at lineages
+
+```python
+history = project.inspect_lineage("000001")
+generation = history.generation(10)              # an evaluated generation
+best = generation.best()
+print(best.id, best.fitness, best.species, best.parents)
+print(best.network.activate([1, 0]))
+print(best.genome().connections)                 # source, target, weight, enabled...
+
+for individual in generation.champions(5):       # the five best
+    print(individual.id, individual.fitness)
+print(len(history.ancestry(best.id).ancestors), history.descendants(best.id))
+```
+
+`generation[i]` is the network at position `i`, and looping over a generation gives every
+network. `generation.individuals` and `generation.species` have the details.
+`project.lineages()` lists the lineages, and `project.delete_lineage(id)` deletes one.
+
+### 3.6 Errors
+
+Failures raise `tyrosine.TyrosineError`, whose `code` names the problem, such as
+`"lineage_busy"` or `"fitness_length"` (see [section 6.5](#65-errors)). The lineage is then
+unchanged. Using a closed lineage is a `ValueError`.
+
+---
+
+## 4. Using the server
+
+### 4.1 Install
 
 You need Rust 1.89 or newer to build the server: install it from
 [rustup.rs](https://rustup.rs). Then:
@@ -475,7 +583,7 @@ cargo install --git https://github.com/opossalite/tyrosine tyrosine-server
 Check that it works with `tyrosine-server --version`. To update later, run the same
 install command again; to remove it, `cargo uninstall tyrosine-server`.
 
-### 3.2 Start it
+### 4.2 Start it
 
 ```sh
 tyrosine-server
@@ -505,7 +613,7 @@ the same projects as a server started without `--root`.
 
 | Option | Meaning |
 |---|---|
-| `--root <dir>` | Where projects are saved, each in `projects/<name>/` (created if missing). Default: the folder in the table above. See [section 4](#4-where-your-lineages-are-saved-and-managing-them). |
+| `--root <dir>` | Where projects are saved, each in `projects/<name>/` (created if missing). Default: the folder in the table above. See [section 5](#5-where-your-lineages-are-saved-and-managing-them). |
 | `--socket <name>` | Where to listen. Default: `$XDG_RUNTIME_DIR/tyrosine.sock` on Linux, `tyrosine.sock` in the temporary directory on macOS, and the named pipe `\\.\pipe\tyrosine` on Windows (give just the name, e.g. `--socket tyrosine2`). Clients use the same default, so you only need this to run several servers. |
 | `-h`, `--help` / `-V`, `--version` | Help and version. |
 
@@ -539,7 +647,10 @@ WantedBy=default.target
 and run `systemctl --user enable --now tyrosine`. `journalctl --user -u tyrosine` shows
 its output.
 
-### 3.3 Connect from Python
+### 4.3 Connect from Python
+
+Most Python programs are better off with the [Python package](#3-using-the-python-package),
+which needs no server. Use the server when several programs share it.
 
 Copy [`tyrosine_client.py`](../examples/python-server-client/tyrosine_client.py) into
 your project and install its only dependency:
@@ -604,13 +715,13 @@ What the client offers:
 
 A session has one open lineage, so opening another one (or forking) makes the previous
 `Lineage` object unusable; it raises an error if you try. Failures raise `ServerError`,
-whose `code` names the problem (see [section 5.5](#55-errors)).
+whose `code` names the problem (see [section 6.5](#65-errors)).
 
 The complete example, [`examples/python-server-client`](../examples/python-server-client/),
 evolves XOR. `python xor.py --server tyrosine-server` even starts a private server for
 you, so it runs with no setup.
 
-### 3.4 Connect from Rust
+### 4.4 Connect from Rust
 
 A Rust program can use the server too, for example when lineages should outlive the
 program, or several programs share one store of lineages. Depend on `tyrosine-server`
@@ -618,7 +729,7 @@ program, or several programs share one store of lineages. Depend on `tyrosine-se
 the messages). See [`examples/rust-server-client`](../examples/rust-server-client/) for
 a complete client.
 
-### 3.5 Connect from Elixir
+### 4.5 Connect from Elixir
 
 Copy [`tyrosine_client.ex`](../examples/elixir-server-client/lib/tyrosine_client.ex)
 into your project's `lib/` and add its only dependency, `{:msgpax, "~> 2.4"}`, to
@@ -649,13 +760,13 @@ TyrosineClient.genome(history, 10, best["position"])
 ```
 
 It offers the same operations as the Python client, as functions of one module. Replies
-are maps with string keys, named as in [section 5.4](#54-requests). Failures raise
-`TyrosineClient.Error`, whose `code` names the problem (see [section 5.5](#55-errors)).
+are maps with string keys, named as in [section 6.4](#64-requests). Failures raise
+`TyrosineClient.Error`, whose `code` names the problem (see [section 6.5](#65-errors)).
 
 The complete example, [`examples/elixir-server-client`](../examples/elixir-server-client/),
 evolves XOR; its README has the steps to install Elixir and run it.
 
-### 3.6 Sessions
+### 4.6 Sessions
 
 Each connection is a **session**:
 
@@ -671,12 +782,12 @@ Each connection is a **session**:
 
 ---
 
-## 4. Where your lineages are saved, and managing them
+## 5. Where your lineages are saved, and managing them
 
 Lineages are saved in their **project** folder. With the library, that is the folder
 you give to `Project::open`. Named projects, including every project of the server, are
 in `projects/<name>/` of a root folder: the server's `--root`, or Tyrosine's default
-location ([section 3.2](#32-start-it)). Temporary projects are in the system's temporary
+location ([section 4.2](#42-start-it)). Temporary projects are in the system's temporary
 folder and are deleted when done. Nothing is saved anywhere else. The library and the
 server use the same format, so a lineage made with one can be opened with the other.
 
@@ -748,13 +859,13 @@ and can create, name, fork, delete, mix and share lineages.
 
 ---
 
-## 5. The server protocol, for writing a client
+## 6. The server protocol, for writing a client
 
 Use this section to write a client in a language other than Python, Elixir or Rust.
 [`tyrosine_client.py`](../examples/python-server-client/tyrosine_client.py) is a
 complete reference implementation in about 350 lines.
 
-### 5.1 Connection and framing
+### 6.1 Connection and framing
 
 - Unix (Linux, macOS): a Unix domain socket at the socket path. Windows: the named pipe
   `\\.\pipe\<name>`.
@@ -762,7 +873,7 @@ complete reference implementation in about 350 lines.
   length, then that many bytes of [MessagePack](https://msgpack.org). Frames larger
   than 256 MiB are refused.
 
-### 5.2 Encoding
+### 6.2 Encoding
 
 - Structs are MessagePack maps with the field names as keys. The one map with other
   keys is an ancestry's `ancestors`, keyed by individual ID (an unsigned integer); some
@@ -775,7 +886,7 @@ complete reference implementation in about 350 lines.
 - Numbers: inputs, outputs and fitness are 64-bit floats; IDs, positions and generation
   numbers are unsigned integers.
 
-### 5.3 Handshake
+### 6.3 Handshake
 
 The first message must be:
 
@@ -786,7 +897,7 @@ The first message must be:
 The server answers `{"Welcome": {"protocol_version": 4, "server_version": "0.12.0"}}`,
 or an error and closes the connection (for example `version_mismatch`).
 
-### 5.4 Requests
+### 6.4 Requests
 
 After the handshake, send requests one at a time and wait for each response:
 
@@ -868,7 +979,7 @@ The shapes inside replies use these field names:
   generations it was alive in), and `ancestors`: a map from ID to
   `{"parents", "first_generation", "last_generation"}`.
 
-### 5.5 Errors
+### 6.5 Errors
 
 An error is `{"layer", "code", "message"}`. Match on `code`; `message` is for people.
 
@@ -905,7 +1016,7 @@ lineage is still at the same generation, and you may send the same fitness again
 
 ---
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 **"cannot connect" / connection refused.** Is the server running, as the same user, with
 the same `--socket`? Without `--socket`, the server and the clients must agree on the

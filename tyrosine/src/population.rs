@@ -467,17 +467,17 @@ impl Population {
         if population_stagnant {
             *last_improved_generation = generation;
         }
-        for (k, share) in shares.iter_mut().enumerate() {
-            let eligible = if population_stagnant {
-                by_best.iter().take(2).any(|&b| b == k)
+        for (rank, &k) in by_best.iter().enumerate() {
+            let reproduces = if population_stagnant {
+                rank < 2
             } else {
-                k == by_best[0]
+                rank == 0
                     || config.species_stagnation_limit.is_none_or(|limit| {
                         generation - species[k].last_improved_generation < limit
                     })
             };
-            if !eligible {
-                *share = 0.0;
+            if !reproduces {
+                shares[k] = 0.0;
             }
         }
         shares
@@ -487,7 +487,7 @@ impl Population {
     /// survivor (always, if the species has a single survivor, otherwise with
     /// probability `mutate_only_rate`), or a crossover child of two survivors. With
     /// probability `interspecies_mating_rate`, the second parent comes from another
-    /// species. The caller decides whether to mutate the child.
+    /// species. The caller mutates the child.
     fn make_child(
         &self,
         k: usize,
@@ -656,7 +656,7 @@ impl Population {
         if old == new {
             return Ok(());
         }
-        let added = (new.0 - old.0) + (new.1 - old.1);
+        let added = Genome::first_hidden_id(new.0, new.1) - Genome::first_hidden_id(old.0, old.1);
         self.innovations = self
             .innovations
             .renumber(added, |id| Genome::renumbered(old, new, id))
@@ -1070,6 +1070,13 @@ mod tests {
             .collect()
     }
 
+    /// Species by the fitness of their best member, best first.
+    fn species_by_best(ranked: &[Vec<usize>], fitness: &[f64]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..ranked.len()).collect();
+        order.sort_by(|&a, &b| fitness[ranked[b][0]].total_cmp(&fitness[ranked[a][0]]));
+        order
+    }
+
     /// Distinct fitness values, so there are no ties.
     fn distinct_fitness(n: usize) -> Vec<f64> {
         (0..n).map(|i| ((i * 37) % n) as f64).collect()
@@ -1180,8 +1187,7 @@ mod tests {
         }
         let fitness = distinct_fitness(60);
         let ranked = ranked_members(&pop, &fitness);
-        let mut by_best: Vec<usize> = (0..ranked.len()).collect();
-        by_best.sort_by(|&a, &b| fitness[ranked[b][0]].total_cmp(&fitness[ranked[a][0]]));
+        let by_best = species_by_best(&ranked, &fitness);
 
         let shares = vec![1.0; ranked.len()];
         let mut counter = pop.last_improved_generation;
@@ -1211,49 +1217,31 @@ mod tests {
         let mut pop = multi_species_pop(LineageConfig::new(2, 1));
         let fitness = distinct_fitness(60);
         let ranked = ranked_members(&pop, &fitness);
-        let mut by_best: Vec<usize> = (0..ranked.len()).collect();
-        by_best.sort_by(|&a, &b| fitness[ranked[b][0]].total_cmp(&fitness[ranked[a][0]]));
+        let by_best = species_by_best(&ranked, &fitness);
         pop.generation = 100;
         pop.best_fitness = Some(f64::MAX);
-        for (k, s) in pop.species.iter_mut().enumerate() {
-            s.best_fitness = Some(f64::MAX);
-            // The two best are stagnant; the others are not.
-            s.last_improved_generation = if by_best[..2].contains(&k) { 0 } else { 99 };
+        // The two best species are stagnant, then all of them.
+        for stagnant in [2, ranked.len()] {
+            for s in &mut pop.species {
+                s.best_fitness = Some(f64::MAX);
+                s.last_improved_generation = 99;
+            }
+            for &k in &by_best[..stagnant] {
+                pop.species[k].last_improved_generation = 0;
+            }
+            let shares = vec![1.0; ranked.len()];
+            let out = pop.apply_stagnation(pop.species(), &ranked, &fitness, shares, &mut 99);
+            for (rank, &k) in by_best.iter().enumerate() {
+                let expected = if (1..stagnant).contains(&rank) {
+                    0.0
+                } else {
+                    1.0
+                };
+                assert_eq!(out[k], expected);
+            }
+            // The population still evolves to full size.
+            assert_eq!(pop.evolved(&fitness).unwrap().size(), 60);
         }
-        let shares = vec![1.0; ranked.len()];
-        let out = pop.apply_stagnation(pop.species(), &ranked, &fitness, shares, &mut 99);
-        for (k, &share) in out.iter().enumerate() {
-            assert_eq!(share, if k == by_best[1] { 0.0 } else { 1.0 });
-        }
-    }
-
-    #[test]
-    fn the_last_species_always_reproduces() {
-        let mut pop = multi_species_pop(LineageConfig::new(2, 1));
-        pop.generation = 100;
-        pop.best_fitness = Some(f64::MAX);
-        pop.last_improved_generation = 99;
-        for s in pop.species.iter_mut() {
-            s.best_fitness = Some(f64::MAX);
-            s.last_improved_generation = 0; // every species is stagnant
-        }
-        let fitness = distinct_fitness(60);
-        let ranked = ranked_members(&pop, &fitness);
-        let best = (0..ranked.len())
-            .max_by(|&a, &b| fitness[ranked[a][0]].total_cmp(&fitness[ranked[b][0]]))
-            .unwrap();
-        let mut counter = 99;
-        let out = pop.apply_stagnation(
-            pop.species(),
-            &ranked,
-            &fitness,
-            vec![1.0; ranked.len()],
-            &mut counter,
-        );
-        assert_eq!(out.iter().filter(|&&x| x > 0.0).count(), 1);
-        assert!(out[best] > 0.0);
-        // The population still evolves to full size.
-        assert_eq!(pop.evolved(&fitness).unwrap().individuals().len(), 60);
     }
 
     /// Children made by `make_child` for the largest species, with the given rates.

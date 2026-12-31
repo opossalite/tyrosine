@@ -1,65 +1,98 @@
 # Tyrosine Manager
 
-A desktop app for the lineages that Tyrosine saves. (The name is a working name.)
+See what your neural networks are doing while they evolve.
 
-- **Look** at lineages, generations, species and single networks, with their families, while
-  they are still being evolved.
+Tyrosine Manager is a desktop app for [Tyrosine](https://github.com/opossalite/tyrosine), which
+evolves neural networks with NEAT (NeuroEvolution of Augmenting Topologies). Your own program
+evolves the networks; this app shows, organizes and shares what it saved.
+
+![A network in Tyrosine Manager, with its connections and their weights](https://raw.githubusercontent.com/opossalite/tyrosine/master/assets/manager.png)
+
+- **Look** at lineages, generations, species and single networks, with their families, also
+  while they are still being evolved.
 - **Try** a network with a slider for every input.
 - **Manage** lineages: create, name, fork (also with other settings) and delete them.
-- **Mix** individuals from any lineages, of any projects, into a new lineage, and see whose
-  descendants win.
-- **Share** an individual or a generation as one file, and start lineages from files that
-  others share.
+- **Mix** individuals from any lineages into a new lineage, and see whose descendants win.
+- **Share** a network, or a whole generation, as one file that others can open.
 
-It does not evolve anything itself: your own program does, because it knows how to score a
-network.
+## Install
 
-## Install and run
-
-You need Python 3.11 or newer, and nothing else of Tyrosine: the manager works on the saved
-files. In this folder:
+You need Python 3.11 or newer. [pipx](https://pipx.pypa.io) installs it as an app of its own:
 
 ```sh
-python3 -m venv .venv
-.venv/bin/pip install .
-.venv/bin/tyrosine-manager                      # your named projects
-.venv/bin/tyrosine-manager path/to/my-project   # also open this project folder
+pipx install tyrosine-manager
+tyrosine-manager
 ```
 
-On Windows, use `.venv\Scripts\` instead of `.venv/bin/`.
+With [uv](https://docs.astral.sh/uv/), `uvx tyrosine-manager` runs it without installing. In a
+virtual environment, `pip install tyrosine-manager` works too. It downloads Qt, about 100 MB.
 
-It shows the projects in Tyrosine's default folder. If yours are elsewhere (a server started
-with `--root <folder>`), pass the same `--root <folder>` here. **File → Open project folder**
-opens any other project. A lineage that a program has open can't be deleted.
+You don't need Tyrosine itself for it: the app works on the saved files, whether they were
+made from Rust, from Python or through `tyrosine-server`. It opens lineages saved by Tyrosine
+0.13.
+
+## Open your lineages
+
+The app starts with the projects in Tyrosine's default folder: those your program opened with
+`Project.named("my-project")` (in Rust, `Project::named`), and those of `tyrosine-server`. For
+others:
+
+| Your lineages are in | Start it with |
+|---|---|
+| a folder you chose, with `Project.open("path/to/my-project")` | `tyrosine-manager path/to/my-project` |
+| a server started with `--root <folder>` | `tyrosine-manager --root <folder>` |
+
+**File → Open project folder** also opens any project.
+
+Nothing saved yet? Evolve something with the
+[Python example](https://github.com/opossalite/tyrosine/tree/master/examples/python-library)
+or the [Rust example](https://github.com/opossalite/tyrosine/tree/master/examples/rust-library),
+then open its `xor-project` folder.
 
 ## Use it
 
-- **Double-click** a lineage to open it, and an individual to see its network. If a lineage
-  can't be read, point at its row to see why.
-- **New lineage** asks for the settings. Then open the lineage from your program by its ID,
-  and evolve it. Tick **Follow** to always see its newest generation.
-- **Pick** puts the selected individual in the list at the bottom left. **New lineage from
+- **Look around**: double-click a lineage to open it, and an individual to see its network. Tick
+  **Follow** to always see the newest generation while your program runs. If a lineage can't be
+  read, point at its row to see why.
+- **Create a lineage**: **New lineage** asks for the settings. Then open it in your program by its
+  ID, such as `project.lineage("000001")`, and evolve it: the app can't do that, because only your
+  program knows how to score a network.
+- **Fork**: continue from any generation in a new lineage, also with other settings, such as a
+  larger population.
+- **Mix**: **Pick** puts the selected individual in the list at the bottom left. **New lineage from
   these** makes a lineage in which they compete. Once your program has evolved it, its
   **Founders** tab shows how each one did.
-- **Export as DOT**, below an individual's network, saves it as text that
-  [Graphviz](https://graphviz.org) can draw: `dot -Tsvg network.dot -o network.svg`.
-- **Share** saves the selected individual, or the generation, as a `.tyrosine` file. Send
-  it to anyone, and tell them what the inputs and outputs mean: the file does not say. They
-  open it with **File → Open shared file**, or drop it on the window. They can try the
-  networks at once, and start a lineage from them.
+- **Share**: saves the selected individual, or the generation, as a `.tyrosine` file. Tell whoever
+  gets it what the inputs and outputs mean, because the file does not say. They open it with
+  **File → Open shared file**, or drop it on the window. They can try the networks at once, and
+  start a lineage from them.
+- **Export as DOT**, below a network, saves it as text that [Graphviz](https://graphviz.org) can
+  draw: `dot -Tsvg network.dot -o network.svg`.
 
-## Tests
+Looking never changes your files, and is safe while a program evolves the lineage. A lineage that
+a program has open can't be deleted.
 
-They compare the manager with Tyrosine, so they need `tyrosine-server` and its Python client
-(`pip install ../examples/python-server-client`).
+## Links
+
+- [Tyrosine user guide](https://github.com/opossalite/tyrosine/blob/master/docs/USER_GUIDE.md)
+- [Report a problem](https://github.com/opossalite/tyrosine/issues)
+- [Source](https://github.com/opossalite/tyrosine/tree/master/tyrosine-manager), under the
+  [Mozilla Public License 2.0](https://github.com/opossalite/tyrosine/blob/master/LICENSE)
+
+## Development
+
+From a copy of the repository, in a virtual environment:
 
 ```sh
-cargo build --release -p tyrosine-server   # in the repository's main folder
+cargo build --release -p tyrosine-server     # the tests compare the app with Tyrosine
+pip install ./tyrosine-manager ./examples/python-server-client ruff
 cd tyrosine-manager
-python -m unittest discover tests           # without a display
+python -m tyrosine_manager                   # run it
+python -m unittest discover tests            # needs no display
 ruff check .
 ```
 
 `tyrosine_manager/files.py` reads the files and `tyrosine_manager/changes.py` writes them, so
 both must change together with `tyrosine/src/persist.rs`. `changes.py` also has the default
-settings and the checks of `tyrosine/src/config.rs`.
+settings and the checks of `tyrosine/src/config.rs`. When a file format changes, release a new
+version of the manager too.

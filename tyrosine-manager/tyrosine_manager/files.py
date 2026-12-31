@@ -511,8 +511,7 @@ def _best_first(indices, value):
 def config_at(file, generation):
     """The settings that the offspring of a generation were made with, from what is in the
     lineage.msgpack. A fork can change them; the earlier ones are kept, oldest first."""
-    return next((e["config"] for e in file.get("earlier_configs", ())
-                 if generation < e["before"]), file["config"])
+    return config_before(file, generation + 1)
 
 
 def config_before(file, generation):

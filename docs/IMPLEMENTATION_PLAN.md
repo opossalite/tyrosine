@@ -78,6 +78,12 @@ better with it. The best species of a generation now always reproduces, even pas
 `species_stagnation_limit`; that changed the golden hash (see its history in
 `population.rs`). Forks can change settings (`fork_from_with`, INTERFACES §7.6).
 
+**Python package** (December 2026, for 0.13.0): the maintainer decided to have Python bindings
+after all, next to the server. `tyrosine-python/` is the PyPI package `tyrosine`, built with
+maturin and PyO3. `src/lib.rs` only passes calls on and turns the plain data (the serde form
+that the server also sends) into dicts; the classes that users see are in `python/tyrosine/`.
+A new setting or a new field in the views must be added there too, which its tests check.
+
 The order of work followed [REQ] §15: correctness → determinism → persistence → workflow →
 API/IPC → inspection → performance.
 
@@ -95,7 +101,7 @@ API/IPC → inspection → performance.
 | Stats access | `best_genome()`, `species_stats()` (F4) | Read-only inspection views plus history | Merged into R18/R20. |
 | Errors | `TyrosineError` (F7) | Structured errors everywhere | Same goal. F7 becomes R19. |
 | Private fields | S10 | §11 public/private boundary | Same goal. S10 becomes R18. |
-| Other languages | Bring back pyo3 bindings (`notes.txt`) | `tyrosine-server` over IPC | **[REQ].** pyo3 is dropped. The server covers every language. |
+| Other languages | Bring back pyo3 bindings (`notes.txt`) | `tyrosine-server` over IPC | **[REQ].** pyo3 is dropped. The server covers every language. (Changed in December 2026: Python also has bindings, see §0.) |
 | Parallelism | Rayon evaluation | Allowed only if results stay deterministic | Only *activation* is parallelised (it is pure). Reproduction stays sequential (§2.5). |
 
 All other [AUDIT] items (B2–B15, D1–D18, F1, F3, F5, F10–F13, S1–S8, S11, S12) do not
@@ -140,7 +146,7 @@ species gets all P slots.
 
 ### 2.2 MessagePack schemas and versioning ([REQ] §14.2)
 
-- Use `rmp-serde`. All persistence types live in `persist::v1::*` and are separate from the
+- Use `rmp-serde`. All persistence types live in `persist::body::*` and are separate from the
   in-memory `Genome`, `Species` and `Population` types (R15). They are converted with
   `From`/`TryFrom`.
 - Every file begins with an envelope: `{ kind: "tyrosine.generation" | …, format_version:
@@ -278,7 +284,7 @@ a complete snapshot, any recorded generation can be the start of a new run:
 
 ### 2.7 Contents of generation files ([REQ] §14.7) — implemented
 
-Each generation file is a **complete, self-contained snapshot** (`persist::v1::GenerationFile`):
+Each generation file is a **complete, self-contained snapshot** (`persist::body::GenerationFile`):
 
 - the submitted fitness array and summary statistics (best, mean, number of species);
 - the full population state as evaluated: generation number, random generator position,

@@ -26,14 +26,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tyrosine_manager import changes
+
 _TOP = {"num_inputs": "Inputs", "num_outputs": "Outputs", "population_size": "Population",
         "seed": "Seed"}
 _CONNECTIVITY = ("Full", "Partial", "None")
 # Settings that can be off: the value for off, and the one to start with when switched on.
-_OPTIONAL = {"target_species": (None, 10), "connection_toggle_rate": (0.0, 0.01),
-             "species_normalize_min_connections": (None, 20), "weight_limit": (None, 5.0),
-             "species_stagnation_limit": (None, 15), "population_stagnation_limit": (None, 20),
-             "elitism_min_species_size": (None, 6)}
+_START = {"target_species": 10, "population_stagnation_limit": 20}  # these are off by default
+_OPTIONAL = {name: (None, _START.get(name, default))
+             for name, default in changes.default_config().items() if name in changes.CAN_BE_OFF}
+_OPTIONAL["connection_toggle_rate"] = (0.0, 0.01)
 _TIPS = {
     "num_inputs": "Without the bias, which every network has.",
     "population_size": "The number of networks in every generation.",
@@ -67,8 +69,6 @@ def to_toml(config):
 
     def text(value):
         value = "None" if value is None else value
-        if isinstance(value, bool):
-            return "true" if value else "false"
         if isinstance(value, dict):
             return "{ " + ", ".join(f"{k} = {text(v)}" for k, v in value.items()) + " }"
         return f'"{value}"' if isinstance(value, str) else repr(value)
@@ -86,11 +86,10 @@ def from_toml(text, config):
     for name in table:
         if name not in config:
             raise ValueError(f"Unknown setting “{name}”.")
-    for name in ("num_inputs", "num_outputs"):
+    for name in changes.REQUIRED:
         if name not in table:
             raise ValueError(f"The setting “{name}” is missing.")
-    off = {name: None for name, (value, _) in _OPTIONAL.items()
-           if value is None and table.get(name) == "None"}
+    off = {name: None for name in changes.CAN_BE_OFF if table.get(name) == "None"}
     return {**config, **table, **off}
 
 
@@ -102,9 +101,7 @@ class _Setting:
         self.default = default
         self.kind = type(default)
         self.edit = None
-        if self.kind is bool:
-            self.widget = self.check = QCheckBox()
-        elif name == "initial_connectivity":
+        if name == "initial_connectivity":
             self.widget = QWidget()
             self.choice, self.edit = QComboBox(), QLineEdit("0.5")
             self.choice.addItems(_CONNECTIVITY)
@@ -129,9 +126,7 @@ class _Setting:
         self.widget.setToolTip(_TIPS.get(name, ""))
 
     def set(self, value):
-        if self.kind is bool:
-            self.check.setChecked(bool(value))
-        elif self.name == "initial_connectivity":
+        if self.name == "initial_connectivity":
             partial = isinstance(value, dict)
             self.choice.setCurrentText("Partial" if partial else str(value))
             if partial:
@@ -144,8 +139,6 @@ class _Setting:
             self.edit.setText(str(value))
 
     def value(self):
-        if self.kind is bool:
-            return self.check.isChecked()
         if self.name == "initial_connectivity":
             choice = self.choice.currentText()
             return {"Partial": self._number(float)} if choice == "Partial" else choice
